@@ -1,590 +1,187 @@
-## The `emela check` stage up to name resolution: decides the source root from the path, collects
-## the modules, reads and parses the reached ones, and checks the import graph. Follows `check` of
-## `pipeline.rs` and `graph.rs` of the reference implementation.
-##
-## Paths stay as given (relative or absolute); `Pome.toml` is looked for in the given directory
-## and above it through `..`. Projects are read without their tests. Their Pome dependencies are
-## read from the directories of `[replace]`.
-import Std.Array.{Array}
+## `emela check`: loads the modules of a path, resolves names and checks types. Follows `check` of
+## `pipeline.rs` and `frontend.rs` of the reference driver.
+import IntMap
+import IntMap.{IntMap}
+import Std.Bytes.{Bytes}
 import Std.FileSystem.{FileSystem}
-import Std.Map.{Map}
-import Std.Path
-import Syntax.Cst.{
-  Node,
-  children,
-  child_token,
-  descendants,
-  significant_children,
-  tokens,
-  TokenElement,
-  NodeElement,
-}
-import Modules.{
-  CORE,
-  ModuleMap,
-  ModuleData,
-  FileDiagnostic,
-  display,
-  get,
-  lookup,
-  lookup_from,
-  is_core,
-}
-import Manifest
-import Syntax.Parse
+import Std.State
+import Syntax.Cst
+import Syntax.Cst.{Node, child_tokens, children, descendants, node_at}
+import Syntax.Rewrite.{OR_AT_LINE_START_HELP, starts_line_with_or}
+import Syntax.Source.{slice}
+import Syntax.Token.{Kind}
+import Syntax.Tree.{NodeKind}
+import Attributes
+import Facts.{NO_FINDINGS, TyDiag, facts_of}
+import Hir.{Span}
+import Load
+import Load.{Checked, Severity, file_of}
+import Names
+import Modules.{HostRoot}
 import Resolve
 import Typeck
-import Tylower.{TyDiag}
-import Syntax.Sink
-import Syntax.Source.{slice}
-import Syntax.Tree.{Diagnostic, Import, ImportList, Error}
-import Syntax.Token.{TypeName, RBrace}
+import Tylower.{OPERATORS_NOTE}
 
-## A diagnostic of check: `range` is None for one about a whole file or directory.
-pub type Checked(severity: String, code: String, file: String, range: Option[(Int, Int)])
-
-## An import of a module: the path's segments and the range of the path.
-type ImportOf(path: List[String], start: Int, end: Int)
-
-## `library_only` for a project checked whole whose entry is `src/lib.emel`: it has no `main`.
-type Input(root: String, entry: Option[String], single_file: Bool, library_only: Bool)
-
-## Why a path cannot be checked (`Input::resolve`), with its code.
-enum Resolved {
-  Resolved(input: Input)
-  Rejected(code: String)
-}
-
-## Where the modules of `path` come from (`Input::resolve`): the project of the nearest
-## `Pome.toml`, whose source root is `src`, or the directory of a single file.
-fn input(path: String) -> Resolved uses { FileSystem } {
-  fs = use FileSystem
-  is_file = !fs.is_directory(path)
-  # A file without a directory is in the current one, whose files are joined with "".
-  start = if is_file { Path.parent(path).or("") } else { path }
-  project_of(start) match {
-    Some(project) -> {
-      root = Path.join(project, "src")
-      # Only the project itself, or a file or directory under its source or test root.
-      inside = (
-        under(path, root)
-          || under(path, Path.join(project, "test"))
-          || (!is_file && path == project)
-      )
-      entry = if is_file {
-        Some(path)
-      } else if fs.exists(Path.join(root, "main.emel")) {
-        Some(Path.join(root, "main.emel"))
-      } else if fs.exists(Path.join(root, "lib.emel")) {
-        Some(Path.join(root, "lib.emel"))
-      } else {
-        None
-      }
-      library_only = !is_file && entry == Some(Path.join(root, "lib.emel"))
-      if inside { Resolved(Input(root, entry, False, library_only)) } else { Rejected("E0208") }
-    }
-    None -> Resolved(Input(start, Some(path), True, False))
-  }
-}
-
-## Whether `path` is `dir` or under it, comparing components.
-fn under(path: String, dir: String) -> Bool {
-  d = components(dir)
-  components(path).take(d.length()) == d
-}
-
-## The nearest directory from `dir` upwards with a `Pome.toml`: `dir`, each of its parents, and
-## for a relative path then `..`, `../..` and so on (up to 32 levels).
-fn project_of(dir: String) -> Option[String] uses { FileSystem } {
-  fs = use FileSystem
-  ancestors(dir).find(|d| fs.exists(Path.join(d, "Pome.toml")))
-}
-
-## `dir` and its ancestors, nearest first. The current directory is "".
-fn ancestors(dir: String) -> List[String] {
-  absolute = dir.starts_with("/")
-  parts = components(dir)
-  own = List.range(0, parts.length() + 1).reverse().map(|n| {
-    joined = String.join(parts.take(n), "/")
-    if absolute { "/#{joined}" } else { joined }
-  })
-  above = if absolute {
-    []
-  } else {
-    List.range(1, 33).map(|k| String.join(List.range(0, k).map(|_| ".."), "/"))
-  }
-  own.append(above)
-}
-
-## Reads a module's text: a core module from `core_lib` (emela-core's `lib`), a source module
-## from its file.
-fn read(map: ModuleMap, index: Int, core_lib: String) -> Option[String] uses { FileSystem } {
-  fs = use FileSystem
-  get(map, index).and_then(|data| {
-    file = if is_core(map, index) {
-      CORE.find(|(m, _)| m == display(data.name)).map(|(_, p)| Path.join(core_lib, p))
-    } else {
-      Some(data.file)
-    }
-    file.and_then(|f| Some(fs.read_text(f)) escape { _ -> None })
-  })
-}
-
-type Read(index: Int, src: Array[Int], parsed: Sink.Built)
-
-## Every diagnostic of `emela check <path>`, in the reference's order.
-pub fn check(path: String, core_lib: String) -> List[Checked] uses { FileSystem } {
-  analyze(path, core_lib).diagnostics
-}
-
-## What checking a path gives: the diagnostics, and when type checking ran, its results, the
-## entry module and the file of each module.
+## What checking a path gives: the diagnostics in the order of the reference, and when type checking ran, its
+## results. `files` and `sources` are of each module read.
 pub type Analysis(
   diagnostics: List[Checked],
   typed: Option[Typeck.Checked],
+  ## The test functions.
+  tests: List[Int],
   entry: Option[Int],
   library_only: Bool,
-  files: Map[Int, String],
-  ## The source of each module read, as code points.
-  sources: Map[Int, Array[Int]],
+  files: IntMap[String],
+  sources: IntMap[Bytes],
+  hosts: List[HostRoot],
 )
 
-pub fn analyze(path: String, core_lib: String) -> Analysis uses { FileSystem } {
-  given = normalize(path)
-  input(given) match {
-    Rejected(code) -> Analysis(
-      [Checked("error", code, "-", None)],
-      None,
-      None,
-      False,
-      Map.empty(),
-      Map.empty(),
-    )
-    Resolved(inp) -> check_input(inp, core_lib)
-  }
+pub fn check(path: String, places: Load.Places) -> List[Checked] uses { FileSystem } {
+  analyze(path, places, Load.Used).diagnostics
 }
 
-fn check_input(inp: Input, core_lib: String) -> Analysis uses { FileSystem } {
-  (own, own_diagnostics) = Modules.collect(inp.root, inp.single_file)
-  (collected, collect_diagnostics) = if inp.single_file {
-    (own, own_diagnostics)
-  } else {
-    (with_deps, dep_diagnostics) = add_dependencies(own, Path.parent(inp.root).or(""))
-    (with_deps, own_diagnostics.append(dep_diagnostics))
-  }
-  (map, shadowed) = Modules.add_core(collected)
-  entry = inp.entry.and_then(|e| {
-    map.modules.enumerate().find(|(_, d)| d.file == e).map(|(i, _)| i)
-  })
-  count = map.modules.length()
-  all = List.range(0, count)
-  start = if inp.single_file {
-    entry.map(|e| [e]).or([]).append(all.filter(|i| is_core(map, i)))
-  } else {
-    all
-  }
-  reads = read_all(map, core_lib, start, Map.empty(), inp.single_file, Map.empty())
-  reached = reads
-  # For a single file, only diagnostics about reached modules are reported.
-  concerns = |d: FileDiagnostic| {
-    (
-      !inp.single_file
-        || inp.entry == Some(d.path)
-        || map.modules.enumerate().any(|(i, m)| m.file == d.path && reached.contains(i))
-    )
-  }
-  first = collect_diagnostics.append(shadowed).filter(concerns).map(|d| {
-    Checked("error", d.code, d.path, None)
-  })
-  per_module = all.flat_map(|i| {
-    reads.get(i) match {
-      None -> []
-      Some(r) -> {
-        file = get(map, i).map(|d| d.file).or("")
-        r.parsed.diagnostics.map(|d| Checked("error", d.code, file, Some((d.start, d.end))))
-      }
-    }
-  })
-  not_module = (inp.entry, entry) match {
-    (Some(e), None) -> [Checked("error", "E0210", e, None)]
-    _               -> []
-  }
-  imports = reads.map_values(|r| imports_of(r.src, r.parsed))
-  graph_diagnostics = graph(map, imports)
-  # With an import cycle there is no order to check the modules in, so checking stops here.
-  (checked, typed) = if graph_diagnostics.any(|d| d.code == "E0206") {
-    ([], None)
-  } else {
-    resolved = Resolve.resolve(map, reads.map_values(|r| (r.src, r.parsed.tree)))
-    resolve_diagnostics = resolved.diagnostics.map(|d| {
-      file = get(map, d.module).map(|m| m.file).or("")
-      Checked(if d.warning { "warning" } else { "error" }, d.code, file, Some((d.start, d.end)))
-    })
-    # Type checking runs on the program even when name resolution reported errors.
-    # The reference sorts them by file, numbered in the order the files were read.
-    ranks = file_ranks(map, reads, start, inp.single_file)
-    rank = |d: TyDiag| {
-      d.span match {
-        Some(s) -> (1, ranks.get(s.module).or(count), s.start)
-        None    -> (0, 0, 0)
-      }
-    }
-    result = Typeck.check_program(resolved.program, entry, inp.library_only)
-    sorted = result.diags.sort_by(|a, b| Ord.compare(rank(a), rank(b)))
-    type_diagnostics = sorted.map(|d| {
-      severity = if d.warning { "warning" } else { "error" }
-      d.span match {
-        Some(s) -> Checked(
-          severity,
-          d.code,
-          get(map, s.module).map(|m| m.file).or(""),
-          Some((s.start, s.end)),
-        )
-        None -> Checked(severity, d.code, "-", None)
-      }
-    })
-    (resolve_diagnostics.append(type_diagnostics), Some(result))
-  }
-  diagnostics = first.append(per_module).append(not_module).append(graph_diagnostics).append(
-    checked,
-  )
-  files = List.range(0, count).fold(Map.empty(), |m, i| {
-    get(map, i).map(|d| m.insert(i, d.file)).or(m)
-  })
-  Analysis(diagnostics, typed, entry, inp.library_only, files, reads.map_values(|r| r.src))
-}
-
-fn normalize(path: String) -> String {
-  if path.starts_with("./") {
-    normalize(String.concat(path.code_points().drop(2).filter_map(String.from_code_point)))
-  } else if path.ends_with("/") && path != "/" {
-    String.concat(
-      path.code_points().take(path.code_points().length() - 1).filter_map(String.from_code_point),
-    )
-  } else {
-    path
-  }
-}
-
-## The number of each module's file in the reference's file table: the work list is a stack
-## (the last module first), and for a single file the imports of each module read are pushed in
-## import order.
-fn file_ranks(
-  map: ModuleMap,
-  reads: Map[Int, Read],
-  start: List[Int],
-  single_file: Bool,
-) -> Map[Int, Int] {
-  queued = start.fold(Map.empty(), |m, i| m.insert(i, True))
-  next_rank(map, reads, start.reverse(), queued, single_file, Map.empty())
-}
-
-## `stack` is newest first.
-fn next_rank(
-  map: ModuleMap,
-  reads: Map[Int, Read],
-  stack: List[Int],
-  queued: Map[Int, Bool],
-  single_file: Bool,
-  ranks: Map[Int, Int],
-) -> Map[Int, Int] {
-  stack match {
-    [] -> ranks
-    [module, ..rest] -> reads.get(module) match {
-      None -> next_rank(map, reads, rest, queued, single_file, ranks)
-      Some(r) -> {
-        ranked = ranks.insert(module, ranks.size())
-        targets = if single_file {
-          imports_of(r.src, r.parsed).filter_map(|imp| lookup_from(map, module, imp.path))
-        } else {
-          []
-        }
-        (pushed, marked) = targets.fold((rest, queued), |(st, q), t| {
-          if q.contains(t) { (st, q) } else { ([t, ..st], q.insert(t, True)) }
-        })
-        next_rank(map, reads, pushed, marked, single_file, ranked)
-      }
-    }
-  }
-}
-
-## Reads the modules of `work`, and for a single file the modules they import, by index.
-fn read_all(
-  map: ModuleMap,
-  core_lib: String,
-  work: List[Int],
-  queued: Map[Int, Bool],
-  single_file: Bool,
-  done: Map[Int, Read],
-) -> Map[Int, Read] uses { FileSystem } {
-  work match {
-    [] -> done
-    [index, ..rest] if queued.contains(index) -> read_all(
-      map,
-      core_lib,
-      rest,
-      queued,
-      single_file,
-      done,
-    )
-    [index, ..rest] -> {
-      marked = queued.insert(index, True)
-      read(map, index, core_lib) match {
-        None -> read_all(map, core_lib, rest, marked, single_file, done)
-        Some(text) -> {
-          src = Array.from_list(text.code_points())
-          parsed = Parse.parse(src)
-          more = if single_file {
-            imports_of(src, parsed).filter_map(|imp| lookup_from(map, index, imp.path))
-          } else {
-            []
-          }
-          next = done.insert(index, Read(index, src, parsed))
-          read_all(map, core_lib, more.append(rest), marked, single_file, next)
-        }
-      }
-    }
-  }
-}
-
-## The imports of a module that can be read. An import with a syntax error inside, an unclosed
-## `.{`, or an Error right after it is skipped: a syntax diagnostic was reported.
-fn imports_of(src: Array[Int], parsed: Sink.Built) -> List[ImportOf] {
-  root = Cst.root(parsed.tree)
-  elements = significant_children(root)
-  elements.enumerate().filter_map(|(i, e)| {
-    e match {
-      NodeElement(n) if n.kind == Import && !broken(n, elements.drop(i + 1)) -> {
-        children(n).find(|c| c.kind == Tree.Path).map(|p| {
-          segments = tokens(p).filter(|t| t.kind == TypeName).map(|t| slice(src, t.start, t.end))
-          ImportOf(segments, p.start, p.end)
-        })
-      }
-      _ -> None
-    }
-  })
-}
-
-fn broken(node: Node, after: List[Cst.Element]) -> Bool {
-  has_error = descendants(node).any(|d| d.kind == Error)
-  unclosed = children(node).find(|c| c.kind == ImportList).map(|list| {
-    child_token(list, RBrace).is_none()
-  })
-    == Some(True)
-  trailing = after.head() match {
-    Some(NodeElement(n)) -> n.kind == Error
-    _                    -> False
-  }
-  has_error || unclosed || trailing
-}
-
-# ---------------------------------------------------------------------------------------------
-# The import graph (`graph.rs`)
-
-## Undefined modules and import cycles, sorted by file (stably).
-fn graph(map: ModuleMap, imports: Map[Int, List[ImportOf]]) -> List[Checked] {
-  count = map.modules.length()
-  file_of = |i| get(map, i).map(|d| d.file).or("")
-  # The edges of each module, in import order: (target, start, end).
-  edges = List.range(0, count).map(|i| {
-    imports.get(i).or([]).filter_map(|imp| {
-      lookup_from(map, i, imp.path).map(|t| (t, imp.start, imp.end))
-    })
-  }) |> Array.from_list
-  edges_of = |i| edges.get(i).or([])
-  undefined = List.range(0, count).flat_map(|i| {
-    imports.get(i).or([]).filter(|imp| lookup_from(map, i, imp.path).is_none()).map(|imp| {
-      Checked("error", "E0205", file_of(i), Some((imp.start, imp.end)))
-    })
-  })
-  reach = List.range(0, count).map(|i| reachable(edges_of, [i], Map.empty())) |> Array.from_list
-  reaches = |a, b| reach.get(a).map(|r| r.contains(b)) == Some(True)
-  # A module starts a cycle diagnostic if it is the first (lowest index) of its strongly
-  # connected component, and the component is a cycle.
-  cycles = List.range(0, count).filter_map(|i| {
-    component = List.range(0, count).filter(|j| reaches(i, j) && reaches(j, i))
-    is_first = component.head() == Some(i)
-    self_loop = edges_of(i).any(|(t, _, _)| t == i)
-    if !is_first || (component.length() == 1 && !self_loop) {
-      None
-    } else {
-      cycle = if component.length() == 1 { [i] } else { shortest_cycle(edges_of, component, i) }
-      next = cycle.get(1).or(i)
-      range = edges_of(i).find(|(t, _, _)| t == next).map(|(_, s, e)| (s, e))
-      Some(Checked("error", "E0206", file_of(i), range))
-    }
-  })
-  undefined.append(cycles).sort_by(|a, b| Ord.compare(components(a.file), components(b.file)))
-}
-
-## The components of a path, which paths are ordered by.
-fn components(path: String) -> List[String] {
-  path.split("/").filter(|c| c != "")
-}
-
-## The modules reachable from `work` through one or more edges.
-fn reachable(
-  edges_of: fn(Int) -> List[(Int, Int, Int)] fails {} uses {},
-  work: List[Int],
-  seen: Map[Int, Bool],
-) -> Map[Int, Bool] {
-  work match {
-    [] -> seen
-    [i, ..rest] -> {
-      new = edges_of(i).map(|(t, _, _)| t).filter(|t| !seen.contains(t))
-      marked = new.fold(seen, |m, t| m.insert(t, True))
-      reachable(edges_of, new.append(rest), marked)
-    }
-  }
-}
-
-## The shortest path from `start` back to `start` within the component, breadth first.
-fn shortest_cycle(
-  edges_of: fn(Int) -> List[(Int, Int, Int)] fails {} uses {},
-  component: List[Int],
-  start: Int,
-) -> List[Int] {
-  bfs(edges_of, component, start, [start], Map.empty())
-}
-
-fn bfs(
-  edges_of: fn(Int) -> List[(Int, Int, Int)] fails {} uses {},
-  component: List[Int],
-  start: Int,
-  queue: List[Int],
-  parent: Map[Int, Int],
-) -> List[Int] {
-  queue match {
-    [] -> [start]
-    [node, ..rest] -> {
-      targets = edges_of(node).map(|(t, _, _)| t)
-      if targets.any(|t| t == start) {
-        path_back(parent, start, node, [node])
-      } else {
-        (more, next_parent) = targets.fold(([], parent), |(q, p), t| {
-          if component.any(|c| c == t) && !p.contains(t) && t != start {
-            (q.append([t]), p.insert(t, node))
-          } else {
-            (q, p)
-          }
-        })
-        bfs(edges_of, component, start, rest.append(more), next_parent)
-      }
-    }
-  }
-}
-
-fn path_back(parent: Map[Int, Int], start: Int, current: Int, path: List[Int]) -> List[Int] {
-  if current == start {
-    path
-  } else {
-    parent.get(current) match {
-      Some(p) -> path_back(parent, start, p, [p, ..path])
-      None    -> path
-    }
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Dependencies (`dependencies.rs`)
-
-## A Pome found while reading dependencies: its source path, directory and manifest, and its
-## package in the module map.
-type Found(path: String, dir: String, manifest: Manifest.Manifest, package: Int)
-
-## Adds the modules of the Pomes the project in `project` depends on, directly or not, and the
-## root names each side gives its dependencies. A dependency is read from the directory
-## `[replace]` gives it: the project's, or else the one of the Pome that depends on it.
-fn add_dependencies(map: ModuleMap, project: String) -> (ModuleMap, List[FileDiagnostic])
+pub fn analyze(path: String, places: Load.Places, library: Load.Library) -> Analysis
   uses { FileSystem } {
-  root = read_manifest(project)
-  (filled, found, diagnostics) = add_pomes(map, root, project, root, project, [], [])
-  names = |deps: List[Manifest.Dependency]| deps.filter_map(|d| {
-    found.find(|f| f.path == d.path).map(|f| (d.module.or(root_name(f.manifest)), f.package))
-  })
-  with_project = Modules.set_dependencies(filled, None, names(root.dependencies))
-  linked = found.fold(with_project, |m, f| {
-    Modules.set_dependencies(m, Some(f.package), names(f.manifest.dependencies))
-  })
-  (linked, diagnostics)
+  analyze_loaded(Load.load(path, places, library))
 }
 
-fn add_pomes(
-  map: ModuleMap,
-  root: Manifest.Manifest,
-  project: String,
-  from: Manifest.Manifest,
-  from_dir: String,
-  found: List[Found],
-  diagnostics: List[FileDiagnostic],
-) -> (ModuleMap, List[Found], List[FileDiagnostic]) uses { FileSystem } {
-  from.dependencies.fold((map, found, diagnostics), |(m, fs, ds), dep| {
-    if fs.any(|f| f.path == dep.path) {
-      (m, fs, ds)
-    } else {
-      dir = root.replace.get(dep.path).map(|d| Path.join(project, d)).or(
-        from.replace.get(dep.path).map(|d| Path.join(from_dir, d)).or(""),
-      )
-      if dir == "" {
-        (
-          m,
-          fs,
-          ds.append(
-            [FileDiagnostic("E0901", dep.path, "dependency without a [replace] directory")],
-          ),
-        )
+fn analyze_loaded(loaded: Load.Loaded) -> Analysis {
+  files = loaded.reads.fold(IntMap.empty(), |m, i, _| m.insert(i, file_of(loaded.map, i)))
+  sources = loaded.reads.map_values(|r| r.src)
+  # With an import cycle there is no order to check the modules in, so checking stops here.
+  if !loaded.is_complete {
+    Analysis(
+      loaded.diagnostics,
+      None,
+      [],
+      loaded.entry,
+      loaded.library_only,
+      files,
+      sources,
+      loaded.hosts,
+    )
+  } else {
+    roots = loaded.reads.map_values(|r| Cst.root(r.parsed.tree))
+    resolved = Resolve.resolve(loaded.map, loaded.reads.map_values(|r| (r.src, r.parsed.tree)))
+    program = resolved.program
+    (tests, found) = State.run(NO_FINDINGS, || {
+      places = Attributes.check(loaded.map, roots)
+      x = facts_of(program)
+      Attributes.check_impls(x, roots)
+      Attributes.tests_of(x, places)
+    })
+    typed = Typeck.check(program, loaded.entry, loaded.library_only, tests, sources)
+    names = resolved.diagnostics.map(|d| {
+      at = file_of(loaded.map, d.span.module)
+      severity = if Names.is_warning(d) { Severity.Warning } else { Severity.Error }
+      # A bound item provides nothing by name, so it would send other uses to an outer handler.
+      help = if (d.code == "W4401" || d.code == "E4404") && typed.redirects.any(|s| s == d.span) {
+        without_bound_item(d.help)
       } else {
-        dir_n = normalize_dir(dir)
-        manifest = read_manifest(dir_n)
-        (added, id, found_diags) = Modules.add_package(
-          m,
-          dep.path,
-          root_name(manifest),
-          Path.join(dir_n, "src"),
-        )
-        next = fs.append([Found(dep.path, dir_n, manifest, id)])
-        add_pomes(added, root, project, manifest, dir_n, next, ds.append(found_diags))
+        d.help
       }
+      Checked(severity, d.code, at, Some((d.span.start, d.span.end)), d.message, help, d.note)
+    })
+    # Inference proceeds in call order, so its diagnostics are sorted by file, in the order the files were
+    # read, and position.
+    rank = |d: TyDiag| d.span match {
+      Some(s) -> (1, loaded.reads.get(s.module).map(|r| r.rank).or(0), s.start)
+      None    -> (0, 0, 0)
     }
+    types = typed.diags.append(found.diags.reverse()).sort_by(
+      |a, b| Ord.compare(rank(a), rank(b)),
+    ).map(|d| {
+      severity = if d.is_warning { Severity.Warning } else { Severity.Error }
+      (help, note) = d.span match {
+        Some(s) where d.code == "E3001" -> with_syntax(roots, s, d)
+        _                               -> (d.help, d.note)
+      }
+      Checked(
+        severity,
+        d.code,
+        d.span.map(|s| file_of(loaded.map, s.module)).or(""),
+        d.span.map(|s| (s.start, s.end)),
+        d.message,
+        help,
+        note,
+      )
+    })
+    Analysis(
+      loaded.diagnostics.append(names).append(types),
+      Some(typed),
+      tests,
+      loaded.entry,
+      loaded.library_only,
+      files,
+      sources,
+      loaded.hosts,
+    )
+  }
+}
+
+fn without_bound_item(help: String) -> String {
+  if help.contains("a named item `with x = H`") { "" } else { help }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Help of type mismatches that depends on how the source is written
+
+## The help and the note of a type mismatch at `at`.
+fn with_syntax(roots: IntMap[Node], at: Span, d: TyDiag) -> (String, String) {
+  own = (d.help, d.note)
+  nodes = roots.get(at.module).map(|r| nodes_at(r, at.start, at.end)).or([])
+  is_or_line = nodes.any(|n| {
+    n.kind == NodeKind.LambdaExpr && is_last_in_block(n) && starts_line_with_or(n)
   })
-}
-
-fn read_manifest(dir: String) -> Manifest.Manifest uses { FileSystem } {
-  fs = use FileSystem
-  text = fs.read_text(Path.join(dir, "Pome.toml")) escape { _ -> "" }
-  Manifest.parse(text)
-}
-
-## The root name a Pome prefers: its `[pome].module`, or the last element of its source path
-## without `/vN` as a type name.
-fn root_name(m: Manifest.Manifest) -> String {
-  m.module match {
-    Some(name) -> name
-    None -> {
-      parts = m.name.split("/")
-      last = parts.reverse() match {
-        [v, prev, ..] if v.starts_with("v") && v != "v" -> prev
-        [l, ..]                                         -> l
-        []                                              -> ""
-      }
-      Modules.to_type_name(last) match {
-        Modules.Converted(n) -> n
-        _                    -> "Pome"
-      }
+  if is_or_line {
+    (OR_AT_LINE_START_HELP, d.note)
+  } else {
+    nodes.find(|n| n.kind == NodeKind.RejoinExpr).and_then(rejoin_help) match {
+      Some(help) -> (help, OPERATORS_NOTE)
+      None       -> own
     }
   }
 }
 
-## `a/b/../c` is `a/c`.
-fn normalize_dir(dir: String) -> String {
-  absolute = dir.starts_with("/")
-  parts = dir.split("/").filter(|p| p != "" && p != ".")
-  kept = parts.fold([], |acc, p| {
-    (p, acc) match {
-      ("..", [prev, ..rest]) if prev != ".." -> rest
-      _                                      -> [p, ..acc]
+## The nodes with exactly the range, outermost first.
+fn nodes_at(n: Node, start: Int, end: Int) -> List[Node] {
+  if start < n.start || end > n.end {
+    []
+  } else {
+    below = children(n).flat_map(|c| nodes_at(c, start, end))
+    if n.start == start && n.end == end { [n, ..below] } else { below }
+  }
+}
+
+fn is_last_in_block(n: Node) -> Bool {
+  Cst.parent(n) match {
+    Some(block) where block.kind == NodeKind.BlockExpr -> {
+      last = children(block).filter(|c| c.kind != NodeKind.Error).last()
+      last.map(|c| c.index) == Some(n.index)
     }
-  }).reverse()
-  joined = String.join(kept, "/")
-  if absolute { "/#{joined}" } else { joined }
+    _ -> False
+  }
+}
+
+## A postfix `?` or `?T?` on the right operand of a comparison binds more tightly than what was probably meant.
+fn rejoin_help(n: Node) -> Option[String] {
+  source = Cst.src(n)
+  (Cst.parent(n), children(n).head()) match {
+    (Some(outer), Some(operand)) where outer.kind == NodeKind.BinExpr -> {
+      compares = child_tokens(outer).any(|t| {
+        [Kind.Eq2, Kind.Neq, Kind.Lt, Kind.LtEq, Kind.Gt, Kind.GtEq].any(|k| k == t.kind)
+      })
+      is_right = children(outer).get(1).map(|r| r.index) == Some(n.index)
+      op = slice(source, operand.end, n.end)
+      compared = slice(source, outer.start, operand.end)
+      if compares && is_right && !compared.contains("\n") {
+        Some(
+          "`#{op}` applies to the right operand only; to apply it to the comparison, write `(#{compared})#{op}`",
+        )
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
 }

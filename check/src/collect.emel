@@ -1,0 +1,616 @@
+## The first two phases of name resolution: the declarations of each module, registered in its
+## namespaces, and its imports. Follows `resolve.rs` and `builtins.rs` of the reference
+## implementation (emela-resolve).
+import IntMap
+import Std.Map.{Map}
+import Std.State.{State}
+import Syntax.Cst.{
+  Node,
+  child_kind,
+  child_token,
+  child_tokens,
+  children,
+  has_child,
+  has_token,
+  token_text,
+}
+import Syntax.Token.{Kind, Token}
+import Syntax.Tree.{NodeKind}
+import Hir.{
+  Span,
+  HOST_EFFECTS,
+  BuiltinPrelude,
+  SourceModule,
+  DefKind,
+  FnKind,
+  TypeKind,
+  EnumKind,
+  CtorKind,
+  ErrorKind,
+  ConstKind,
+  EffectKind,
+  OpKind,
+  MemberKind,
+  HandlerKind,
+  LayerKind,
+  TraitKind,
+  TraitFnKind,
+  ImplKind,
+  TypeParamKind,
+  BuiltinTypeKind,
+  DefData,
+  TypeRef,
+  TPath,
+  ResDef,
+  TypeParam,
+  NoFields,
+  PositionalFields,
+  EnumItem,
+  CtorItem,
+  EffectItem,
+  TraitItem,
+  IEnum,
+  ICtor,
+  IEffect,
+  ITrait,
+  ModuleItems,
+  Program,
+}
+import Modules
+import Modules.{lookup_from}
+import Names.{
+  World,
+  Scope,
+  Entry,
+  NAMESPACES,
+  NsType,
+  NsCtor,
+  NsValue,
+  keep,
+  world,
+  update_world,
+  program,
+  update_program,
+  def_of,
+  kind_of,
+  add_def,
+  alloc_def,
+  set_item,
+  is_core_module,
+  report,
+  report_help,
+  duplicate,
+  check_old_name,
+  undefined_member,
+  private,
+  scope_of,
+  set_scope,
+  names_of,
+  entry_of,
+  prelude_names,
+  set_prelude,
+  insert_name,
+  hides,
+  core_module,
+  enum_of_variant,
+  visible_variants,
+  declared_names,
+  module_name,
+}
+import Strings.{has_annotation, annotation}
+
+## A declaration handed to the lowering phase.
+pub type Pending(module: Int, def: Int, item: Node, children: List[Int], ctor: Option[Int])
+
+pub fn token_span(module: Int, t: Token) -> Span {
+  Span(module, t.start, t.end)
+}
+
+pub fn node_span(module: Int, n: Node) -> Span {
+  Span(module, n.start, n.end)
+}
+
+pub fn children_of(n: Node, kind: NodeKind) -> List[Node] {
+  children(n).filter(|c| c.kind == kind)
+}
+
+## The items of a declaration body (`ITEM_LIST`) of `kind`.
+pub fn body_items(n: Node, kind: NodeKind) -> List[Node] {
+  child_kind(n, NodeKind.ItemList).map(|list| children_of(list, kind)).or([])
+}
+
+## The item `kind` of a declaration body (`init { ... }`).
+pub fn body_item(n: Node, kind: NodeKind) -> Option[Node] {
+  child_kind(n, NodeKind.ItemList).and_then(|list| child_kind(list, kind))
+}
+
+## The block of an item of a declaration body.
+pub fn item_block(n: Node, kind: NodeKind) -> Option[Node] {
+  body_item(n, kind).and_then(|it| child_kind(it, NodeKind.BlockExpr))
+}
+
+## Whether a handler has nothing but the parameters of its init: a built-in handler
+## (`[kw.annotation]`).
+pub fn declares_only(h: Node) -> Bool {
+  child_kind(h, NodeKind.ItemList) match {
+    None -> True
+    Some(list) -> children(list).all(
+      |n| n.kind == NodeKind.HandlerInit && item_block(h, NodeKind.HandlerInit).is_none(),
+    )
+  }
+}
+
+## The name of a declaration: its first lower, type or upper name token.
+pub fn decl_name(n: Node) -> Option[Token] {
+  child_tokens(n).find(
+    |t| t.kind == Kind.LowerName || t.kind == Kind.TypeName || t.kind == Kind.UpperName,
+  )
+}
+
+# ---------------------------------------------------------------------------------------------
+# The built-in Prelude (`builtins.rs`)
+
+## Definitions of the Prelude without source. The bundled `prelude.emel` overrides the names it
+## defines (`use_core_prelude`).
+pub fn build_prelude() -> () uses { State[World], State[Program] } {
+  add = |name: String, kind: DefKind, parent: Option[Int]| {
+    id = add_def(DefData(name, kind, BuiltinPrelude, parent, None, True, False))
+    if parent.is_none() || kind == CtorKind {
+      ns = kind match {
+        CtorKind -> NsCtor
+        FnKind   -> NsValue
+        _        -> NsType
+      }
+      set_prelude(ns, name, id)
+      update_program(|p| Program(prelude: p.prelude.append([id]), ..p))
+    }
+    id
+  }
+  ["Int", "Int64", "UInt8", "UInt", "UInt64", "Float", "String", "Never", "List"].each(|name| {
+    add(name, BuiltinTypeKind, None)
+    ()
+  })
+  plain_enum = |name: String, variants: List[String]| {
+    e = add(name, EnumKind, None)
+    vs = variants.map(|v| add(v, CtorKind, Some(e)))
+    vs.each(|v| set_item(v, ICtor(CtorItem(e, NoFields))))
+    add_enum(e, [], vs)
+  }
+  plain_enum("Bool", ["True", "False"])
+  option = add("Option", EnumKind, None)
+  a = add("A", TypeParamKind, Some(option))
+  some = add("Some", CtorKind, Some(option))
+  none = add("None", CtorKind, Some(option))
+  a_type = program().types.size()
+  update_program(|p| Program(types: p.types.push(TypeRef(TPath(ResDef(a), []), None)), ..p))
+  add_enum(option, [TypeParam(a, [])], [some, none])
+  set_item(none, ICtor(CtorItem(option, NoFields)))
+  set_item(some, ICtor(CtorItem(option, PositionalFields([a_type]))))
+  plain_enum("Ordering", ["Less", "Equal", "Greater"])
+  [
+    ("Eq", ["eq"]),
+    ("Ord", ["compare"]),
+    ("Show", ["show"]),
+    ("Immediate", []),
+    ("Pure", []),
+    ("Capability", []),
+  ].each(|(name, fns)| {
+    t = add(name, TraitKind, None)
+    ids = fns.map(|f| add(f, TraitFnKind, Some(t)))
+    set_item(t, ITrait(TraitItem([], ids)))
+    set_members(t, ids)
+  })
+  HOST_EFFECTS.each(|name| set_item(add(name, EffectKind, None), NO_OPS))
+  ["panic", "todo", "dbg", "inspect"].each(|name| {
+    add(name, FnKind, None)
+    ()
+  })
+}
+
+const NO_OPS = IEffect(EffectItem([], [], [], False, None))
+
+fn add_enum(def: Int, params: List[TypeParam], variants: List[Int]) -> ()
+  uses { State[World], State[Program] } {
+  set_item(def, IEnum(EnumItem(params, variants, [], None, [])))
+  set_variants(def, variants)
+}
+
+fn set_members(owner: Int, members: List[Int]) -> () uses { State[World] } {
+  update_world(|w| World(members: w.members.insert(owner, members), ..w))
+}
+
+fn set_variants(owner: Int, variants: List[Int]) -> () uses { State[World] } {
+  update_world(|w| World(variants: w.variants.insert(owner, variants), ..w))
+}
+
+## If the bundled core has a `Prelude`, its pub definitions override the Prelude names.
+pub fn use_core_prelude() -> () uses { State[World], State[Program] } {
+  core_module("Prelude") match {
+    None -> ()
+    Some(prelude) -> NAMESPACES.each(|ns| {
+      names_of(scope_of(prelude), ns).to_list().each(|(name, entry)| {
+        def = entry.target
+        if !entry.imported && def_of(def).is_pub {
+          old = prelude_names(ns).get(name)
+          set_prelude(ns, name, def)
+          update_program(|p| {
+            kept = p.prelude.filter(|d| Some(d) != old && d != def)
+            Program(prelude: kept.append([def]), ..p)
+          })
+        }
+      })
+    })
+  }
+}
+
+## The definitions of the experimental feature `option-error-operators` (`[intro.experimental]`).
+pub fn find_experimental() -> () uses { State[World], State[Program] } {
+  named = |module: String, name: String| {
+    core_module(module).map(|m| {
+      NAMESPACES.filter_map(|ns| entry_of(m, ns, name)).filter(|e| !e.imported).map(|e| e.target)
+    }).or([])
+  }
+  prelude = ["Result", "Ok", "Err"].flat_map(|name| named("Prelude", name))
+  update_program(|p| Program(experimental: prelude.append(named("Option", "Missing")), ..p))
+}
+
+## Declares the External of every module (`[effect.external]`). It is not put in the scope of the
+## module: `lookup_name` and `module_member` find it when nothing else has the name.
+pub fn declare_externals(count: Int) -> () uses { State[Program] } {
+  List.range(0, count).each(|module| {
+    def = add_def(DefData("External", EffectKind, SourceModule(module), None, None, True, False))
+    set_item(def, NO_OPS)
+    update_program(|p| Program(externals: p.externals.insert(module, def), ..p))
+  })
+}
+
+## The old names of `Tasks` in `Std.Task`: still found, and reported where they are used (E2115).
+pub fn keep_old_names() -> () uses { State[World] } {
+  task = keep(Modules.lookup(world().map, ["Std", "Task"]), |m| is_core_module(m))
+  task.and_then(|m| entry_of(m, NsType, "Tasks").map(|e| (m, e.target))) match {
+    None -> ()
+    Some((module, tasks)) -> {
+      update_world(|w| World(tasks: Some(tasks), ..w))
+      ["TaskGroup", "Group"].each(|old| {
+        scope = scope_of(module)
+        if !scope.types.contains(old) {
+          entry = Entry(tasks, None, False)
+          set_scope(module, Scope(types: scope.types.insert(old, entry), ..scope))
+        }
+      })
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Declarations
+
+## Registers the declarations of a module, in source order.
+pub fn collect(module: Int, root: Node) -> List[Pending] uses { State[World], State[Program] } {
+  (pending, _) = children(root).fold(([], 1), |(acc, impls), item| {
+    decl_kind(item.kind) match {
+      None -> (acc, impls)
+      Some(kind) -> {
+        if kind != FnKind { check_intrinsic(module, item, takes_intrinsic(kind, item)) }
+        name_token = kind match {
+          FnKind    -> child_token(item, Kind.LowerName)
+          ConstKind -> child_token(item, Kind.UpperName)
+          ImplKind  -> None
+          _         -> decl_name(item)
+        }
+        name_token match {
+          Some(t) -> {
+            p = declare(item, kind, token_text(item, t), token_span(module, t))
+            ([p, ..acc], impls)
+          }
+          None where kind == ImplKind -> {
+            p = declare(item, kind, "impl##{impls}", node_span(module, item))
+            ([p, ..acc], impls + 1)
+          }
+          # A declaration whose name could not be read already has a syntax diagnostic.
+          None -> (acc, impls)
+        }
+      }
+    }
+  })
+  pending = pending.reverse()
+  items = pending.map(|p| p.def)
+  update_program(|p| {
+    m = p.modules.get(module).or(ModuleItems([], [], False, [], []))
+    Program(modules: p.modules.insert(module, ModuleItems(items:, ..m)), ..p)
+  })
+  pending
+}
+
+fn decl_kind(kind: NodeKind) -> Option[DefKind] {
+  kind match {
+    NodeKind.FnDecl      -> Some(FnKind)
+    NodeKind.TypeDecl    -> Some(TypeKind)
+    NodeKind.EnumDecl    -> Some(EnumKind)
+    NodeKind.ErrorDecl   -> Some(ErrorKind)
+    NodeKind.ConstDecl   -> Some(ConstKind)
+    NodeKind.EffectDecl  -> Some(EffectKind)
+    NodeKind.HandlerDecl -> Some(HandlerKind)
+    NodeKind.LayerDecl   -> Some(LayerKind)
+    NodeKind.TraitDecl   -> Some(TraitKind)
+    NodeKind.ImplDecl    -> Some(ImplKind)
+    _                    -> None
+  }
+}
+
+## A built-in effect (`Tasks`), a built-in type (`Bytes`) and a built-in handler (`Queue`) are
+## marked `@intrinsic`.
+fn takes_intrinsic(kind: DefKind, item: Node) -> Bool {
+  kind match {
+    EffectKind  -> True
+    TypeKind    -> !has_child(item, NodeKind.FieldList)
+    HandlerKind -> declares_only(item)
+    _           -> False
+  }
+}
+
+fn declare(item: Node, kind: DefKind, name: String, at: Span) -> Pending
+  uses { State[World], State[Program] } {
+  module = at.module
+  is_pub = has_token(item, Kind.PubKw)
+  is_opaque = has_token(item, Kind.OpaqueKw)
+  def = add_def(DefData(name, kind, SourceModule(module), None, Some(at), is_pub, is_opaque))
+  entry = Entry(def, Some(at), False)
+  kind match {
+    FnKind    -> insert_name(module, NsValue, name, entry)
+    ConstKind -> insert_name(module, NsValue, name, entry)
+    ErrorKind -> {
+      insert_name(module, NsType, name, entry)
+      insert_name(module, NsCtor, name, entry)
+    }
+    ImplKind  -> ()
+    HandlerKind -> twin_of(module, item, name) match {
+      Some(eff) -> update_program(|p| Program(twin_handlers: p.twin_handlers.insert(eff, def), ..p))
+      None      -> insert_name(module, NsType, name, entry)
+    }
+    _         -> insert_name(module, NsType, name, entry)
+  }
+  has_ctor = kind match {
+    TypeKind    -> has_child(item, NodeKind.FieldList)
+    HandlerKind -> !declares_only(item) && has_value(item)
+    _           -> False
+  }
+  ctor = if has_ctor {
+    id = alloc_def(name, at, CtorKind, Some(def))
+    insert_name(module, NsCtor, name, Entry(id, Some(at), False))
+    Some(id)
+  } else {
+    None
+  }
+  members = kind match {
+    EnumKind -> {
+      variants = child_kind(item, NodeKind.VariantList).map(
+        |l| children_of(l, NodeKind.Variant),
+      ).or([]).filter_map(|v| decl_name(v).map(|t| declare_variant(module, def, v, t)))
+      set_variants(def, variants)
+      variants
+    }
+    EffectKind -> {
+      if has_child(item, NodeKind.EffectLabel) {
+        update_world(|w| World(labels: w.labels.insert(def, True), ..w))
+      }
+      ops = body_items(item, NodeKind.OpSig)
+      members = body_items(item, NodeKind.MemberSig)
+      # Handler members are type names, so they cannot clash with operations.
+      declare_members(module, def, OpKind, Kind.LowerName, ops).append(
+        declare_members(module, def, MemberKind, Kind.TypeName, members),
+      )
+    }
+    TraitKind -> {
+      fns = body_items(item, NodeKind.FnDecl)
+      declare_members(module, def, TraitFnKind, Kind.LowerName, fns)
+    }
+    _ -> []
+  }
+  if kind == HandlerKind { collect_inner_handlers(module, def, item) }
+  if kind == EffectKind || kind == TraitKind { set_members(def, members) }
+  Pending(module, def, item, members, ctor)
+}
+
+## A handler without fields still needs a constructor for its value if it has `init`.
+fn has_value(h: Node) -> Bool {
+  has_child(h, NodeKind.FieldList) || item_block(h, NodeKind.HandlerInit).is_some()
+}
+
+## The effect that a handler named `name` may share its name with: one declared earlier in the
+## same module, when the handler is a built-in one of the bundled sources that implements only
+## that effect (`[module.resolution]`). Any other handler with the name of an effect is a
+## duplicate (E2103).
+fn twin_of(module: Int, h: Node, name: String) -> Option[Int]
+  uses { State[World], State[Program] } {
+  if !is_core_module(module) || !declares_only(h) || !has_annotation(h, "intrinsic") {
+    None
+  } else {
+    children_of(h, NodeKind.HandlerEffect) match {
+      [only] -> {
+        path = child_kind(only, NodeKind.Path)
+        segments = path.map(child_tokens).or([]).filter(|t| t.kind == Kind.TypeName)
+        segments match {
+          [t] where token_text(only, t) == name -> keep(
+            keep(entry_of(module, NsType, name), |e| !e.imported).map(|e| e.target),
+            |d| kind_of(d) == EffectKind,
+          )
+          _ -> None
+        }
+      }
+      _ -> None
+    }
+  }
+}
+
+## A variant. Two enums of a module may have variants of the same name: the constructor namespace
+## keeps the first, and `Scope.variants` has them all (`[module.resolution]`).
+fn declare_variant(module: Int, owner: Int, node: Node, t: Token) -> Int
+  uses { State[World], State[Program] } {
+  name = token_text(node, t)
+  at = token_span(module, t)
+  def = alloc_def(name, at, CtorKind, Some(owner))
+  scope = scope_of(module)
+  others = scope.variants.get(name).or([])
+  first = keep(scope.ctors.get(name), |e| !e.imported).and_then(|e| enum_of_variant(e.target))
+  if !others.any(|d| def_of(d).parent == Some(owner)) {
+    variants = scope.variants.insert(name, others.append([def]))
+    set_scope(module, Scope(variants:, ..scope))
+  }
+  if first.is_none() || first == Some(owner) {
+    insert_name(module, NsCtor, name, Entry(def, Some(at), False))
+  }
+  def
+}
+
+## `@intrinsic` is allowed only where `allowed` says, in the bundled core sources.
+pub fn check_intrinsic(module: Int, node: Node, allowed: Bool) -> () uses { State[World] } {
+  annotation(node, "intrinsic") match {
+    None -> ()
+    Some(a) -> {
+      at = node_span(module, a)
+      if !allowed {
+        report(at, "E2202", "`@intrinsic` can only be used on a function without a body")
+      } else if !is_core_module(module) {
+        message = "`@intrinsic` can only be used in the bundled sources"
+        report_help(at, "E2201", message, "use `@external` to bind a host function")
+      }
+    }
+  }
+}
+
+## The inner handlers of a handler, recursively. They are not put in any scope.
+fn collect_inner_handlers(module: Int, outer: Int, h: Node) -> ()
+  uses { State[World], State[Program] } {
+  inner = body_items(h, NodeKind.HandlerDecl).filter_map(|it| {
+    decl_name(it).map(|t| {
+      name = token_text(it, t)
+      at = token_span(module, t)
+      def = alloc_def(name, at, HandlerKind, Some(outer))
+      ctor = if has_value(it) { Some(alloc_def(name, at, CtorKind, Some(def))) } else { None }
+      collect_inner_handlers(module, def, it)
+      (def, ctor)
+    })
+  })
+  if !inner.is_empty() {
+    update_world(|w| World(inner_handlers: w.inner_handlers.insert(outer, inner), ..w))
+  }
+}
+
+## Effect operations, handler members and trait functions. Names may not repeat within a
+## declaration.
+fn declare_members(
+  module: Int,
+  owner: Int,
+  kind: DefKind,
+  name_kind: Kind,
+  nodes: List[Node],
+) -> List[Int]
+  uses { State[World], State[Program] } {
+  (defs, _) = nodes.fold(([], Map.empty()), |(defs, seen), node| {
+    child_token(node, name_kind) match {
+      None -> (defs, seen)
+      Some(t) -> {
+        name = token_text(node, t)
+        at = token_span(module, t)
+        seen.get(name) match {
+          Some(first) -> {
+            duplicate(at, name, Some(first))
+            (defs, seen)
+          }
+          None -> ([alloc_def(name, at, kind, Some(owner)), ..defs], seen.insert(name, at))
+        }
+      }
+    }
+  })
+  defs.reverse()
+}
+
+# ---------------------------------------------------------------------------------------------
+# Imports
+
+pub fn imports(module: Int, root: Node) -> () uses { State[World], State[Program] } {
+  children_of(root, NodeKind.Import).each(|node| {
+    segments = child_kind(node, NodeKind.Path).map(child_tokens).or([]).filter(
+      |t| t.kind == Kind.TypeName,
+    )
+    segments.last() match {
+      None -> ()
+      # The import graph has already reported undefined modules.
+      Some(last) -> lookup_from(world().map, module, segments.map(|t| token_text(node, t))) match {
+        None         -> ()
+        Some(target) -> import_module(module, target, node, last)
+      }
+    }
+  })
+}
+
+fn import_module(module: Int, target: Int, node: Node, last: Token) -> ()
+  uses { State[World], State[Program] } {
+  alias = token_text(node, last)
+  at = token_span(module, last)
+  scope = scope_of(module)
+  scope.modules.get(alias) match {
+    Some(first) -> if first.target != target { duplicate(at, alias, first.range) }
+    None -> {
+      entry = Entry(target, Some(at), True)
+      set_scope(module, Scope(modules: scope.modules.insert(alias, entry), ..scope))
+    }
+  }
+  child_kind(node, NodeKind.ImportList).map(child_tokens).or([]).filter(
+    |t| t.kind == Kind.LowerName || t.kind == Kind.TypeName || t.kind == Kind.UpperName,
+  ).each(|t| import_name(module, target, token_text(node, t), token_span(module, t)))
+}
+
+## The `x` of `import A.B.{x}`. Brings in the pub definitions from every namespace.
+fn import_name(module: Int, target: Int, name: String, at: Span) -> ()
+  uses { State[World], State[Program] } {
+  found = NAMESPACES.filter_map(|ns| {
+    entry_of(target, ns, name).and_then(|e| {
+      if e.imported || hides(module, e.target) { None } else { Some((ns, e.target)) }
+    })
+  })
+  # The variant that is visible here, when it is not the one the namespace keeps. Two of them are
+  # a duplicate.
+  variants = visible_variants(target, module, name)
+  found = variants match {
+    [] -> found
+    [only, ..others] -> {
+      if !others.is_empty() { duplicate(at, name, None) }
+      found.map(|(ns, def)| (ns, if ns == NsCtor { only } else { def }))
+    }
+  }
+  public = found.filter(|(_, def)| def_of(def).is_pub)
+  if found.is_empty() {
+    names = NAMESPACES.flat_map(|ns| declared_names(target, ns, module))
+    undefined_member(at, name, "module `#{module_name(target)}`", names)
+  } else if public.is_empty() {
+    private(at, name, target)
+  } else {
+    public.each(|(ns, def)| {
+      check_old_name(at, name, def)
+      insert_name(module, ns, name, Entry(def, Some(at), True))
+    })
+  }
+}
+
+## Warns if module definitions or imports hide Prelude names. `External` counts as one.
+pub fn warn_prelude_shadowing(module: Int) -> () uses { State[World], State[Program] } {
+  scope = scope_of(module)
+  shadows = |ns, name| prelude_names(ns).get(name).map(|def| !hides(module, def)).or(False)
+  names = NAMESPACES.flat_map(|ns| {
+    names_of(scope, ns).to_list().filter_map(|(name, e)| {
+      if name == "External" || shadows(ns, name) { e.range.map(|at| (at, name)) } else { None }
+    })
+  })
+  # Every variant of the name, not only the one the constructor namespace keeps.
+  variants = scope.variants.to_list().filter(|(name, _)| shadows(NsCtor, name)).flat_map(
+    |(name, defs)| defs.filter_map(|d| def_of(d).span.map(|at| (at, name))),
+  )
+  # A definition hiding both a type and a constructor (type, error) is reported once.
+  names.append(variants).sort_by(
+    |(a, _), (b, _)| Ord.compare((a.start, a.end), (b.start, b.end)),
+  ).fold([], |acc, x| if acc.head() == Some(x) { acc } else { [x, ..acc] }).reverse().each(
+    |(at, name)| report(at, "W2102", "`#{name}` shadows the prelude's `#{name}`"),
+  )
+}

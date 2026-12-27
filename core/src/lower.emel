@@ -1,2662 +1,428 @@
-## Lowering from the typed HIR to the Core IR. Follows `lower.rs` of emela-core.
-##
-## Unlike the reference, which lowers generic code once and monomorphizes the IR afterwards, Graft
-## lowers each instance of a definition separately: a definition with its type arguments, with
-## `TyBound(i)` in the types of its body replaced by them as it goes. So every function in the
-## module is monomorphic, and showing a value always knows its type.
-##
-## Only the instances reachable from the roots (the entry's `main`) are lowered: a work list
-## starts at the roots, and each reference to a fn adds the instance it needs.
-##
-## Not lowered yet: traits, errors, effects, suspension, consts. What cannot be lowered is
-## reported, and the build stops.
-import Std.Array.{Array}
+## Lowering a checked program to the Core IR: what the entry reaches, each definition for the types it is used
+## with. Follows `lower.rs` and `lower/host.rs` of emela-core.
+import Std.Bytes.{Bytes}
+import Std.Map
 import Std.Map.{Map}
+import Std.State
 import Std.State.{State}
+import Check.Export
+import Check.Facts.{
+  Facts,
+  def_of,
+  is_core_module,
+  is_immediate_effect,
+  is_provided_by_host,
+  item_of,
+  local_of,
+  name_of,
+  prelude_def,
+}
+import Check.Groups.{impl_fn}
 import Check.Hir.{
-  Program,
-  Res,
-  ResDef,
-  ResLocal,
-  Literal,
-  LInt,
-  LFloat,
-  LString,
-  BinaryOp,
-  OpAdd,
-  OpSub,
-  OpMul,
-  OpDiv,
-  OpRem,
-  OpEq,
-  OpNe,
-  OpLt,
-  OpLe,
-  OpGt,
-  OpGe,
-  OpAnd,
-  OpOr,
-  OpPipe,
-  OpNot,
-  OpNeg,
-  SText,
-  SInterp,
-  ELit,
-  EInterpolated,
-  EPath,
-  EField,
-  ECall,
-  EUnary,
-  EBinary,
-  EUnit,
-  ETuple,
-  EList,
-  EBlock,
-  EIf,
-  EMatch,
-  ELambda,
-  SLet,
-  SLocalFn,
-  SExpr,
-  PWild,
-  PBind,
-  PLit,
-  PConst,
-  PCtor,
-  PUnit,
-  PTuple,
-  PList,
-  PMissing,
-  IFn,
-  IType,
-  IEnum,
+  ExternalAttr,
+  FnItem,
   ICtor,
-  FnKind,
-  CtorKind,
-  ImplFnKind,
+  IConst,
+  IEffect,
+  IEnum,
+  IError,
+  IFn,
+  ILayer,
+  ITraitFn,
+  IType,
+  Param,
   SourceModule,
-  NoFields,
-  NamedFields,
-  PositionalFields,
 }
-import Check.Hir
-import Check.Ty
-import Check.Ty.{
-  Ty,
-  TyPrim,
-  TyNever,
-  TyTuple,
-  TyList,
-  TyFn,
-  TyNamed,
-  TyBound,
-  PInt,
-  PInt64,
-  PFloat,
-  PBool,
-  PString,
-}
+import Check.IntMap
+import Check.IntMap.{IntMap}
+import Check.Program.{is_exit_code}
+import Check.Signature.{sig_of}
+import Check.Ty.{TyFn}
 import Check.Typeck
-import Check.Layer
-import Check.Traits
-import Check.Numbers
-import Check.Signature
-import Check.Tylower
-import Check.Tylower.{def_of, con_def}
-import Check.Groups.{impl_fn, flatten_layer}
+import Cx.{
+  Build,
+  Cx,
+  for_body,
+  new_build,
+  Frame,
+  Init,
+  Job,
+  Made,
+  OfDef,
+  OfDerived,
+  OfLayerArg,
+  Problem,
+  Release,
+  Scope,
+  Value,
+  Whole,
+  build,
+  call_made,
+  define,
+  field_scope,
+  fresh,
+  full_name,
+  init_scope,
+  instance,
+  known,
+  layer_scope,
+  local,
+  mono,
+  new_frame,
+  unsupported,
+  upd,
+  upd_frame,
+}
+import Derive
+import DeriveStd.{derived}
+import Expr.{lower_expr}
+import Fiber.{place}
+import Handler.{handler_part}
 import Ir.{
-  Module,
-  Function,
-  LocalData,
-  EnumDef,
-  VariantDef,
-  FieldsUnit,
-  FieldsPositional,
-  FieldsNamed,
-  Type,
-  CInt,
-  CInt64,
-  CFloat,
-  CBool,
-  CString,
-  CBytes,
-  CArray,
-  CUnit,
-  CNever,
-  CTuple,
-  CList,
-  CEnum,
-  CParam,
-  CFn,
-  CtorRef,
-  Lit,
-  VInt,
-  VInt64,
-  VFloat,
-  VBool,
-  VString,
-  VUnit,
+  Body,
+  Code,
+  Constant,
   Expr,
-  XLit,
-  XVar,
-  XFn,
+  Function,
+  Host,
+  HostExport,
+  HostGlobal,
+  HostImport,
+  HostRef,
+  ModBundled,
+  ModFile,
+  ModNamed,
+  Module,
+  UNIT,
   XLet,
-  XCall,
-  XBuiltin,
-  XCtor,
-  XField,
-  XTuple,
-  XList,
-  XIf,
-  XMatch,
-  XBinary,
-  XUnary,
-  XLambda,
-  XConcat,
-  XSeq,
-  XFail,
-  Direct,
-  Indirect,
-  Arm,
-  Pat,
-  QWild,
-  QBind,
-  QLit,
-  QCtor,
-  QTuple,
-  QList,
-  SLit,
-  SValue,
-  BAdd,
-  BSub,
-  BMul,
-  BDiv,
-  BRem,
-  BEq,
-  BNe,
-  BLt,
-  BLe,
-  BGt,
-  BGe,
-  BAnd,
-  BOr,
-  UNot,
-  UNeg,
-  OpTy,
-  OpInt,
-  OpInt64,
-  OpFloat,
-  OpBool,
-  OpString,
-  OpStructural,
-  empty_module,
-  pure_fn,
-  type_key,
+  XVar,
 }
-import Builtins
+import Mono.{MUNIT, NO_SETS, Sets}
 
-## The lowered module, or what could not be lowered.
-pub enum Lowered {
-  LoweredModule(module: Module)
-  LowerErrors(messages: List[String])
-}
+## The module, and what could not be lowered.
+pub type Lowered(module: Module, problems: List[Problem])
 
-## A function instance to lower: its index in the module, the definition and the type arguments.
-## `role` is 0 for a fn or const, and for a handler 1 for its init, 2 for the function making its
-## handler value from its `self`, 3 for its release.
-type Instance(id: Int, def: Int, args: List[Type], role: Int)
-
-type Lowering(
-  program: Program,
-  checked: Typeck.Checked,
-  module: Module,
-  ## Instance keys → function indices.
-  instances: Map[String, Int],
-  ## Instances to lower, oldest first.
-  queue: List[Instance],
-  ## The type arguments of the instance being lowered.
-  subst: List[Type],
-  ## HIR locals → IR locals.
-  locals: Map[Int, Int],
-  next_local: Int,
-  ## Newest first.
-  errors: List[String],
-  sources: Map[Int, Array[Int]],
-  ## The source file of each module.
-  files: Map[Int, String],
-  ## The built-in Bytes and Array types → their definitions.
-  intrinsic_types: Map[String, Int],
-  ## The local holding the evidence table where the expression being lowered runs.
-  ev: Int,
-  ## The `with` expressions of the definition around the expression, innermost first: the
-  ## evidence table after the handler, and the keys of the effects it provides.
-  withs: List[(Int, List[String])],
-  ## In an init, the cell holding the release of the handler members it opens.
-  opened: Option[Int],
-  ## Function indices → whether the function may suspend.
-  suspending: Map[Int, Bool],
-)
-
-fn st() -> Lowering uses { State[Lowering] } {
-  (use State[Lowering]).get()
-}
-
-fn upd(f: fn(Lowering) -> Lowering) -> () uses { State[Lowering] } {
-  s = use State[Lowering]
-  s.set(f(s.get()))
-}
-
-fn unsupported(what: String) -> Expr uses { State[Lowering] } {
-  upd(|l| Lowering(errors: [what, ..l.errors], ..l))
-  XLit(VUnit)
-}
-
-fn set_module(f: fn(Module) -> Module) -> () uses { State[Lowering] } {
-  upd(|l| Lowering(module: f(l.module), ..l))
-}
-
-## Lowers the instances reachable from the entry's `main`.
 pub fn lower(
-  checked: Typeck.Checked,
+  typed: Typeck.Checked,
   entry: Option[Int],
-  sources: Map[Int, Array[Int]],
-  files: Map[Int, String],
+  files: IntMap[String],
+  sources: IntMap[Bytes],
 ) -> Lowered {
-  program = checked.program
-  main = entry.and_then(|m| program.modules.get(m)).and_then(|items| {
-    items.items.find(|d| def_of(program, d).name == "main" && def_of(program, d).kind == FnKind)
-  })
-  main match {
-    None -> LowerErrors(["the entry has no `main`"])
-    Some(root) -> {
-      start = Lowering(
-        program,
-        checked,
-        empty_module(),
-        Map.empty(),
-        [],
-        [],
-        Map.empty(),
-        0,
-        [],
-        sources,
-        files,
-        Map.empty(),
-        -1,
-        [],
-        None,
-        Map.empty(),
+  x = typed.facts
+  no_effects: IntMap[Sets] = IntMap.empty()
+  effects = x.program.items.fold(no_effects, |m, def, item| {
+    item match {
+      IEffect(_) -> m.insert(
+        def,
+        Sets(False, !is_immediate_effect(x, def), !is_provided_by_host(x, def)),
       )
-      (_, done) = State.run(start, || {
-        instance(root, [])
-        drain()
-      })
-      if done.errors.is_empty() {
-        LoweredModule(done.module)
-      } else {
-        LowerErrors(done.errors.reverse())
-      }
+      _ -> m
     }
-  }
+  })
+  c = Cx(
+    x,
+    typed.sigs,
+    typed.traits,
+    typed.types,
+    typed.waiting,
+    sources,
+    files,
+    effects,
+    bundled(x),
+    lower_expr,
+    |types, def| Typeck.with_body(typed, types, def),
+  )
+  (module, done) = State.run(new_build(typed.types), || {
+    main = typed.main.map(|m| entry_main(c, m))
+    exports = Export.host_exports(x.program, entry, typed.entry_exports).filter_map(|e| {
+      names = e.exports.filter(|a| a.target == "js").map(|a| a.args)
+      if names.is_empty() { None } else { Some(host_export(c, e.def, names)) }
+    })
+    drain(c)
+    scheduler = if build().functions.any(|f| {
+      f.suspends || f.name.starts_with("Rootstock_Scheduler_")
+    }) {
+      SCHEDULER.map(|(name, f)| {
+        (name, instance(c, known(c, "Rootstock.Scheduler.#{f}"), [], Whole).name)
+      })
+    } else {
+      []
+    }
+    drain(c)
+    shows = error_shows(c, 0)
+    Module(
+      build().functions.reverse(),
+      build().ctors.values(),
+      shows,
+      scheduler,
+      main,
+      exports,
+      Export.is_http_service(x.program, typed.entry_exports),
+    )
+  })
+  Lowered(module, done.problems.sort_by(|p, q| Ord.compare(place_of(p), place_of(q))))
 }
 
-fn drain() -> () uses { State[Lowering] } {
-  st().queue match {
+fn place_of(p: Problem) -> (Int, Int) {
+  p.span.map(|s| (s.module, s.start)).or((-1, 0))
+}
+
+## What the runtime calls of the scheduler, by its names there.
+const SCHEDULER = [
+  ("start", "start"),
+  ("stalled", "stalled"),
+  ("abandon", "abandon"),
+  ("interrupt_launch", "interrupt_launch"),
+  ("is_interrupting", "is_interrupting"),
+  ("checkpoint", "checkpoint"),
+  ("host_wait", "host_wait"),
+  ("hold", "hold"),
+  ("released", "released"),
+  ("release_failed", "release_failed"),
+]
+
+## The definitions of the bundled sources by `Module.name`, those of the Prelude by their names.
+fn bundled(x: Facts) -> Map[String, Int] {
+  none: Map[String, Int] = Map.empty()
+  all = x.program.items.fold(none, |found, def, item| {
+    data = def_of(x, def)
+    counts = item match {
+      IFn(_)    -> True
+      IType(_)  -> True
+      IEnum(_)  -> True
+      IError(_) -> True
+      IConst(_) -> True
+      ICtor(_)  -> True
+      _         -> False
+    }
+    data.module match {
+      SourceModule(m) where counts && is_core_module(x, m) -> {
+        path = x.program.modules.get(m).map(|i| i.name).or([])
+        name = "#{String.join(path, ".")}.#{data.name}"
+        is_type = item match {
+          IType(_) -> True
+          _        -> False
+        }
+        # The constructor of a type wins over the type.
+        if is_type && found.contains(name) { found } else { found.insert(name, def) }
+      }
+      _ -> found
+    }
+  })
+  x.program.prelude.fold(all, |m, def| {
+    name = name_of(x, def)
+    prelude_def(x, name).map(|d| m.insert(name, d)).or(m)
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Jobs
+
+fn drain(c: Cx) -> () uses { State[Build] } {
+  build().queue match {
     [] -> ()
-    [next, ..rest] -> {
-      upd(|l| Lowering(queue: rest, ..l))
-      lower_fn(next)
-      drain()
+    [job, ..rest] -> {
+      upd(|b| Build(queue: rest, ..b))
+      run_job(c, job)
+      drain(c)
     }
   }
 }
 
-# ---------------------------------------------------------------------------------------------
-# Instances
-
-## The function index of `def` instantiated with `args`, queued for lowering the first time.
-fn instance(def: Int, args: List[Type]) -> Int uses { State[Lowering] } {
-  instance_of(def, args, 0)
-}
-
-fn instance_of(def: Int, args: List[Type], role: Int) -> Int uses { State[Lowering] } {
-  key = "#{role}:#{def}#{String.concat(args.map(|a| "/#{type_key(a)}"))}"
-  st().instances.get(key) match {
-    Some(id) -> id
-    None -> {
-      id = st().instances.size()
-      suspends = instance_suspends(def, args, role)
-      upd(
-        |l| Lowering(
-          suspending: l.suspending.insert(id, suspends),
-          instances: l.instances.insert(key, id),
-          queue: l.queue.append([Instance(id, def, args, role)]),
-          ..l,
-        ),
-      )
-      id
-    }
-  }
-}
-
-## The name of a definition in the output: its module's path and its name (`Std_Process_exit`).
-fn def_name(def: Int) -> String {
-  program = st().program
-  data = def_of(program, def)
-  module = data.module match {
-    SourceModule(m) -> program.modules.get(m).map(|items| items.name).or([])
-    _               -> []
-  }
-  # An inner handler is named after its outer handler too (`MemFiles_Open`).
-  outer = data.parent.and_then(|p| {
-    if data.kind == Hir.HandlerKind && def_of(program, p).kind == Hir.HandlerKind {
-      Some(def_of(program, p).name)
-    } else {
-      None
-    }
-  })
-  String.join(module.append(outer.map(|o| [o]).or([])).append([data.name]), "_")
-}
-
-fn lower_fn(inst: Instance) -> () uses { State[Lowering] } {
-  if inst.role == 4 {
-    lower_derived(inst)
-  } else if inst.role != 0 {
-    lower_handler_part(inst)
-  } else {
-    lower_plain_fn(inst)
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Sets and suspension
-
-## A call of the function `f`, which suspends as the function does.
-fn direct(f: Int, args: List[Expr], fails: Bool) -> Expr uses { State[Lowering] } {
-  XCall(Direct(f, []), args, fails, st().suspending.get(f).or(False))
-}
-
-## What decides how a function with an error or effect set is called (`SetSummary` of the
-## reference): whether it may fail (as an E), may suspend (as an R: not Immediate), and has an
-## effect other than Async. A set type parameter `RBound(i)` is the summary in `subst[i]`.
-fn summary(row: Ty.Row, subst: List[Type]) -> Ir.SetSummary uses { State[Lowering] } {
-  program = st().program
-  async_def = Tylower.prelude_def(program, "Async")
-  of_tag = |t: Ty.Tag| Ir.SetSummary(
-    True,
-    !Signature.is_immediate_effect(program, t.def),
-    Some(t.def) != async_def,
-    [],
-  )
-  row.elems.fold(Ir.SetSummary(False, False, False, []), |acc, e| {
-    part = e match {
-      Ty.RTag(t) -> of_tag(t)
-      Ty.RCap(c) -> of_tag(c.tag)
-      Ty.RBound(i) -> subst.get(i) match {
-        Some(Ir.CSet(s2)) -> s2
-        _                 -> Ir.SetSummary(True, True, True, [])
+fn run_job(c: Cx, job: Job) -> () uses { State[Build] } {
+  job match {
+    OfDef(def, args, part, made) -> {
+      c = for_body(c, def)
+      scope = part match {
+        Whole -> Scope(def, args, None)
+        Init  -> init_scope(c, def, args)
+        _     -> field_scope(c, def, args)
       }
-      Ty.ROf(_)  -> Ir.SetSummary(True, False, False, [])
-      _          -> Ir.SetSummary(False, False, False, [])
-    }
-    Ir.SetSummary(acc.fails || part.fails, acc.suspends || part.suspends, acc.ev || part.ev, [])
-  })
-}
-
-## Whether a function value of type `ty` may suspend when called.
-fn fn_suspends(ty: Type) -> Bool {
-  ty match {
-    CFn(f) -> f.suspends
-    _      -> False
-  }
-}
-
-## The type arguments of a reference to `def`: its set type parameters are given the summaries of
-## the sets they are instantiated with.
-fn ref_args(expr: Int, def: Int) -> List[Type] uses { State[Lowering] } {
-  types = st().checked.types
-  tys = type_args(expr)
-  rows = types.type_rows.get(expr).or([])
-  params = Signature.get(st().checked.sigs, def).map(|s| s.scheme.params).or([])
-  tys.enumerate().map(|(i, t)| {
-    set = params.get(i).map(|p| p.kind == Ty.SetParamKind).or(False)
-    if set {
-      Ir.CSet(
-        rows.get(i).map(|r| summary(r, st().subst)).or(Ir.SetSummary(False, False, False, [])),
-      )
-    } else {
-      t
-    }
-  })
-}
-
-## Whether an instance may suspend: its R with the type arguments placed. A handler's init and
-## release may suspend as its dependencies do.
-fn instance_suspends(def: Int, args: List[Type], role: Int) -> Bool uses { State[Lowering] } {
-  external_suspend = st().program.items.get(def) match {
-    Some(IFn(f)) -> f.is_external && f.sig.is_suspend
-    _            -> False
-  }
-  role match {
-    0 if external_suspend -> True
-    0 -> Signature.get(st().checked.sigs, def).map(|s| s.scheme.ty) match {
-      Some(TyFn(f)) -> summary(f.uses, args).suspends
-      _             -> False
-    }
-    2                     -> False
-    _                     -> handler_suspends(def)
-  }
-}
-
-## Whether what a handler's bodies do may suspend: its dependencies are not Immediate.
-fn handler_suspends(hdl: Int) -> Bool uses { State[Lowering] } {
-  st().checked.facts.uses.get(hdl).map(|r| summary(r, []).suspends).or(False)
-}
-
-## Whether the effect operation `op` is declared `suspend fn`.
-fn op_is_suspend(op: Int) -> Bool uses { State[Lowering] } {
-  st().program.items.get(op) match {
-    Some(Hir.IOp(o)) -> o.sig.is_suspend
-    _                -> False
-  }
-}
-
-## Every function and lambda takes the evidence table as its last parameter (the reference passes
-## it only to those whose R needs it); calls pass the caller's.
-fn fresh_ev() -> Int uses { State[Lowering] } {
-  ev = fresh_local("ev", Ir.CEvidence, None)
-  upd(|l| Lowering(ev:, ..l))
-  ev
-}
-
-## Runs `f` for the body of a closure, which takes its own evidence table. Returns its local.
-## `use E` in a closure looks at the `with`s around it in the same definition first, then at its
-## caller: the closure's evidence is the caller's with those handlers on top.
-fn in_closure(f: fn() -> Expr uses { State[Lowering] }) -> (Int, Expr) uses { State[Lowering] } {
-  outer = st().ev
-  ev = fresh_ev()
-  withs = st().withs
-  (_, bindings) = withs.fold(([], []), |(seen, acc), (w, keys)| {
-    keys.fold((seen, acc), |(s, a), k| {
-      if s.any(|x| x == k) { (s, a) } else { (s.append([k]), a.append([(k, Ir.XUse(XVar(w), k))])) }
-    })
-  })
-  out = if bindings.is_empty() {
-    f()
-  } else {
-    inner = fresh_ev()
-    body = f()
-    XLet(inner, Ir.XProvide(Some(XVar(ev)), bindings), body)
-  }
-  upd(|l| Lowering(ev: outer, ..l))
-  (ev, out)
-}
-
-fn ev_var() -> Expr uses { State[Lowering] } {
-  XVar(st().ev)
-}
-
-fn lower_plain_fn(inst: Instance) -> () uses { State[Lowering] } {
-  upd(|l| Lowering(withs: [], ..l))
-  program = st().program
-  def = inst.def
-  parts = program.items.get(def) match {
-    Some(IFn(f))          -> Some((f.sig.params, f.body))
-    Some(Hir.IConst(c))   -> Some(([], Some(c.value)))
-    Some(Hir.ITraitFn(f)) -> Some((f.sig.params, f.body))
-    Some(_)               -> None
-    None                  -> impl_fn(program, def).map(|(_, f)| (f.params, f.body))
-  }
-  external = program.items.get(def) match {
-    Some(IFn(f)) if f.is_external -> Some(f)
-    _                             -> None
-  }
-  (parts, external) match {
-    (Some((params, _)), Some(f)) -> {
-      upd(|l| Lowering(locals: Map.empty(), subst: inst.args, ..l))
-      locals = params.map(|p| new_local(p.local))
-      bindings = f.externals.map(|x| Ir.ExternalBinding(x.target, host_ref(def, x.args)))
-      ret = Signature.get(st().checked.sigs, def).map(|sig| sig.scheme.ty) match {
-        Some(TyFn(t)) -> lower_type(t.ret)
-        _             -> CUnit
-      }
-      name = "#{def_name(def)}$#{inst.id}"
-      fun = Function(
-        name,
-        False,
-        locals,
-        ret,
-        0,
-        False,
-        XLit(VUnit),
-        Some(Ir.External(bindings)),
-        f.sig.is_suspend,
-        False,
-        def_of(program, def).name,
-      )
-      set_module(|m| Module(functions: m.functions.insert(inst.id, fun), ..m))
-    }
-    (Some((params, Some(body))), None) -> {
-      upd(|l| Lowering(locals: Map.empty(), subst: inst.args, ..l))
-      main = def_of(program, def).name == "main" && inst.id == 0
-      constant = def_of(program, def).kind == Hir.ConstKind
-      plain = params.map(|p| new_local(p.local))
-      ev = fresh_ev()
-      # The launcher calls `main`, and a const is called, without an evidence table.
-      locals = if main || constant { plain } else { plain.append([ev]) }
-      ret = expr_type(body)
-      body0 = lower_expr(body)
-      lowered = if main || constant { XLet(ev, Ir.XProvide(None, []), body0) } else { body0 }
-      name = if main { "main" } else { "#{def_name(def)}$#{inst.id}" }
-      # The exit code `main` returns is set by `exit_with` of Std.Process.
-      exit_with = if main { exit_code_setter(ret) } else { None }
-      value = exit_with.map(|f| direct(f, [lowered, ev_var()], False)).or(lowered)
-      display = def_of(program, def).name
-      suspends = st().suspending.get(inst.id).or(False)
-      fun = Function(name, main, locals, ret, 0, False, value, None, suspends, constant, display)
-      set_module(|m| Module(functions: m.functions.insert(inst.id, fun), ..m))
-    }
-    _ -> {
-      unsupported("a fn without a body: #{def_name(def)}")
-      ()
-    }
-  }
-}
-
-## What an `@external` points to: a global name, or a name exported by a module. A module written
-## `./x.mjs` in a bundled source is a bundled file (`std/x.mjs`); in a project source, a file next
-## to it.
-fn host_ref(def: Int, args: List[String]) -> Ir.HostRef uses { State[Lowering] } {
-  args match {
-    [module, name] -> {
-      program = st().program
-      bundled = def_of(program, def).module match {
-        SourceModule(m) -> program.modules.get(m).map(|items| items.is_core).or(False)
-        _               -> False
-      }
-      file = String.concat(module.code_points().drop(2).filter_map(String.from_code_point))
-      host = if module.starts_with("./") && bundled {
-        Ir.ModBundled("std/#{file}")
-      } else if module.starts_with("./") || module.starts_with("../") {
-        # A file next to the declaring source, by its path from there.
-        source = def_of(program, def).module match {
-          SourceModule(m) -> st().files.get(m).or("")
-          _               -> ""
-        }
-        cps = source.code_points()
-        slash = cps.enumerate().fold(-1, |acc, (i, c)| if c == 47 { i } else { acc })
-        dir = String.concat(cps.take(slash).filter_map(String.from_code_point))
-        Ir.ModFile(if dir == "" { module } else { "#{dir}/#{module}" })
-      } else {
-        Ir.ModNamed(module)
-      }
-      Ir.HostImport(host, name)
-    }
-    [name] -> Ir.HostGlobal(name)
-    _      -> Ir.HostGlobal("undefined")
-  }
-}
-
-## For an `ExitCode` of Std.Process, the instance of its `exit_with`.
-fn exit_code_setter(ret: Type) -> Option[Int] uses { State[Lowering] } {
-  program = st().program
-  ret match {
-    CEnum(def, []) if def_name(def) == "Std_Process_ExitCode" -> {
-      module = def_of(program, def).module match {
-        SourceModule(m) -> program.modules.get(m)
-        _               -> None
-      }
-      module.and_then(|items| items.items.find(|d| def_of(program, d).name == "exit_with")).map(
-        |d| instance(d, []),
-      )
-    }
-    _ -> None
-  }
-}
-
-## Allocates the IR local for a HIR local.
-fn new_local(local: Int) -> Int uses { State[Lowering] } {
-  l = st()
-  hint = l.program.locals.get(local).map(|d| d.name).or("v")
-  ty = l.checked.types.locals.get(local).map(lower_type).or(CUnit)
-  fresh_local(hint, ty, Some(local))
-}
-
-fn fresh_local(hint: String, ty: Type, hir: Option[Int]) -> Int uses { State[Lowering] } {
-  id = st().next_local
-  upd(|x| {
-    locals = hir.map(|h| x.locals.insert(h, id)).or(x.locals)
-    Lowering(
-      next_local: id + 1,
-      locals:,
-      module: Module(locals: x.module.locals.insert(id, LocalData(hint, ty)), ..x.module),
-      ..x,
-    )
-  })
-  id
-}
-
-fn expr_type(expr: Int) -> Type uses { State[Lowering] } {
-  st().checked.types.exprs.get(expr).map(lower_type).or(CUnit)
-}
-
-# ---------------------------------------------------------------------------------------------
-# Types
-
-## The IR type of a checked type, with the type parameters of the instance being lowered
-## replaced by its type arguments.
-fn lower_type(ty: Ty) -> Type uses { State[Lowering] } {
-  convert(ty, st().subst)
-}
-
-## `TyBound(i)` becomes `subst[i]`, or `CParam(i)` past its end (in the field types of enums). A
-## type variable left undetermined becomes `()`.
-fn convert(ty: Ty, subst: List[Type]) -> Type uses { State[Lowering] } {
-  c = |t: Ty| convert(t, subst)
-  ty match {
-    TyPrim(PInt)       -> CInt
-    TyPrim(PInt64)     -> CInt64
-    TyPrim(PFloat)     -> CFloat
-    TyPrim(PBool)      -> CBool
-    TyPrim(PString)    -> CString
-    TyNever            -> CNever
-    TyTuple(elems)     -> CTuple(elems.map(c))
-    TyList(elem)       -> CList(c(elem))
-    TyFn(f) -> {
-      e = summary(f.fails, subst)
-      r = summary(f.uses, subst)
-      CFn(Ir.FnType(f.params.map(c), c(f.ret), e.fails, r.suspends, r.ev))
-    }
-    TyBound(i)         -> subst.get(i).or(CParam(i))
-    TyNamed(con, args) -> named_type(con_def(st().checked.table, con), args.map(c))
-    _                  -> CUnit
-  }
-}
-
-## A named type: the built-in Bytes and Array, or an enum (registered on first use).
-fn named_type(def: Int, args: List[Type]) -> Type uses { State[Lowering] } {
-  program = st().program
-  program.items.get(def) match {
-    Some(IType(t)) if t.is_intrinsic -> {
-      ty = args.head().map(CArray).or(CBytes)
-      key = if args.is_empty() { "Bytes" } else { "Array" }
-      upd(|l| Lowering(intrinsic_types: l.intrinsic_types.insert(key, def), ..l))
-      ty
-    }
-    _ -> {
-      enum_def(def)
-      ty = CEnum(def, args)
-      register_show(ty, def)
-      ty
-    }
-  }
-}
-
-## A type with a written Show impl is shown through it. Option's impl in core shows the same as
-## its structure.
-fn register_show(ty: Type, def: Int) -> () uses { State[Lowering] } {
-  key = type_key(ty)
-  if !st().module.show_impls.contains(key) && def != option_def() {
-    show_trait = Tylower.prelude_def(st().program, "Show")
-    written = show_trait.and_then(|t| written_impl_fn(t, def, "show"))
-    when_some(written, |(f, head)| {
-      args = impl_args(head, ty)
-      # Recorded before the instance, so a recursive type ends.
-      set_module(|m| Module(show_impls: m.show_impls.insert(key, -1), ..m))
-      id = instance(f, args)
-      set_module(|m| Module(show_impls: m.show_impls.insert(key, id), ..m))
-    })
-  }
-}
-
-fn when_some[A](o: Option[A], f: fn(A) -> ()) -> () {
-  o match {
-    Some(x) -> f(x)
-    None    -> ()
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Traits
-
-## The written impl of `trait_def` for the type `head` and its fn `name`, with the impl's head.
-## None for a derived impl, or an impl without that fn.
-fn written_impl_fn(trait_def: Int, head: Int, name: String) -> Option[(Int, Traits.ImplHead)]
-  uses { State[Lowering] } {
-  traits = st().checked.traits
-  if traits.derived.contains((trait_def, head)) {
-    None
-  } else {
-    traits.impls.get((trait_def, head)).and_then(|impl_def| {
-      found = st().program.items.get(impl_def) match {
-        Some(Hir.IImpl(item)) -> item.fns.find(|f| f.name.name == name).map(|f| f.def)
-        _                     -> None
-      }
-      found.and_then(|f| traits.heads.get(impl_def).map(|h| (f, h)))
-    })
-  }
-}
-
-## The impl's type arguments: what its type parameters stand for in the concrete type `ty`.
-fn impl_args(head: Traits.ImplHead, ty: Type) -> List[Type] uses { State[Lowering] } {
-  bound = match_type(head.self_ty, ty, Map.empty())
-  List.range(0, head.params.length()).map(|i| bound.get(i).or(CUnit))
-}
-
-fn match_type(pattern: Ty, ty: Type, acc: Map[Int, Type]) -> Map[Int, Type] {
-  (pattern, ty) match {
-    (TyBound(i), _)                -> acc.insert(i, ty)
-    (TyNamed(_, ps), CEnum(_, ts)) -> ps.zip(ts).fold(acc, |a, (p, t)| match_type(p, t, a))
-    (TyNamed(_, ps), CArray(t))    -> ps.head().map(|p| match_type(p, t, acc)).or(acc)
-    (TyList(p), CList(t))          -> match_type(p, t, acc)
-    (TyTuple(ps), CTuple(ts))      -> ps.zip(ts).fold(acc, |a, (p, t)| match_type(p, t, a))
-    _                              -> acc
-  }
-}
-
-## The definition of the head of a type, as the type checker's impl table has it.
-fn head_def(ty: Type) -> Option[Int] uses { State[Lowering] } {
-  program = st().program
-  prelude = |name: String| Tylower.prelude_def(program, name)
-  ty match {
-    CEnum(id, _) -> Some(id)
-    CInt         -> prelude("Int")
-    CInt64       -> prelude("Int64")
-    CFloat       -> prelude("Float")
-    CBool        -> prelude("Bool")
-    CString      -> prelude("String")
-    CList(_)     -> prelude("List")
-    CArray(_)    -> st().intrinsic_types.get("Array")
-    CBytes       -> st().intrinsic_types.get("Bytes")
-    _            -> None
-  }
-}
-
-## A call of the trait function `def` with the type arguments `targs` (Self first): the impl's fn
-## for Self, the trait's default body, or what the compiler provides for built-in and derived
-## impls (`==`, the structural comparison, the structural show).
-fn trait_call(def: Int, targs: List[Type], args: List[Expr]) -> Expr uses { State[Lowering] } {
-  program = st().program
-  data = def_of(program, def)
-  self_ty = targs.head().or(CUnit)
-  trait_def = data.parent.or(-1)
-  name = data.name
-  written = head_def(self_ty).and_then(|h| written_impl_fn(trait_def, h, name))
-  written match {
-    Some((f, head)) -> {
-      id = instance(f, impl_args(head, self_ty).append(targs.drop(1)))
-      direct(id, args.append([ev_var()]), declared_fails(def))
-    }
-    None -> {
-      trait_name = def_of(program, trait_def).name
-      prelude = trait_name == "Eq" || trait_name == "Ord" || trait_name == "Show"
-      default = program.items.get(def) match {
-        Some(Hir.ITraitFn(t)) -> t.body.is_some()
-        _                     -> False
-      }
-      std_derive = ["Encode", "Decode", "ObjectKey", "Shaped"].any(|t| t == trait_name)
-      derived = head_def(self_ty).map(|h| st().checked.traits.derived.contains((trait_def, h))).or(
-        False,
-      )
-      if std_derive && derived && derive_op(def) != "" {
-        f = instance_of(def, [self_ty], 4)
-        direct(f, args.append([ev_var()]), declared_fails(def))
-      } else if default && !prelude {
-        direct(instance(def, targs), args.append([ev_var()]), declared_fails(def))
-      } else {
-        builtin_trait_call(trait_name, name, self_ty, args)
-      }
-    }
-  }
-}
-
-## What the compiler provides for the Prelude's Eq, Ord and Show on built-in and derived impls.
-fn builtin_trait_call(trait_name: String, name: String, ty: Type, args: List[Expr]) -> Expr
-  uses { State[Lowering] } {
-  a = args.get(0).or(XLit(VUnit))
-  b = args.get(1).or(XLit(VUnit))
-  (trait_name, name) match {
-    ("Eq", "eq") if structural_eq(ty, []) -> XBinary(BEq, op_ty(ty), a, b)
-    ("Eq", "eq") -> {
-      eq_def = Tylower.prelude_def(st().program, "Eq").and_then(|t| {
-        st().program.items.get(t) match {
-          Some(Hir.ITrait(tr)) -> tr.fns.find(|d| def_of(st().program, d).name == "eq")
-          _                    -> None
-        }
-      }).or(-1)
-      direct(instance_of(eq_def, [ty], 4), [a, b, ev_var()], False)
-    }
-    ("Ord", "compare") -> {
-      when_some(Tylower.prelude_def(st().program, "Ordering"), |o| {
-        enum_def(o)
-        set_module(|m| Module(ordering: Some(o), ..m))
-      })
-      XBuiltin("$compareValues", [ty], [a, b])
-    }
-    ("Show", "show") -> XBuiltin("$showValue", [ty], [a])
-    _                -> unsupported("#{trait_name}.#{name} of a built-in or derived impl")
-  }
-}
-
-## Registers the enum of a type, enum or error definition, with the field types of its variants
-## in terms of its type parameters.
-fn enum_def(def: Int) -> () uses { State[Lowering] } {
-  if !st().module.enums.contains(def) {
-    program = st().program
-    # Registered first, so recursive types end.
-    placeholder = EnumDef(def_name(def), 0, [], False, False, False)
-    set_module(|m| Module(enums: m.enums.insert(def, placeholder), ..m))
-    (params, ctors, is_error) = program.items.get(def) match {
-      Some(IType(t))        -> (t.type_params.length(), t.ctor.map(|c| [c]).or([]), False)
-      Some(IEnum(e))        -> (e.type_params.length(), e.variants, False)
-      Some(Hir.IError(_))   -> (0, [def], True)
-      Some(Hir.IHandler(h)) -> (0, h.ctor.map(|c| [c]).or([]), False)
-      _                     -> (0, [], False)
-    }
-    variants = ctors.map(variant_def)
-    name = if def == option_def() { "Option" } else { def_name(def) }
-    external = program.items.get(def) match {
-      Some(IType(t)) -> t.ctor.is_none()
-      _              -> False
-    }
-    show_def = Tylower.prelude_def(program, "Show")
-    shown = program.items.get(def) match {
-      Some(Hir.IError(e)) -> e.derives.any(|(r, _)| Some(r) == show_def.map(ResDef))
-      _                   -> False
-    }
-    done = EnumDef(name, params, variants, is_error, external, shown)
-    set_module(|m| Module(enums: m.enums.insert(def, done), ..m))
-  }
-}
-
-fn option_def() -> Int uses { State[Lowering] } {
-  Tylower.prelude_def(st().program, "Option").or(-1)
-}
-
-fn ctor_fields(ctor: Int) -> Hir.Fields uses { State[Lowering] } {
-  st().program.items.get(ctor) match {
-    Some(ICtor(c))      -> c.fields
-    Some(Hir.IError(e)) -> e.fields
-    _                   -> NoFields
-  }
-}
-
-fn variant_def(ctor: Int) -> VariantDef uses { State[Lowering] } {
-  name = def_of(st().program, ctor).name
-  sig_ty = Signature.get(st().checked.sigs, ctor).map(|s| s.scheme.ty)
-  tys = sig_ty match {
-    Some(TyFn(f)) -> f.params.map(|p| convert(p, []))
-    _             -> []
-  }
-  fields = ctor_fields(ctor) match {
-    NoFields            -> FieldsUnit
-    NamedFields(fs)     -> FieldsNamed(fs.map(|f| f.name))
-    PositionalFields(t) -> FieldsPositional(t.length())
-  }
-  VariantDef(name, fields, tys)
-}
-
-## The constructor reference of a constructor definition.
-fn ctor_ref(ctor: Int) -> CtorRef uses { State[Lowering] } {
-  program = st().program
-  program.items.get(ctor) match {
-    Some(ICtor(c)) -> {
-      enum_def(c.owner)
-      index = program.items.get(c.owner) match {
-        Some(IEnum(e)) -> e.variants.enumerate().find(|(_, v)| v == ctor).map(|(i, _)| i).or(0)
-        _              -> 0
-      }
-      CtorRef(c.owner, index)
-    }
-    _ -> {
-      enum_def(ctor)
-      CtorRef(ctor, 0)
-    }
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Expressions
-
-fn lower_expr(expr: Int) -> Expr uses { State[Lowering] } {
-  program = st().program
-  program.exprs.get(expr) match {
-    None -> unsupported("a missing expression")
-    Some(e) -> e.kind match {
-      ELit(lit)             -> XLit(literal(lit, expr_type(expr)))
-      EUnit                 -> XLit(VUnit)
-      EPath(ResLocal(local)) -> st().locals.get(local).map(XVar).or(XLit(VUnit))
-      EPath(ResDef(def))    -> def_value(expr, def)
-      EInterpolated(parts) -> XConcat(
-        parts.map(|p| {
-          p match {
-            SText(text) -> SLit(text)
-            SInterp(x)  -> SValue(lower_expr(x), expr_type(x))
-          }
-        }),
-      )
-      ECall(callee, args)   -> lower_call(expr, callee, args.map(|a| a.value))
-      EField(base, _)       -> field_value(expr, base)
-      EBinary(OpPipe, lhs, rhs) -> program.exprs.get(rhs).map(|r| r.kind) match {
-        Some(ECall(callee, args)) -> lower_call(expr, callee, [lhs, ..args.map(|a| a.value)])
-        _                         -> lower_call(expr, rhs, [lhs])
-      }
-      EBinary(op, lhs, rhs) -> lower_binary(op, lhs, rhs)
-      EUnary(OpNot, operand) -> XUnary(UNot, OpBool, lower_expr(operand))
-      EUnary(OpNeg, operand) -> XUnary(UNeg, op_ty(expr_type(operand)), lower_expr(operand))
-      ETuple(elems)         -> XTuple(elems.map(lower_expr))
-      EList(elems, rest) -> {
-        elem = expr_type(expr) match {
-          CList(t) -> t
-          _        -> CUnit
-        }
-        XList(elem, elems.map(lower_expr), rest.map(lower_expr))
-      }
-      EIf(c, t, el)         -> XIf(lower_expr(c), lower_expr(t), el.map(lower_expr).or(XLit(VUnit)))
-      EBlock(block)         -> lower_block(block.stmts, block.tail)
-      EMatch(scrutinee, arms) -> {
-        s = lower_expr(scrutinee)
-        XMatch(
-          s,
-          arms.map(|arm| {
-            pat = lower_pat(arm.pat)
-            Arm(pat, arm.guard.map(lower_expr), lower_expr(arm.body))
-          }),
-        )
-      }
-      ELambda(params, body) -> {
-        locals = params.map(|p| new_local(p.local))
-        (ev, lowered) = in_closure(|| lower_expr(body))
-        ty = expr_type(expr)
-        XLambda(locals.append([ev]), ty, lowered, fn_suspends(ty))
-      }
-      Hir.EUpdate(ctor, _, base) -> lower_update(expr, ctor, base)
-      Hir.EAssert(cond)     -> lower_assert(cond)
-      Hir.EFail(inner)      -> XFail(lower_expr(inner))
-      Hir.EEscape(inner, arms) -> {
-        body = lower_expr(inner)
-        Ir.XEscape(
-          body,
-          arms.map(|arm| {
-            pat = lower_pat(arm.pat)
-            Arm(pat, arm.guard.map(lower_expr), lower_expr(arm.body))
-          }),
-        )
-      }
-      Hir.EUse(_, _) -> st().checked.types.exprs.get(expr) match {
-        Some(Ty.TyCap(tags)) -> tags.head() match {
-          Some(t) -> Ir.XUse(ev_var(), effect_key(t))
-          None    -> unsupported("use")
-        }
-        Some(t) -> unsupported("use of #{type_key(lower_type(t))}")
-        None    -> unsupported("use without a type")
-      }
-      Hir.EWith(items, body) -> lower_with(items, body)
-      _                     -> unsupported("this kind of expression")
-    }
-  }
-}
-
-## `C(f: e, ..base)`: the written fields in order, then the others from `base`, evaluated once.
-fn lower_update(expr: Int, ctor: Int, base: Int) -> Expr uses { State[Lowering] } {
-  program = st().program
-  written = program.exprs.get(expr).map(|e| e.kind) match {
-    Some(Hir.EUpdate(_, fields, _)) -> fields
-    _                               -> []
-  }
-  ctor_def = program.exprs.get(ctor).map(|c| c.kind) match {
-    Some(EPath(ResDef(d))) -> Some(d)
-    _                      -> None
-  }
-  ctor_def match {
-    None -> unsupported("this record update")
-    Some(d) -> {
-      ref = ctor_ref(d)
-      names = ctor_fields(d) match {
-        NamedFields(fs) -> fs.map(|f| f.name)
-        _               -> []
-      }
-      # The written fields are evaluated in source order, before `base`.
-      values = written.map(|a| {
-        label = a.label.map(|l| l.name).or("")
-        local = fresh_local(label, expr_type(a.value), None)
-        (label, local, lower_expr(a.value))
-      })
-      b = lower_expr(base)
-      bound = fresh_local("base", expr_type(base), None)
-      args = names.enumerate().map(|(i, n)| {
-        values.find(|(l, _, _)| l == n).map(|(_, local, _)| XVar(local)).or(
-          XField(XVar(bound), ref, i),
-        )
-      })
-      made = XLet(bound, b, XCtor(ref, enum_args(expr), args))
-      values.reverse().fold(made, |acc, (_, local, v)| XLet(local, v, acc))
-    }
-  }
-}
-
-## `assert`: a comparison shows both sides when it is false (spec 13.2).
-fn lower_assert(cond: Int) -> Expr uses { State[Lowering] } {
-  program = st().program
-  text = program.exprs.get(cond).map(|e| source_text(e.span)).or("")
-  comparison = program.exprs.get(cond).map(|e| e.kind) match {
-    Some(EBinary(op, lhs, rhs)) -> {
-      bin = op match {
-        OpEq -> Some(BEq)
-        OpNe -> Some(BNe)
-        OpLt -> Some(BLt)
-        OpLe -> Some(BLe)
-        OpGt -> Some(BGt)
-        OpGe -> Some(BGe)
-        _    -> None
-      }
-      bin.map(|b| (b, lhs, rhs))
-    }
-    _ -> None
-  }
-  comparison match {
-    Some((b, lhs, rhs)) -> {
-      ty = expr_type(lhs)
-      l = lower_expr(lhs)
-      r = lower_expr(rhs)
-      Ir.XAssertCmp(b, op_ty(ty), ty, l, r, text)
-    }
-    None -> Ir.XAssertBool(lower_expr(cond), text)
-  }
-}
-
-## The source text of a span.
-fn source_text(span: Hir.Span) -> String uses { State[Lowering] } {
-  st().sources.get(span.module).map(|src| {
-    String.concat(src.slice(span.start, span.end).to_list().filter_map(String.from_code_point))
-  }).or("")
-}
-
-## A reference to a definition as a value: a constructor without fields, a constructor or fn as a
-## function value, `True` and `False`.
-fn def_value(expr: Int, def: Int) -> Expr uses { State[Lowering] } {
-  program = st().program
-  data = def_of(program, def)
-  bool_value(def) match {
-    Some(b) -> XLit(VBool(b))
-    None -> if data.kind == CtorKind || data.kind == Hir.ErrorKind {
-      ref = ctor_ref(def)
-      if field_count(ctor_fields(def)) == 0 {
-        XCtor(ref, enum_args(expr), [])
-      } else {
-        # A constructor used as a function value.
-        fn_ty = expr_type(expr)
-        ptys = fn_ty match {
-          CFn(f) -> f.params
-          _      -> []
-        }
-        locals = ptys.map(|t| fresh_local("x", t, None))
-        ev = fresh_local("ev", Ir.CEvidence, None)
-        XLambda(locals.append([ev]), fn_ty, XCtor(ref, enum_args(expr), locals.map(XVar)), False)
-      }
-    } else {
-      callable(expr, def) match {
-        Some(f) if data.kind == Hir.ConstKind -> direct(f, [], False)
-        Some(f)                               -> XFn(f, [])
-        None -> {
-          # An intrinsic as a function value: a closure calling the builtin.
-          fn_ty = expr_type(expr)
-          ptys = fn_ty match {
-            CFn(f) -> f.params
-            _      -> []
-          }
-          locals = ptys.map(|t| fresh_local("x", t, None))
-          (ev, made) = in_closure(|| {
-            builtin_call(expr, def, locals.map(XVar)) match {
-              Some(b) -> b
-              None if data.kind == Hir.TraitFnKind -> trait_call(
-                def,
-                type_args(expr),
-                locals.map(XVar),
-              )
-              None    -> unsupported("a reference to #{def_name(def)}")
-            }
-          })
-          XLambda(locals.append([ev]), fn_ty, made, fn_suspends(fn_ty))
-        }
-      }
-    }
-  }
-}
-
-fn field_count(fields: Hir.Fields) -> Int {
-  fields match {
-    NoFields            -> 0
-    NamedFields(fs)     -> fs.length()
-    PositionalFields(t) -> t.length()
-  }
-}
-
-## The type arguments of the enum a constructor reference makes, from its type.
-fn enum_args(expr: Int) -> List[Type] uses { State[Lowering] } {
-  expr_type(expr) match {
-    CEnum(_, args) -> args
-    CFn(f) -> f.ret match {
-      CEnum(_, args) -> args
-      _              -> []
-    }
-    _              -> []
-  }
-}
-
-fn type_args(expr: Int) -> List[Type] uses { State[Lowering] } {
-  st().checked.types.type_args.get(expr).or([]).map(lower_type)
-}
-
-## The function instance a reference to `def` at `expr` calls, for a fn with a body.
-fn callable(expr: Int, def: Int) -> Option[Int] uses { State[Lowering] } {
-  program = st().program
-  kind = def_of(program, def).kind
-  has_body = program.items.get(def) match {
-    Some(Hir.IConst(_)) -> True
-    Some(IFn(f))        -> f.body.is_some() || f.is_external
-    None                -> kind == ImplFnKind
-    _                   -> False
-  }
-  if has_body { Some(instance(def, ref_args(expr, def))) } else { None }
-}
-
-fn lower_call(expr: Int, callee: Int, written: List[Int]) -> Expr uses { State[Lowering] } {
-  program = st().program
-  types = st().checked.types
-  # The arguments by parameter position.
-  slots = types.calls.get(expr).or(written.map(|w| Some(w)))
-  args = slots.map(|s| s.map(lower_expr).or(XLit(VUnit)))
-  callee_kind = program.exprs.get(callee).map(|c| c.kind)
-  target = callee_kind match {
-    Some(EPath(ResDef(def))) -> Some(def)
-    Some(EField(_, _))       -> types.methods.get(callee)
-    _                        -> None
-  }
-  # An operation of a capability: `c.next()`.
-  op = types.ops.get(callee).and_then(|o| {
-    callee_kind match {
-      Some(EField(base, _)) -> Some((o, base))
-      _                     -> None
-    }
-  })
-  # Opening a handler member inside an init: `Files.Open(p)`, `fs.Open(p)`.
-  member = types.members.get(callee).and_then(|m| {
-    if def_of(program, m).kind == Hir.MemberKind { Some(m) } else { None }
-  })
-  (op, member) match {
-    (Some((o, base)), _) if is_fork_op(o) -> fork_call(lower_expr(base), base, o, args)
-    (Some((o, base)), _) -> {
-      h = lower_expr(base)
-      Ir.XOp(
-        h,
-        def_of(program, o).name,
-        args,
-        may_fail(callee),
-        fn_suspends(expr_type(callee)),
-        op_is_suspend(o),
-      )
-    }
-    (None, Some(m)) -> {
-      provider = callee_kind match {
-        Some(EField(base, _)) -> lower_expr(base)
-        _                     -> member_provider(callee, m)
-      }
-      opened_in_init(provider, m, args)
-    }
-    _                                     -> plain_call(expr, callee, target, args)
-  }
-}
-
-fn plain_call(expr: Int, callee: Int, target: Option[Int], args: List[Expr]) -> Expr
-  uses { State[Lowering] } {
-  program = st().program
-  target match {
-    Some(def) -> {
-      data = def_of(program, def)
-      if data.kind == CtorKind || data.kind == Hir.ErrorKind {
-        XCtor(ctor_ref(def), enum_args(expr), args)
-      } else {
-        builtin_call(callee, def, args) match {
-          Some(b)                              -> b
-          None if data.kind == Hir.TraitFnKind -> trait_call(def, ref_args(callee, def), args)
-          None -> callable(callee, def) match {
-            Some(f) -> direct(f, args.append([ev_var()]), may_fail(callee))
-            None    -> unsupported("a call of #{def_name(def)}")
-          }
-        }
-      }
-    }
-    None -> {
-      value = lower_expr(callee)
-      XCall(
-        Indirect(value),
-        args.append([ev_var()]),
-        may_fail(callee),
-        fn_suspends(expr_type(callee)),
-      )
-    }
-  }
-}
-
-## `State.run(initial, body)` (spec 8.8), a handler the runtime provides: a cell holding the
-## state, a handler value reading and writing it under the key of `State[S]`, the call of `body`
-## with it, and the pair of its value and the final state. A failure of `body` propagates.
-fn state_run(run: Int, targs: List[Type], args: List[Expr], run_ty: Type) -> Expr
-  uses { State[Lowering] } {
-  program = st().program
-  state = targs.head().or(CUnit)
-  module = def_of(program, run).module match {
-    SourceModule(m) -> program.modules.get(m).map(|items| items.items).or([])
-    _               -> []
-  }
-  state_effect = module.find(|d| def_of(program, d).name == "State").or(-1)
-  key = "#{def_name(state_effect)}[#{type_key(state)}]"
-  cell = fresh_local("state", CUnit, None)
-  hv = fresh_local("h", CUnit, None)
-  result = fresh_local("result", CUnit, None)
-  value = fresh_local("value", state, None)
-  f = fresh_local("f", CUnit, None)
-  get = || XBuiltin("$cellGet", [], [XVar(cell)])
-  set = |v: Expr| XBuiltin("$cellSet", [], [XVar(cell), v])
-  ops = [
-    ("get", XLambda([], CUnit, get(), False)),
-    ("set", XLambda([value], CUnit, set(XVar(value)), False)),
-    ("update", XLambda([f], CUnit, set(XCall(Indirect(XVar(f)), [get()], False, False)), False)),
-  ]
-  initial = args.get(0).or(XLit(VUnit))
-  body = args.get(1).or(XLit(VUnit))
-  body_suspends = run_ty match {
-    CFn(f) -> f.params.get(1).map(fn_suspends).or(False)
-    _      -> False
-  }
-  call = XCall(
-    Indirect(body),
-    [Ir.XProvide(Some(ev_var()), [(key, XVar(hv))])],
-    True,
-    body_suspends,
-  )
-  XLet(
-    cell,
-    XBuiltin("$cellNew", [], [initial]),
-    XLet(hv, Ir.XHandler("State", ops, []), XLet(result, call, XTuple([XVar(result), get()]))),
-  )
-}
-
-## Whether a call of `callee` may fail: the E of its type is not empty. A set type parameter
-## counts as not empty; checking a result that is not a failure costs only the check.
-fn may_fail(callee: Int) -> Bool uses { State[Lowering] } {
-  st().checked.types.exprs.get(callee) match {
-    Some(TyFn(f)) -> !f.fails.elems.is_empty()
-    _             -> False
-  }
-}
-
-## A call of an `@intrinsic` fn: the builtin with the type arguments of the reference.
-fn builtin_call(callee: Int, def: Int, args: List[Expr]) -> Option[Expr] uses { State[Lowering] } {
-  program = st().program
-  intrinsic = program.items.get(def) match {
-    Some(IFn(f)) -> f.is_intrinsic
-    _            -> False
-  }
-  if intrinsic {
-    data = def_of(program, def)
-    module = data.module match {
-      SourceModule(m) -> program.modules.get(m).map(|items| String.join(items.name, ".")).or("")
-      _               -> ""
-    }
-    fiber_module = [
-      "Std.Fiber",
-      "Std.Exit",
-      "Std.Deferred",
-      "Std.Semaphore",
-      "Std.Queue",
-      "Std.Cause",
-    ].any(|m| m == module)
-    if module == "Std.State" && data.name == "run" {
-      Some(state_run(def, ref_args(callee, def), args, expr_type(callee)))
-    } else if fiber_module {
-      Some(fiber_call(module, data.name, callee, args))
-    } else {
-      Builtins.runtime_name(module, data.name) match {
-        Some(name) -> Some(XBuiltin(name, type_args(callee), args))
-        None       -> Some(unsupported("the intrinsic #{module}.#{data.name}"))
-      }
-    }
-  } else {
-    None
-  }
-}
-
-## A field of a record.
-fn field_value(expr: Int, base: Int) -> Expr uses { State[Lowering] } {
-  types = st().checked.types
-  types.ops.get(expr) match {
-    Some(o) -> op_value(expr, base, o)
-    None    -> record_field(expr, base)
-  }
-}
-
-## An operation of a capability as a function value (`log.log`): the capability is taken once,
-## and the closure calls its operation.
-fn op_value(expr: Int, base: Int, op: Int) -> Expr uses { State[Lowering] } {
-  fn_ty = expr_type(expr)
-  ptys = fn_ty match {
-    CFn(f) -> f.params
-    _      -> []
-  }
-  h = fresh_local("cap", CUnit, None)
-  capability = lower_expr(base)
-  locals = ptys.map(|t| fresh_local("x", t, None))
-  ev = fresh_local("ev", Ir.CEvidence, None)
-  call = Ir.XOp(
-    XVar(h),
-    def_of(st().program, op).name,
-    locals.map(XVar),
-    may_fail(expr),
-    fn_suspends(fn_ty),
-    op_is_suspend(op),
-  )
-  XLet(h, capability, XLambda(locals.append([ev]), fn_ty, call, fn_suspends(fn_ty)))
-}
-
-fn record_field(expr: Int, base: Int) -> Expr uses { State[Lowering] } {
-  types = st().checked.types
-  types.fields.get(expr) match {
-    Some(index) -> {
-      ref = types.exprs.get(base) match {
-        Some(TyNamed(con, _)) -> {
-          def = con_def(st().checked.table, con)
-          st().program.items.get(def) match {
-            Some(IType(t))        -> t.ctor.map(ctor_ref)
-            Some(Hir.IError(_))   -> Some(ctor_ref(def))
-            Some(Hir.IHandler(h)) -> h.ctor.map(ctor_ref)
-            _                     -> None
-          }
-        }
-        _ -> None
-      }
-      ref match {
-        Some(r) -> XField(lower_expr(base), r, index)
-        None    -> unsupported("a field of this type")
-      }
-    }
-    None -> unsupported("this field access")
-  }
-}
-
-## `True` and `False` of the Prelude's Bool, which is the primitive Bool.
-fn bool_value(def: Int) -> Option[Bool] uses { State[Lowering] } {
-  l = st()
-  data = def_of(l.program, def)
-  if data.kind == CtorKind && data.parent.is_some() && data.parent == l.checked.table.bool_def {
-    Some(data.name == "True")
-  } else {
-    None
-  }
-}
-
-fn literal(lit: Literal, ty: Type) -> Lit {
-  lit match {
-    LInt(text) -> ty match {
-      CInt64 -> VInt64(text)
-      CFloat -> VFloat(Float.parse(text) escape { _ -> 0.0 })
-      _      -> VInt(int_value(text))
-    }
-    LFloat(text)  -> VFloat(Float.parse(text) escape { _ -> 0.0 })
-    LString(text) -> VString(text)
-  }
-}
-
-## The value of an Int literal: decimal, or `0x`, `0o`, `0b` (after an optional `-`), wrapped to
-## 32 bits.
-fn int_value(text: String) -> Int {
-  cps = text.code_points()
-  (negative, digits) = cps match {
-    [45, ..rest] -> (True, rest)
-    _            -> (False, cps)
-  }
-  (radix, body) = digits match {
-    [48, 120, ..rest] -> (16, rest)
-    [48, 88, ..rest]  -> (16, rest)
-    [48, 111, ..rest] -> (8, rest)
-    [48, 98, ..rest]  -> (2, rest)
-    _                 -> (10, digits)
-  }
-  # Int arithmetic wraps to 32 bits, as the literal's value does.
-  value = body.fold(0, |acc, c| acc * radix + Numbers.digit_value(c))
-  if negative { 0 - value } else { value }
-}
-
-fn op_ty(ty: Type) -> OpTy {
-  ty match {
-    CInt    -> OpInt
-    CInt64  -> OpInt64
-    CFloat  -> OpFloat
-    CBool   -> OpBool
-    CString -> OpString
-    _       -> OpStructural
-  }
-}
-
-fn lower_binary(op: BinaryOp, lhs: Int, rhs: Int) -> Expr uses { State[Lowering] } {
-  ty = op_ty(expr_type(lhs))
-  bin = op match {
-    OpAdd -> Some(BAdd)
-    OpSub -> Some(BSub)
-    OpMul -> Some(BMul)
-    OpDiv -> Some(BDiv)
-    OpRem -> Some(BRem)
-    OpEq  -> Some(BEq)
-    OpNe  -> Some(BNe)
-    OpLt  -> Some(BLt)
-    OpLe  -> Some(BLe)
-    OpGt  -> Some(BGt)
-    OpGe  -> Some(BGe)
-    OpAnd -> Some(BAnd)
-    OpOr  -> Some(BOr)
-    _     -> None
-  }
-  full = expr_type(lhs)
-  bin match {
-    Some(BEq) if ty == OpStructural -> eq_expr(full, lower_expr(lhs), lower_expr(rhs))
-    Some(BNe) if ty == OpStructural -> XUnary(
-      UNot,
-      OpBool,
-      eq_expr(full, lower_expr(lhs), lower_expr(rhs)),
-    )
-    Some(b) if ty == OpStructural && b != BAnd && b != BOr -> compare_expr(
-      b,
-      full,
-      lower_expr(lhs),
-      lower_expr(rhs),
-    )
-    Some(b)                         -> XBinary(b, ty, lower_expr(lhs), lower_expr(rhs))
-    None                            -> unsupported("this operator")
-  }
-}
-
-## `a < b` (and the others) on values of a type other than the primitive ones: through
-## `Ord.compare`, then the Ordering it gives.
-fn compare_expr(op: Ir.BinOp, ty: Type, a: Expr, b: Expr) -> Expr uses { State[Lowering] } {
-  program = st().program
-  compare_def = Tylower.prelude_def(program, "Ord").and_then(|t| {
-    program.items.get(t) match {
-      Some(Hir.ITrait(tr)) -> tr.fns.find(|d| def_of(program, d).name == "compare")
-      _                    -> None
-    }
-  }).or(-1)
-  ordering = trait_call(compare_def, [ty], [a, b])
-  ord_def = Tylower.prelude_def(program, "Ordering").or(-1)
-  enum_def(ord_def)
-  variant = |k: Int| QCtor(CtorRef(ord_def, k), [])
-  # Less is 0, Equal 1, Greater 2.
-  (k, yes) = op match {
-    BLt -> (0, True)
-    BGe -> (0, False)
-    BGt -> (2, True)
-    _   -> (2, False)
-  }
-  XMatch(ordering, [Arm(variant(k), None, XLit(VBool(yes))), Arm(QWild, None, XLit(VBool(!yes)))])
-}
-
-## `a == b` on values of type `ty`: by the structure (`$eq`) when that is what Eq gives for the
-## type, and otherwise through its Eq: a written impl, or the derived comparison made for the type.
-fn eq_expr(ty: Type, a: Expr, b: Expr) -> Expr uses { State[Lowering] } {
-  if structural_eq(ty, []) {
-    XBinary(BEq, op_ty(ty), a, b)
-  } else {
-    eq_def = Tylower.prelude_def(st().program, "Eq").and_then(|t| {
-      st().program.items.get(t) match {
-        Some(Hir.ITrait(tr)) -> tr.fns.find(|d| def_of(st().program, d).name == "eq")
-        _                    -> None
-      }
-    }).or(-1)
-    trait_call(eq_def, [ty], [a, b])
-  }
-}
-
-## Whether Eq of `ty` compares the structure: the built-in types, and types whose Eq is derived
-## (or core's impl of Option), with every field compared by its structure too. `seen` guards
-## recursive types.
-fn structural_eq(ty: Type, seen: List[Int]) -> Bool uses { State[Lowering] } {
-  ty match {
-    CTuple(es) -> es.all(|e| structural_eq(e, seen))
-    CList(e)   -> structural_eq(e, seen)
-    CArray(_)  -> False
-    CBytes     -> False
-    CEnum(d, args) -> if seen.any(|x| x == d) {
-      True
-    } else if d == option_def() {
-      args.all(|a| structural_eq(a, seen))
-    } else {
-      eq_trait = Tylower.prelude_def(st().program, "Eq").or(-1)
-      written = st().checked.traits.impls.contains((eq_trait, d))
-        && !st().checked.traits.derived.contains((eq_trait, d))
-      if written {
-        False
-      } else {
-        (_, ctors) = deriving(ty)
-        ctors.all(|c| c.fields.all(|(_, t)| structural_eq(t, [d, ..seen])))
-      }
-    }
-    _          -> True
-  }
-}
-
-## Statements become nested `XLet` and `XSeq`; a block without a value is `()`.
-fn lower_block(stmts: List[Hir.Stmt], tail: Option[Int]) -> Expr uses { State[Lowering] } {
-  stmts match {
-    [] -> tail.map(lower_expr).or(XLit(VUnit))
-    [stmt, ..rest] -> stmt match {
-      SExpr(x) -> {
-        first = lower_expr(x)
-        XSeq(first, lower_block(rest, tail))
-      }
-      SLet(pat, _, value) -> {
-        v = lower_expr(value)
-        st().program.pats.get(pat).map(|p| p.kind) match {
-          Some(PBind(local)) -> {
-            bound = new_local(local)
-            XLet(bound, v, lower_block(rest, tail))
-          }
-          Some(PWild) -> XSeq(v, lower_block(rest, tail))
+      in_frame(scope, name_of(c.x, def), || {
+        (params, body) = part match {
+          Whole -> whole(c, def, scope, made)
           _ -> {
-            p = lower_pat(pat)
-            XMatch(v, [Arm(p, None, lower_block(rest, tail))])
+            (ps, e) = handler_part(c, def, part, made)
+            (ps, Code(place(c, e, made.sets.suspends)))
           }
         }
-      }
-      # A local fn is a closure bound to its name before its body, so it can call itself.
-      SLocalFn(f) -> {
-        bound = new_local(f.local)
-        params = f.sig.params.map(|p| new_local(p.local))
-        ty = st().checked.types.locals.get(f.local).map(lower_type).or(CUnit)
-        (ev, lowered) = in_closure(|| lower_expr(f.body))
-        value = XLambda(params.append([ev]), ty, lowered, fn_suspends(ty))
-        XLet(bound, value, lower_block(rest, tail))
-      }
-    }
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Patterns
-
-fn lower_pat(pat: Int) -> Pat uses { State[Lowering] } {
-  program = st().program
-  ty = st().checked.types.pats.get(pat).map(lower_type).or(CUnit)
-  program.pats.get(pat).map(|p| p.kind) match {
-    Some(PWild)         -> QWild
-    Some(PMissing)      -> QWild
-    Some(PUnit)         -> QWild
-    Some(PBind(local))  -> QBind(new_local(local))
-    Some(PLit(lit))     -> QLit(literal(lit, ty))
-    Some(PConst(ResDef(def))) -> program.items.get(def) match {
-      Some(Hir.IConst(c)) -> const_pat(c.value)
-      _                   -> ctor_pat(pat, def)
-    }
-    Some(PCtor(ResDef(def), _, _)) -> ctor_pat(pat, def)
-    Some(PTuple(elems)) -> QTuple(elems.map(lower_pat))
-    Some(PList(elems, rest)) -> QList(
-      elems.map(lower_pat),
-      rest.map(|r| r.binding.map(|local| QBind(new_local(local))).or(QWild)),
-    )
-    _ -> {
-      unsupported("this pattern")
-      QWild
-    }
-  }
-}
-
-## A pattern naming a constant matches its value: the value of a literal constant, or of a constant
-## naming another one.
-fn const_pat(value: Int) -> Pat uses { State[Lowering] } {
-  program = st().program
-  ty = st().checked.types.exprs.get(value).map(lower_type).or(CUnit)
-  program.exprs.get(value).map(|e| e.kind) match {
-    Some(ELit(lit)) -> QLit(literal(lit, ty))
-    Some(EPath(ResDef(def))) -> program.items.get(def) match {
-      Some(Hir.IConst(c)) -> const_pat(c.value)
-      _ -> {
-        unsupported("a constant pattern of this value")
-        QWild
-      }
-    }
-    _ -> {
-      unsupported("a constant pattern of this value")
-      QWild
-    }
-  }
-}
-
-fn ctor_pat(pat: Int, def: Int) -> Pat uses { State[Lowering] } {
-  bool_value(def) match {
-    Some(b) -> QLit(VBool(b))
-    None -> {
-      slots = st().checked.types.pat_fields.get(pat).or([])
-      args = slots.map(|s| s.map(lower_pat).or(QWild))
-      QCtor(ctor_ref(def), args)
-    }
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Effects
-
-## The key of an effect in the evidence table: its name, with its type arguments.
-fn effect_key(tag: Ty.Tag) -> String uses { State[Lowering] } {
-  args = tag.args.map(|a| type_key(lower_type(a)))
-  if args.is_empty() {
-    def_name(tag.def)
-  } else {
-    "#{def_name(tag.def)}[#{String.join(args, ",")}]"
-  }
-}
-
-## The parts of a handler: its init (1), the function making its handler value from its `self`
-## (2), and its release (3).
-fn lower_handler_part(inst: Instance) -> () uses { State[Lowering] } {
-  upd(|l| Lowering(withs: [], ..l))
-  program = st().program
-  def = inst.def
-  upd(|l| Lowering(locals: Map.empty(), subst: inst.args, ..l))
-  handler_ty = named_type(def, [])
-  name = "#{def_name(def)}$#{inst.role}$#{inst.id}"
-  item = program.items.get(def) match {
-    Some(Hir.IHandler(h)) -> Some(h)
-    _                     -> None
-  }
-  made = item.map(|h| {
-    inst.role match {
-      1 -> {
-        params = h.init_params.map(|p| new_local(p.local))
-        # The cell holding the release of the handler members the init opens.
-        cell = fresh_local("opened", CUnit, None)
-        ev = fresh_ev()
-        upd(|l| Lowering(opened: Some(cell), ..l))
-        body = h.init.map(lower_expr).or(h.ctor.map(|c| XCtor(ctor_ref(c), [], [])).or(XLit(VUnit)))
-        upd(|l| Lowering(opened: None, ..l))
-        (params.append([cell, ev]), body)
-      }
-      2 -> {
-        me = fresh_local("self", handler_ty, None)
-        ev = fresh_ev()
-        ops = h.ops.filter_map(|hop| {
-          hop.body.map(|body| {
-            op_name = hop.name.name
-            params = hop.params.map(|p| new_local(p.local))
-            self_local = new_local(hop.self_local)
-            lowered = lower_expr(body)
-            # A suspend fn implementation is a generator when what it does may suspend.
-            gen = hop.is_suspend && handler_suspends(def)
-            (op_name, XLambda(params, CUnit, XLet(self_local, XVar(me), lowered), gen))
-          })
-        })
-        # An inner handler is opened through its member: its init, its handler value, and a
-        # closure releasing it with the members its init opened.
-        members = h.inner.filter_map(|inner| {
-          program.items.get(inner) match {
-            Some(Hir.IHandler(ih)) -> ih.member.and_then(|m| {
-              m match {
-                ResDef(md) -> Some((def_of(program, md).name, open_member_fn(inner, ih, ev)))
-                _          -> None
-              }
-            })
-            _ -> None
-          }
-        })
-        suspend_ops = h.ops.filter(|hop| hop.is_suspend).map(|hop| hop.name.name)
-        ([me, ev], Ir.XHandler(def_of(program, def).name, ops.append(members), suspend_ops))
-      }
-      _ -> {
-        me = fresh_local("self", handler_ty, None)
-        ev = fresh_ev()
-        body = h.release.map(|(self_local, b)| {
-          bound = new_local(self_local)
-          XLet(bound, XVar(me), lower_expr(b))
-        }).or(XLit(VUnit))
-        ([me, ev], body)
-      }
-    }
-  })
-  when_some(made, |(params, body)| {
-    suspends = st().suspending.get(inst.id).or(False)
-    fun = Function(name, False, params, CUnit, 0, False, body, None, suspends, False, name)
-    set_module(|m| Module(functions: m.functions.insert(inst.id, fun), ..m))
-  })
-}
-
-## The function opening the inner handler `inner` of a handler value made with the evidence
-## `ev`: its arguments are those of the inner init; it returns the inner handler value and the
-## closure releasing it.
-fn open_member_fn(inner: Int, item: Hir.HandlerItem, ev: Int) -> Expr uses { State[Lowering] } {
-  params = item.init_params.map(|_| fresh_local("x", CUnit, None))
-  cell = fresh_local("opened", CUnit, None)
-  me = fresh_local("self", named_type(inner, []), None)
-  init = instance_of(inner, [], 1)
-  maker = instance_of(inner, [], 2)
-  release = if item.release.is_some() {
-    direct(instance_of(inner, [], 3), [XVar(me), XVar(ev)], False)
-  } else {
-    XLit(VUnit)
-  }
-  release_all = XLambda(
-    [],
-    CUnit,
-    XSeq(release, XCall(Indirect(XBuiltin("$cellGet", [], [XVar(cell)])), [], False, False)),
-    False,
-  )
-  body = XLet(
-    cell,
-    XBuiltin("$cellNew", [], [XLambda([], CUnit, XLit(VUnit), False)]),
-    XLet(
-      me,
-      init_call(init, params.map(XVar), cell, ev),
-      XTuple([direct(maker, [XVar(me), XVar(ev)], False), release_all]),
-    ),
-  )
-  XLambda(params, CUnit, body, False)
-}
-
-## Opens a handler member through `provider` (a handler value of the member's effect): the inner
-## handler value and the closure releasing it, bound to `value` and `release` around `body`.
-fn open_member(
-  provider: Expr,
-  member: Int,
-  args: List[Expr],
-  value: Int,
-  release: Int,
-  body: Expr,
-) -> Expr
-  uses { State[Lowering] } {
-  opened = Ir.XOp(provider, def_of(st().program, member).name, args, True, False, False)
-  XMatch(opened, [Arm(QTuple([QBind(value), QBind(release)]), None, body)])
-}
-
-## The provider of the member `member` opened by `expr`: the handler of its effect (or of the label
-## it is named through) in scope.
-fn member_provider(expr: Int, member: Int) -> Expr uses { State[Lowering] } {
-  program = st().program
-  key = program.member_labels.get(expr) match {
-    Some(label) -> def_name(label)
-    None        -> def_of(program, member).parent.map(def_name).or("")
-  }
-  Ir.XUse(ev_var(), key)
-}
-
-## A member opened in an init: its release is put before the releases already in the init's
-## cell, so they run when the handler is released, the latest first.
-fn opened_in_init(provider: Expr, member: Int, args: List[Expr]) -> Expr uses { State[Lowering] } {
-  st().opened match {
-    None -> unsupported("opening a handler member outside an init")
-    Some(cell) -> {
-      value = fresh_local("opened", CUnit, None)
-      release = fresh_local("release", CUnit, None)
-      previous = fresh_local("previous", CUnit, None)
-      both = XLambda(
-        [],
-        CUnit,
-        XSeq(
-          XCall(Indirect(XVar(release)), [], False, False),
-          XCall(Indirect(XVar(previous)), [], False, False),
-        ),
-        False,
-      )
-      body = XLet(
-        previous,
-        XBuiltin("$cellGet", [], [XVar(cell)]),
-        XSeq(XBuiltin("$cellSet", [], [XVar(cell), both]), XVar(value)),
-      )
-      open_member(provider, member, args, value, release, body)
-    }
-  }
-}
-
-## A handler a `with` initializes: the handler, the item it comes from, the locals of its `self`
-## and handler value, the locals holding the arguments of its init, and the evidence its init and
-## handler value see (set when it is placed in the initialization order).
-type Made(hdl: Int, origin: Int, me: Int, value: Int, args: List[Int], ev: Int, cell: Int)
-
-## `with H1, ..., Hn { body }` (spec 8.3, 8.5, 14.2). The arguments of the inits are evaluated in
-## the order the items are written. The handlers are initialized in the order of their
-## dependencies (a handler using an effect another handler of the `with` provides comes after
-## it), each seeing the handlers before it. Then labels plugged from effects in scope (`L by E`,
-## and `L` alone for its base). A provider of an effect also provides its labels declared
-## `default`, unless the `with` gives them a provider. The body runs with everything provided;
-## then the handlers are released in reverse order, however it ends.
-fn lower_with(items: List[Hir.WithItem], body: Int) -> Expr uses { State[Lowering] } {
-  program = st().program
-  sigs = st().checked.sigs
-  entries = Layer.with_entries(program, st().checked.table, sigs, items)
-  provided = entries.filter(|e| e.named).map(|e| effect_key(e.provided))
-  outer = st().ev
-  outer_withs = st().withs
-  # The handlers in the order of the items, with their arguments evaluated in that order.
-  (arg_lets, units) = items.enumerate().fold(([], []), |(ls, us), (i, item)| {
-    mine = entries.filter(|e| e.origin == i)
-    handlers = mine.fold([], |acc, e| {
-      Layer.entry_handler(e) match {
-        Some(h) if !acc.any(|x| x == h) -> acc.append([h])
-        _                               -> acc
-      }
-    })
-    item_def = item.res match {
-      ResDef(d) -> d
-      _         -> -1
-    }
-    from_layer = program.items.get(item_def) match {
-      Some(Hir.ILayer(_)) -> True
-      _                   -> False
-    }
-    handlers.fold((ls, us), |(ls2, us2), h| {
-      written = if item.by.is_some() {
-        item.by_init_args.map(|a| a.args).or([])
-      } else if from_layer {
-        layer_args(item_def, h)
-      } else {
-        item.args.map(|a| a.args).or([])
-      }
-      values = init_args(h, written)
-      locals = values.map(|_| fresh_local("arg", CUnit, None))
-      me = fresh_local("self", named_type(h, []), None)
-      value = fresh_local("h", CUnit, None)
-      cell = fresh_local("opened", CUnit, None)
-      (ls2.append(locals.zip(values)), us2.append([Made(h, i, me, value, locals, -1, cell)]))
-    })
-  })
-  ordered = init_order(entries, units)
-  # Each handler initialized with the evidence of the ones before it.
-  (inits, ev_after, placed) = ordered.fold(([], outer, []), |(ls, ev, done), m| {
-    init = instance_of(m.hdl, [], 1)
-    maker = instance_of(m.hdl, [], 2)
-    keys = entries.filter(
-      |e| e.named && e.origin == m.origin && Layer.entry_handler(e) == Some(m.hdl),
-    )
-    bindings = keys.map(|e| (effect_key(e.provided), XVar(m.value))).append(
-      default_labels(keys.map(|e| e.provided), provided).map(|k| (k, XVar(m.value))),
-    )
-    next = fresh_local("ev", Ir.CEvidence, None)
-    lets = [
-      (m.cell, XBuiltin("$cellNew", [], [XLambda([], CUnit, XLit(VUnit), False)])),
-      (m.me, init_call(init, m.args.map(XVar), m.cell, ev)),
-      (m.value, direct(maker, [XVar(m.me), XVar(ev)], False)),
-      (next, Ir.XProvide(Some(XVar(ev)), bindings)),
-    ]
-    (ls.append([lets]), next, done.append([Made(ev:, ..m)]))
-  })
-  # Labels plugged from effects in scope, after every handler.
-  labels = entries.filter(|e| e.named).filter_map(|e| {
-    e.supplier match {
-      Layer.SEffect(t) -> Some((effect_key(e.provided), Ir.XUse(XVar(ev_after), effect_key(t))))
-      _                -> None
-    }
-  })
-  final_ev = fresh_local("ev", Ir.CEvidence, None)
-  label_lets = [(final_ev, Ir.XProvide(Some(XVar(ev_after)), labels))]
-  # Names bound to items hold their handler value (or the handler of the effect plugged).
-  binds = items.enumerate().filter(|(_, item)| !item_is_member(item)).filter_map(|(i, item)| {
-    item.bind.map(|b| {
-      value = placed.find(|m| m.origin == i).map(|m| XVar(m.value)).or(
-        Ir.XUse(
-          XVar(final_ev),
-          entries.find(|e| e.origin == i).map(|e| effect_key(e.provided)).or(""),
-        ),
-      )
-      (new_local(b), value)
-    })
-  })
-  all_keys = provided.append(labels.map(|(k, _)| k))
-  upd(|x| Lowering(ev: final_ev, withs: [(final_ev, all_keys), ..outer_withs], ..x))
-  # Items that open handler members, after every provider, in the order written.
-  members = items.filter(item_is_member).map(|item| {
-    member = item.res match {
-      ResDef(d) if def_of(program, d).kind == Hir.MemberKind -> d
-      _                                                      -> cap_member(item)
-    }
-    provider = item.cap match {
-      Some((cap, _)) -> lower_expr(cap)
-      None -> item.label match {
-        Some(label) -> Ir.XUse(XVar(final_ev), def_name(label))
-        None        -> Ir.XUse(XVar(final_ev), def_of(program, member).parent.map(def_name).or(""))
-      }
-    }
-    args = item.args.map(|a| a.args).or([]).map(|a| lower_expr(a.value))
-    value = item.bind.map(new_local).or(fresh_local("h", CUnit, None))
-    release = fresh_local("release", CUnit, None)
-    (member, provider, args, value, release)
-  })
-  body0 = lower_expr(body)
-  upd(|x| Lowering(ev: outer, withs: outer_withs, ..x))
-  inner = members.reverse().fold(body0, |acc, (member, provider, args, value, release)| {
-    guarded_member = Ir.XFinally(
-      acc,
-      XCall(Indirect(XVar(release)), [], False, False),
-      XVar(value),
-      def_of(program, member).name,
-    )
-    open_member(provider, member, args, value, release, guarded_member)
-  })
-  inside = label_lets.append(binds).reverse().fold(inner, |acc, (l, v)| XLet(l, v, acc))
-  # Each handler is released, then retired, however what comes after its init ends (the later
-  # inits and the body); the last one first.
-  guarded = placed.zip(inits).reverse().fold(inside, |acc, (m, lets)| {
-    has_release = program.items.get(m.hdl) match {
-      Some(Hir.IHandler(item)) -> item.release.is_some()
-      _                        -> False
-    }
-    release = if has_release {
-      direct(instance_of(m.hdl, [], 3), [XVar(m.me), XVar(m.ev)], False)
-    } else {
-      XLit(VUnit)
-    }
-    # Then the members its init opened.
-    members = XCall(Indirect(XBuiltin("$cellGet", [], [XVar(m.cell)])), [], False, False)
-    finally = Ir.XFinally(acc, XSeq(release, members), XVar(m.value), def_of(program, m.hdl).name)
-    lets.reverse().fold(finally, |a, (l, v)| XLet(l, v, a))
-  })
-  arg_lets.reverse().fold(guarded, |acc, (l, v)| XLet(l, v, acc))
-}
-
-## A call of an init that opens handler members into `cell`: if it fails, the members it opened
-## are released before the failure goes on; its own release does not run.
-fn init_call(init: Int, args: List[Expr], cell: Int, ev: Int) -> Expr uses { State[Lowering] } {
-  r = fresh_local("init", CUnit, None)
-  call = direct(init, args.append([XVar(cell), XVar(ev)]), False)
-  opened = XCall(Indirect(XBuiltin("$cellGet", [], [XVar(cell)])), [], False, False)
-  failed = XSeq(opened, XFail(XBuiltin("$errorOf", [], [XVar(r)])))
-  XLet(r, call, XIf(XBuiltin("$failed", [], [XVar(r)]), failed, XVar(r)))
-}
-
-## The keys of the labels declared `default` of the effects `tags`, which the `with` does not
-## give a provider of its own.
-fn default_labels(tags: List[Ty.Tag], provided: List[String]) -> List[String]
-  uses { State[Lowering] } {
-  sigs = st().checked.sigs
-  tags.flat_map(|t| {
-    sigs.default_labels.get(t.def).or([]).filter(
-      |l| Signature.label_base(sigs, l) == Some(t),
-    ).filter_map(|l| {
-      key = def_name(l)
-      if provided.any(|k| k == key) { None } else { Some(key) }
-    })
-  })
-}
-
-## The initialization order (spec 14.2): among the handlers whose dependencies are all placed, the
-## first in source order. A handler depends on another when its dependencies include an effect the
-## other provides that is not one of its own.
-fn init_order(entries: List[Layer.Entry], units: List[Made]) -> List[Made]
-  uses { State[Lowering] } {
-  uses = st().checked.facts.uses
-  provides = |m: Made| entries.filter(
-    |e| e.named && e.origin == m.origin && Layer.entry_handler(e) == Some(m.hdl),
-  )
-  own = |m: Made| provides(m).flat_map(|e| e.own)
-  depends = |a: Made, b: Made| {
-    deps = uses.get(a.hdl).map(|r| r.elems).or([])
-    !(a.origin == b.origin && a.hdl == b.hdl)
-      && provides(b).any(|e| {
-        !own(a).any(|o| o == e.provided) && deps.any(|d| d == Ty.RTag(e.provided))
+        define(Function(made.name, name_of(c.x, def), params, body, made.sets.suspends))
       })
-  }
-  place(units, [], depends)
-}
-
-fn place(left: List[Made], done: List[Made], depends: fn(Made, Made) -> Bool) -> List[Made] {
-  if left.is_empty() {
-    done
-  } else {
-    ready = left.find(|m| !left.any(|o| depends(m, o)))
-    # On a cycle (reported by the type checker) the rest keep source order.
-    next = ready match {
-      Some(r) -> r
-      None    -> left.head().or(Made(0, 0, 0, 0, [], 0, 0))
     }
-    rest = left.filter(|m| !(m.origin == next.origin && m.hdl == next.hdl))
-    place(rest, done.append([next]), depends)
-  }
-}
-
-## The member an item `x = fs.Open(p)` opens through the capability `fs`: the member of its
-## effect with that name.
-fn cap_member(item: Hir.WithItem) -> Int uses { State[Lowering] } {
-  program = st().program
-  item.cap.and_then(|(cap, name)| {
-    st().checked.types.exprs.get(cap) match {
-      Some(Ty.TyCap(tags)) -> tags.fold(None, |found, t| {
-        found match {
-          Some(_) -> found
-          None -> Signature.effect_members(program, t.def).find(
-            |m| def_of(program, m).name == name.name,
-          )
+    OfLayerArg(layer_def, arg, name) -> in_frame(
+      layer_scope(c, layer_def),
+      name_of(c.x, layer_def),
+      || {
+        params = item_of(c.x, layer_def) match {
+          Some(ILayer(l)) -> l.params.map(|p| local(c, p.local))
+          _               -> []
         }
-      })
-      _ -> None
-    }
-  }).or(-1)
-}
-
-fn item_is_member(item: Hir.WithItem) -> Bool uses { State[Lowering] } {
-  member = item.res match {
-    ResDef(d) -> def_of(st().program, d).kind == Hir.MemberKind
-    _         -> False
-  }
-  item.cap.is_some() || member
-}
-
-## The arguments of a handler's init written on an item, by parameter: by label, or in order.
-fn init_args(hdl: Int, written: List[Hir.Arg]) -> List[Expr] uses { State[Lowering] } {
-  program = st().program
-  names = program.items.get(hdl) match {
-    Some(Hir.IHandler(h)) -> h.init_params.map(
-      |p| program.locals.get(p.local).map(|d| d.name).or(""),
+        body = place(c, lower_expr(c, arg), False)
+        define(
+          Function(
+            name,
+            name_of(c.x, layer_def),
+            params,
+            if params.is_empty() { Constant(body) } else { Code(body) },
+            False,
+          ),
+        )
+      },
     )
-    _ -> []
-  }
-  names.enumerate().map(|(i, n)| {
-    by_label = written.find(|a| a.label.map(|l| l.name == n).or(False))
-    found = by_label match {
-      Some(a) -> Some(a)
-      None    -> written.get(i)
+    OfDerived(trait_fn, args, name) -> {
+      (params, body) = derived(c, trait_fn, args)
+      define(Function(name, name_of(c.x, trait_fn), params, Code(body), False))
     }
-    found.map(|a| lower_expr(a.value)).or(XLit(VUnit))
-  })
-}
-
-## The arguments a layer writes for one of its handlers.
-fn layer_args(lay: Int, hdl: Int) -> List[Hir.Arg] uses { State[Lowering] } {
-  st().program.items.get(lay) match {
-    Some(Hir.ILayer(item)) -> item.members.find(|m| m.res == ResDef(hdl)).and_then(|m| m.args).map(
-      |a| a.args,
-    ).or([])
-    _ -> []
   }
 }
 
-# ---------------------------------------------------------------------------------------------
-# Fibers (`lower/fiber.rs`)
-
-fn fiber(op: String, args: List[Expr], wait: Int) -> Expr {
-  Ir.XFiber(op, args, wait, False, False)
+fn in_frame(
+  scope: Scope,
+  shown: String,
+  f: fn() -> () fails {} uses { State[Build], State[Frame] },
+) -> () uses { State[Build] } {
+  State.run(new_frame(scope, shown), f)
+  ()
 }
 
-## Whether `op` is fork of the built-in effect Scope.
-fn is_fork_op(op: Int) -> Bool uses { State[Lowering] } {
-  program = st().program
-  data = def_of(program, op)
-  intrinsic = data.parent.map(|e| Tylower.is_intrinsic_effect(program, e)).or(False)
-  intrinsic && data.name == "fork"
-}
-
-## The key of the built-in effect Scope in the evidence table, from the uses of a function type.
-fn scope_key(fn_ty: Option[Ty]) -> String uses { State[Lowering] } {
-  program = st().program
-  tag = fn_ty.and_then(|t| {
-    t match {
-      TyFn(f) -> f.uses.elems.fold(None, |found, e| {
-        (found, e) match {
-          (Some(_), _)                                                        -> found
-          (None, Ty.RTag(tg)) if Tylower.is_intrinsic_effect(program, tg.def) -> Some(tg)
-          _                                                                   -> None
-        }
-      })
-      _ -> None
-    }
-  })
-  tag.map(effect_key).or("Scope")
-}
-
-## `s.fork(f)`: the child is wrapped so that fork's implementation (in Scope's handler value,
-## `scope_call`) calls it with the table at the `Fiber.scope` call, with this capability as its
-## Scope, so that it forks its siblings into the same scope (spec 11.2).
-fn fork_call(cap: Expr, base: Int, op: Int, args: List[Expr]) -> Expr uses { State[Lowering] } {
-  c = fresh_local("cap", CUnit, None)
-  f = fresh_local("f", CUnit, None)
-  ev = fresh_local("ev", Ir.CEvidence, None)
-  key = st().checked.types.exprs.get(base) match {
-    Some(Ty.TyCap(tags)) -> tags.head().map(effect_key).or("Scope")
-    _                    -> "Scope"
+## The parameters and the body of a fn, a const, or a function of a trait or an impl.
+fn whole(c: Cx, def: Int, scope: Scope, made: Made) -> (List[String], Body)
+  uses { State[Build], State[Frame] } {
+  code = |params: List[Param], body: Int| {
+    names = params.map(|p| local(c, p.local))
+    ev = if made.sets.ev { Some(fresh("ev")) } else { None }
+    upd_frame(|r| Frame(ev:, ..r))
+    value = place(c, lower_expr(c, body), made.sets.suspends)
+    (names.append(ev.map(|e| [e]).or([])), Code(value))
   }
-  f_ty = st().checked.types.exprs.get(base).map(|_| CUnit).or(CUnit)
-  child_call = XCall(Indirect(XVar(f)), [Ir.XProvide(Some(XVar(ev)), [(key, XVar(c))])], True, True)
-  g = XLambda([ev], f_ty, child_call, True)
-  XLet(
-    c,
-    cap,
-    XLet(f, args.head().or(XLit(VUnit)), Ir.XOp(XVar(c), "fork", [g], False, False, False)),
-  )
-}
-
-## `Fiber.scope(body)`: Scope's handler value, built where it is called, whose fork runs a child
-## with the table here; the body called with it.
-fn scope_call(callee: Int, args: List[Expr]) -> Expr uses { State[Lowering] } {
-  callee_ty = st().checked.types.exprs.get(callee)
-  body_ty = callee_ty.and_then(|t| {
-    t match {
-      TyFn(f) -> f.params.head()
-      _       -> None
-    }
-  })
-  key = scope_key(body_ty)
-  fails = may_fail(callee)
-  body_suspends = body_ty.map(|t| fn_suspends(lower_type(t))).or(True)
-  ev = st().ev
-  b = fresh_local("body", CUnit, None)
-  s = fresh_local("s", CUnit, None)
-  hv = fresh_local("scope", CUnit, None)
-  g = fresh_local("g", CUnit, None)
-  n = fresh_local("n", CInt, None)
-  m = fresh_local("n", CInt, None)
-  child = XLambda([], CUnit, XCall(Indirect(XVar(g)), [XVar(ev)], fails, True), True)
-  ops = [
-    ("fork", XLambda([g], CUnit, fiber("$fork", [XVar(s), child], 0), False)),
-    ("deferred", XLambda([], CUnit, fiber("$deferred", [XVar(s)], 0), False)),
-    ("semaphore", XLambda([n], CUnit, fiber("$semaphore", [XVar(s), XVar(n)], 0), False)),
-    ("queue", XLambda([m], CUnit, fiber("$queue", [XVar(s), XVar(m)], 0), False)),
-  ]
-  run = XCall(
-    Indirect(XVar(b)),
-    [Ir.XProvide(Some(XVar(ev)), [(key, XVar(hv))])],
-    body_ty.map(|t| {
-      t match {
-        TyFn(f) -> !f.fails.elems.is_empty()
-        _       -> False
+  missing = || {
+    unsupported(def_of(c.x, def).span, "`#{full_name(c, def)}`, a definition without a body")
+    ([], Code(UNIT))
+  }
+  item_of(c.x, def) match {
+    Some(IFn(f)) -> f.body match {
+      Some(b) -> code(f.sig.params, b)
+      None -> {
+        if !f.externals.any(|e| e.target == "js") { missing_external(c, def) }
+        (f.sig.params.map(|p| local(c, p.local)), host(c, def, f, scope))
       }
-    }).or(False),
-    body_suspends,
-  )
-  inner = XLambda([s], CUnit, XLet(hv, Ir.XHandler("Scope", ops, []), run), True)
-  XLet(b, args.head().or(XLit(VUnit)), Ir.XFiber("$scope", [inner], 1, fails, True))
-}
-
-## The `@intrinsic` fns of chapter 11.
-fn fiber_call(module: String, name: String, callee: Int, args: List[Expr]) -> Expr
-  uses { State[Lowering] } {
-  callee_ty = st().checked.types.exprs.get(callee)
-  param = |i: Int| callee_ty.and_then(|t| {
-    t match {
-      TyFn(f) -> f.params.get(i)
-      _       -> None
     }
-  })
-  fn_fails = |t: Option[Ty]| t.map(|x| {
-    x match {
-      TyFn(f) -> !f.fails.elems.is_empty()
-      _       -> False
+    Some(IConst(k)) -> ([], Constant(place(c, lower_expr(c, k.value), False)))
+    Some(ITraitFn(f)) -> f.body match {
+      Some(b) -> code(f.sig.params, b)
+      None    -> missing()
     }
-  }).or(False)
-  fn_susp = |t: Option[Ty]| t.map(|x| fn_suspends(lower_type(x))).or(False)
-  arg = |i: Int| args.get(i).or(XLit(VUnit))
-  ev = st().ev
-  ("#{module}.#{name}") match {
-    "Std.Fiber.scope"         -> scope_call(callee, args)
-    "Std.Fiber.join"          -> fiber("$join", args, 2)
-    "Std.Fiber.await"         -> fiber("$fiberAwait", args, 2)
-    "Std.Fiber.interrupt"     -> fiber("$interrupt", args, 2)
-    "Std.Exit.attempt" -> {
-      f_ty = param(0)
-      f = fresh_local("f", CUnit, None)
-      suspends = fn_susp(f_ty)
-      wrapped = XLambda(
-        [],
-        CUnit,
-        XCall(Indirect(XVar(f)), [XVar(ev)], fn_fails(f_ty), suspends),
-        suspends,
-      )
-      XLet(f, arg(0), Ir.XFiber("$attempt", [wrapped], 3, False, suspends))
+    _ -> impl_fn(c.x, def) match {
+      Some(f) -> f.body match {
+        Some(b) -> code(f.params, b)
+        None    -> missing()
+      }
+      None -> missing()
     }
-    "Std.Deferred.complete"   -> fiber("$complete", args, 0)
-    "Std.Deferred.await"      -> fiber("$deferredAwait", args, 2)
-    "Std.Deferred.poll"       -> fiber("$poll", args, 0)
-    "Std.Semaphore.available" -> fiber("$available", args, 0)
-    "Std.Semaphore.with_permits" -> permits_call(args, param(2), False)
-    "Std.Semaphore.try_with_permits" -> permits_call(args, param(2), True)
-    "Std.Queue.offer"         -> XIf(fiber("$offer", args, 2), XLit(VUnit), XFail(queue_closed()))
-    "Std.Queue.take" -> {
-      x = fresh_local("x", CUnit, None)
-      some = ctor_ref(prelude_ctor("Some"))
-      XMatch(
-        fiber("$take", args, 2),
-        [Arm(QCtor(some, [QBind(x)]), None, XVar(x)), Arm(QWild, None, XFail(queue_closed()))],
-      )
-    }
-    "Std.Queue.try_offer"     -> fiber("$tryOffer", args, 0)
-    "Std.Queue.poll"          -> fiber("$queuePoll", args, 0)
-    "Std.Queue.size"          -> fiber("$size", args, 0)
-    "Std.Queue.close"         -> fiber("$close", args, 0)
-    "Std.Cause.kind" -> {
-      expr_type(callee)
-      fiber("$causeKind", args, 0)
-    }
-    "Std.Cause.to_string"     -> fiber("$causeToString", args, 0)
-    "Std.Cause.raise"         -> Ir.XFiber("$causeRaise", args, 0, may_fail(callee), False)
-    other                     -> unsupported("the intrinsic #{other}")
   }
-}
-
-fn prelude_ctor(name: String) -> Int uses { State[Lowering] } {
-  Tylower.prelude_def(st().program, name).or(-1)
-}
-
-## The failure `QueueClosed` of `Std.Queue`.
-fn queue_closed() -> Expr uses { State[Lowering] } {
-  program = st().program
-  closed = program.modules.fold(None, |found, _, items| {
-    found match {
-      Some(_) -> found
-      None if items.name == ["Std", "Queue"] -> items.items.find(
-        |d| def_of(program, d).name == "QueueClosed",
-      )
-      None    -> None
-    }
-  })
-  closed.map(|d| XCtor(ctor_ref(d), [], [])).or(XLit(VUnit))
-}
-
-## `Semaphore.with_permits(s, n, f)`: `f` runs once the permits are taken, and they come back
-## however it ends. `try_with_permits` takes them only if available at once, and gives `None`
-## otherwise.
-fn permits_call(args: List[Expr], f_ty: Option[Ty], try_: Bool) -> Expr uses { State[Lowering] } {
-  s = fresh_local("s", CUnit, None)
-  n = fresh_local("n", CInt, None)
-  f = fresh_local("f", CUnit, None)
-  held = fresh_local("permits", CUnit, None)
-  fails = f_ty.map(|x| {
-    x match {
-      TyFn(g) -> !g.fails.elems.is_empty()
-      _       -> False
-    }
-  }).or(False)
-  suspends = f_ty.map(|x| fn_suspends(lower_type(x))).or(False)
-  call = XCall(Indirect(XVar(f)), [ev_var()], fails, suspends)
-  permits = [XVar(s), XVar(n)]
-  release = fiber("$release", permits, 0)
-  body = if try_ {
-    some = ctor_ref(prelude_ctor("Some"))
-    none = ctor_ref(prelude_ctor("None"))
-    XIf(
-      fiber("$tryAcquire", permits, 0),
-      Ir.XFinally(XCtor(some, [], [call]), release, XLit(VUnit), "Semaphore"),
-      XCtor(none, [], []),
-    )
-  } else {
-    XLet(held, fiber("$acquire", permits, 2), Ir.XFinally(call, release, XLit(VUnit), "Semaphore"))
-  }
-  values = [s, n, f].zip(args)
-  values.reverse().fold(body, |acc, (l, v)| XLet(l, v, acc))
 }
 
 # ---------------------------------------------------------------------------------------------
-# The derived impls of Encode, Decode and ObjectKey (`lower/derive_std.rs`)
-#
-# A derived impl is a function per Self type (an instance with role 4 of the trait fn): it walks
-# the fields, the keys and the tags, and calls the trait functions for the fields and the
-# functions of `Std.Dynamic` whose names start with `derived_`, which do the rest.
+# The host
 
-## What a trait fn of a std derivable trait does, or "" for one left to its default.
-fn derive_op(def: Int) -> String uses { State[Lowering] } {
-  program = st().program
-  data = def_of(program, def)
-  trait_name = data.parent.map(|t| def_of(program, t).name).or("")
-  ("#{trait_name}.#{data.name}") match {
-    "Encode.to_dynamic"       -> "encode"
-    "Decode.from_dynamic"     -> "decode"
-    "Decode.from_dynamic_all" -> "decode_all"
-    "ObjectKey.to_key"        -> "to_key"
-    "ObjectKey.from_key"      -> "from_key"
-    "Shaped.shape_in"         -> "shape"
-    "Eq.eq"                   -> "eq"
-    _                         -> ""
+fn missing_external(c: Cx, def: Int) -> () uses { State[Build] } {
+  message = "external function `#{name_of(c.x, def)}` has no `@external(js, ...)` for target `js`"
+  help = "add `@external(js, ...)`, or avoid calling it from the entry"
+  problem = Problem(def_of(c.x, def).span, "E5001", message, help)
+  # Its copies for several types are one definition.
+  if !build().problems.any(|p| p == problem) {
+    upd(|b| Build(problems: [problem, ..b.problems], ..b))
   }
 }
 
-## Whether calls of `def` may fail: its declared E is not empty.
-fn declared_fails(def: Int) -> Bool uses { State[Lowering] } {
-  Signature.get(st().checked.sigs, def).map(|s| s.scheme.ty) match {
-    Some(TyFn(f)) -> !f.fails.elems.is_empty()
+fn host(c: Cx, def: Int, f: FnItem, scope: Scope) -> Body {
+  target = f.externals.find(|e| e.target == "js").and_then(|e| host_ref(c, def, e))
+  sig_of(c.sigs, def).map(|s| s.scheme.ty) match {
+    Some(TyFn(t)) -> Host(target, t.params.map(|p| mono(c, scope, p)), mono(c, scope, t.ret))
+    _             -> Host(target, [], MUNIT)
+  }
+}
+
+fn host_ref(c: Cx, def: Int, e: ExternalAttr) -> Option[HostRef] {
+  e.args match {
+    [name] -> Some(HostGlobal(name))
+    [module, name] -> {
+      is_relative = module.starts_with("./") || module.starts_with("../")
+      found = def_of(c.x, def).module match {
+        SourceModule(m) where is_relative -> if is_core_module(c.x, m) {
+          ModBundled(normalize("#{lib_dir(c, m)}/#{module}"))
+        } else {
+          path = c.files.get(m).or("")
+          ModFile(normalize("#{path}/../#{module}"))
+        }
+        _ -> ModNamed(module)
+      }
+      Some(HostImport(found, name))
+    }
+    _      -> None
+  }
+}
+
+## The directory under `lib/` of a bundled module.
+fn lib_dir(c: Cx, module: Int) -> String {
+  c.x.program.modules.get(module).map(|i| i.name).or([]) match {
+    ["Std", ..]       -> "std"
+    ["Rootstock", ..] -> "rootstock"
+    _                 -> "core"
+  }
+}
+
+## The path without `.` and `..` where they can go.
+pub fn normalize(path: String) -> String {
+  none: List[String] = []
+  parts = path.split("/").enumerate().fold(none, |out, (i, part)| {
+    (part, out) match {
+      (".", _)                                                -> out
+      ("", _)                                                 -> if i == 0 { [""] } else { out }
+      ("..", [last, ..rest]) where last != ".." && last != "" -> rest
+      _                                                       -> [part, ..out]
+    }
+  })
+  String.join(parts.reverse(), "/")
+}
+
+## The function that the host runs: `main`, or what gives its ExitCode to the host.
+fn entry_main(c: Cx, def: Int) -> String uses { State[Build] } {
+  made = instance(c, def, [], Whole)
+  returns_code = sig_of(c.sigs, def).map(|s| s.scheme.ty) match {
+    Some(TyFn(f)) -> is_exit_code(c.x, f.ret)
     _             -> False
   }
-}
-
-## A constructor of a deriving type: its reference, tag, fields (key and type), and whether its
-## fields are named.
-type DCtor(ctor: CtorRef, tag: String, fields: List[(String, Type)], named: Bool)
-
-## The definition `name` of the bundled `Std.Dynamic`.
-fn dynamic_def(name: String, fn_like: Bool) -> Int uses { State[Lowering] } {
-  std_def(["Std", "Dynamic"], name, fn_like)
-}
-
-## The definition `name` of the bundled module `module`, a fn or not.
-fn std_def(module: List[String], name: String, fn_like: Bool) -> Int uses { State[Lowering] } {
-  program = st().program
-  found = program.modules.fold(None, |acc, _, items| {
-    acc match {
-      Some(_) -> acc
-      None if items.is_core && items.name == module -> items.items.find(|d| {
-        data = def_of(program, d)
-        kind_ok = if fn_like { data.kind == FnKind } else { data.kind != FnKind }
-        data.name == name && kind_ok
-      })
-      None    -> None
-    }
-  })
-  found.or(-1)
-}
-
-## A call of the function `name` of `Std.Dynamic`.
-fn dynamic_call(name: String, targs: List[Type], args: List[Expr]) -> Expr
-  uses { State[Lowering] } {
-  def = dynamic_def(name, True)
-  direct(instance(def, targs), args.append([ev_var()]), declared_fails(def))
-}
-
-## A call of the function `name` of `Std.Shape`.
-fn shape_call(name: String, targs: List[Type], args: List[Expr]) -> Expr uses { State[Lowering] } {
-  def = std_def(["Std", "Shape"], name, True)
-  direct(instance(def, targs), args.append([ev_var()]), declared_fails(def))
-}
-
-## The trait fn `name` of the std trait `trait_name` called for Self `ty`.
-fn derived_trait_call(trait_name: String, name: String, ty: Type, args: List[Expr]) -> Expr
-  uses { State[Lowering] } {
-  program = st().program
-  module = if trait_name == "Shaped" { ["Std", "Shape"] } else { ["Std", "Dynamic"] }
-  trait_def = std_def(module, trait_name, False)
-  f = program.items.get(trait_def) match {
-    Some(Hir.ITrait(t)) -> t.fns.find(|d| def_of(program, d).name == name).or(-1)
-    _                   -> -1
-  }
-  trait_call(f, [ty], args)
-}
-
-fn str_lit(s: String) -> Expr {
-  XLit(VString(s))
-}
-
-fn int_lit(n: Int) -> Expr {
-  XLit(VInt(n))
-}
-
-## The constructors of the type `ty`, with the field types for its type arguments.
-fn deriving(ty: Type) -> (Bool, List[DCtor]) uses { State[Lowering] } {
-  program = st().program
-  (def, targs) = ty match {
-    CEnum(d, a) -> (d, a)
-    _           -> (-1, [])
-  }
-  (ctors, tags, is_enum) = program.items.get(def) match {
-    Some(IType(t))      -> (t.ctor.map(|c| [c]).or([]), [], False)
-    Some(IEnum(e))      -> (e.variants, e.tags, True)
-    Some(Hir.IError(_)) -> ([def], [], False)
-    _                   -> ([], [], False)
-  }
-  made = ctors.enumerate().map(|(i, c)| {
-    fields = ctor_fields(c)
-    tys = Signature.get(st().checked.sigs, c).map(|s| s.scheme.ty) match {
-      Some(TyFn(f)) -> f.params.map(|p| convert(p, targs))
-      _             -> []
-    }
-    (named, keys) = fields match {
-      NoFields            -> (True, [])
-      NamedFields(fs)     -> (True, fs.map(|f| f.key.or(f.name)))
-      PositionalFields(t) -> (False, List.range(0, t.length()).map(|k| "#{k}"))
-    }
-    tag = tags.get(i).and_then(|t| t).or(def_of(program, c).name)
-    DCtor(ctor_ref(c), tag, keys.zip(tys), named || !is_enum)
-  })
-  (is_enum, made)
-}
-
-## `x match { C(xs..) -> body(c, xs) ... }` over the constructors.
-fn match_ctors(
-  ctors: List[DCtor],
-  x: Int,
-  body: fn(DCtor, List[Int]) -> Expr uses { State[Lowering] },
-) -> Expr
-  uses { State[Lowering] } {
-  arms = ctors.map(|c| {
-    xs = c.fields.map(|(_, t)| fresh_local("x", t, None))
-    Arm(QCtor(c.ctor, xs.map(QBind)), None, body(c, xs))
-  })
-  XMatch(XVar(x), arms)
-}
-
-## `if tag == "A" { a } else if ... else unknown[Self]("one of A, B", tag)`.
-fn by_tag(
-  ty: Type,
-  ctors: List[DCtor],
-  tag: Expr,
-  unknown: String,
-  variant: fn(DCtor) -> Expr uses { State[Lowering] },
-) -> Expr
-  uses { State[Lowering] } {
-  t = fresh_local("tag", CString, None)
-  expected = "one of #{String.join(ctors.map(|c| c.tag), ", ")}"
-  fallback = dynamic_call(unknown, [ty], [str_lit(expected), XVar(t)])
-  body = ctors.reverse().fold(fallback, |acc, c| {
-    XIf(XBinary(BEq, OpString, XVar(t), str_lit(c.tag)), variant(c), acc)
-  })
-  XLet(t, tag, body)
-}
-
-fn then_(first: Expr, rest: Expr) -> Expr {
-  XSeq(first, rest)
-}
-
-fn lower_derived(inst: Instance) -> () uses { State[Lowering] } {
-  upd(|l| Lowering(locals: Map.empty(), subst: [], withs: [], ..l))
-  ty = inst.args.head().or(CUnit)
-  op = derive_op(inst.def)
-  (is_enum, ctors) = deriving(ty)
-  x = fresh_local("self", ty, None)
-  visiting = fresh_local("visiting", CList(CString), None)
-  ev = fresh_ev()
-  other = fresh_local("other", ty, None)
-  body = op match {
-    "shape" -> derived_shape(ty, is_enum, ctors, visiting)
-    "eq" -> {
-      # Same constructor, and every field equal.
-      arms = ctors.map(|c| {
-        xs = c.fields.map(|(_, t)| fresh_local("x", t, None))
-        ys = c.fields.map(|(_, t)| fresh_local("y", t, None))
-        test = c.fields.enumerate().fold(XLit(VBool(True)), |acc, (i, (_, t))| {
-          x_i = XVar(xs.get(i).or(-1))
-          y_i = XVar(ys.get(i).or(-1))
-          XBinary(BAnd, OpBool, acc, eq_expr(t, x_i, y_i))
-        })
-        Arm(QTuple([QCtor(c.ctor, xs.map(QBind)), QCtor(c.ctor, ys.map(QBind))]), None, test)
-      })
-      XMatch(XTuple([XVar(x), XVar(other)]), arms.append([Arm(QWild, None, XLit(VBool(False)))]))
-    }
-    "encode" -> match_ctors(ctors, x, |c, xs| {
-      contents = if c.named {
-        pairs = c.fields.zip(xs).map(|((key, t), v)| {
-          XTuple([str_lit(key), derived_trait_call("Encode", "to_field", t, [XVar(v)])])
-        })
-        dynamic_call("derived_object", [], [XList(CUnit, pairs, None)])
-      } else {
-        values = c.fields.zip(xs).map(
-          |((_, t), v)| derived_trait_call("Encode", "to_dynamic", t, [XVar(v)]),
-        )
-        dynamic_call("derived_items", [], [XList(CUnit, values, None)])
-      }
-      if !is_enum {
-        contents
-      } else if c.fields.is_empty() {
-        dynamic_call("derived_unit_variant", [], [str_lit(c.tag)])
-      } else {
-        dynamic_call("derived_variant", [], [str_lit(c.tag), contents])
-      }
-    })
-    "decode" -> if !is_enum {
-      c = ctors.head().or(DCtor(CtorRef(0, 0), "", [], True))
-      XCtor(
-        c.ctor,
-        [],
-        c.fields.map(|(key, t)| dynamic_call("derived_field", [t], [XVar(x), str_lit(key)])),
-      )
-    } else {
-      tag = dynamic_call("tag", [], [XVar(x)])
-      by_tag(ty, ctors, tag, "derived_unknown_tag", |c| {
-        if c.named {
-          XCtor(
-            c.ctor,
-            [],
-            c.fields.map(|(key, t)| {
-              dynamic_call("derived_contents_field", [t], [XVar(x), str_lit(key)])
-            }),
-          )
-        } else {
-          check = dynamic_call("derived_contents_items", [], [XVar(x), int_lit(c.fields.length())])
-          args = c.fields.enumerate().map(|(i, (_, t))| {
-            dynamic_call("derived_contents_index", [t], [XVar(x), int_lit(i)])
-          })
-          then_(check, XCtor(c.ctor, [], args))
-        }
-      })
-    }
-    "decode_all" -> if !is_enum {
-      c = ctors.head().or(DCtor(CtorRef(0, 0), "", [], True))
-      parts = c.fields.map(
-        |(key, t)| (t, dynamic_call("derived_field_all", [t], [XVar(x), str_lit(key)])),
-      )
-      check_fields(c, "derived_fields_all", x, all_or_fail(c, parts))
-    } else {
-      tag = dynamic_call("derived_tag_all", [], [XVar(x)])
-      by_tag(ty, ctors, tag, "derived_unknown_tag_all", |c| {
-        if c.named {
-          parts = c.fields.map(|(key, t)| {
-            (t, dynamic_call("derived_contents_field_all", [t], [XVar(x), str_lit(key)]))
-          })
-          check_fields(c, "derived_contents_fields_all", x, all_or_fail(c, parts))
-        } else {
-          check = dynamic_call(
-            "derived_contents_items_all",
-            [],
-            [XVar(x), int_lit(c.fields.length())],
-          )
-          parts = c.fields.enumerate().map(|(i, (_, t))| {
-            (t, dynamic_call("derived_contents_index_all", [t], [XVar(x), int_lit(i)]))
-          })
-          then_(check, all_or_fail(c, parts))
-        }
-      })
-    }
-    "to_key" -> match_ctors(ctors, x, |c, xs| {
-      (c.fields.head(), xs.head()) match {
-        (Some((_, t)), Some(v)) if !is_enum -> derived_trait_call(
-          "ObjectKey",
-          "to_key",
-          t,
-          [XVar(v)],
-        )
-        _ -> str_lit(c.tag)
-      }
-    })
-    _ -> if !is_enum {
-      c = ctors.head().or(DCtor(CtorRef(0, 0), "", [], True))
-      XCtor(
-        c.ctor,
-        [],
-        c.fields.map(|(_, t)| derived_trait_call("ObjectKey", "from_key", t, [XVar(x)])),
-      )
-    } else {
-      by_tag(ty, ctors, XVar(x), "derived_unknown_key", |c| XCtor(c.ctor, [], []))
-    }
-  }
-  type_name = ty match {
-    CEnum(d, _) -> def_name(d)
-    _           -> "derived"
-  }
-  name = "#{type_name}$#{op}$#{inst.id}"
-  ret = CUnit
-  params = if op == "shape" {
-    [x, visiting, ev]
-  } else if op == "eq" {
-    [x, other, ev]
+  if returns_code {
+    name = fresh("main")
+    code = fresh("code")
+    exit = instance(c, known(c, "Std.Process.exit_with"), [], Whole)
+    body = XLet(code, call_made(made, [], UNIT), call_made(exit, [XVar(code)], UNIT))
+    define(Function(name, "main", [], Code(body), made.sets.suspends))
+    name
   } else {
-    [x, ev]
+    made.name
   }
-  fun = Function(name, False, params, ret, 0, False, body, None, False, False, name)
-  set_module(|m| Module(functions: m.functions.insert(inst.id, fun), ..m))
 }
 
-## `Shaped.shape_in(None: Option[t], visiting)` for a field of type `t`.
-fn field_shape(t: Type, visiting: Int) -> Expr uses { State[Lowering] } {
-  proxy = shape_call("derived_proxy", [t], [])
-  derived_trait_call("Shaped", "shape_in", t, [proxy, XVar(visiting)])
+fn host_export(c: Cx, def: Int, names: List[List[String]]) -> HostExport uses { State[Build] } {
+  made = instance(c, def, [], Whole)
+  params = item_of(c.x, def) match {
+    Some(IFn(f)) -> f.sig.params.map(|p| local_of(c.x, p.local).name)
+    _            -> []
+  }
+  scope = Scope(def, [], None)
+  (tys, ret) = sig_of(c.sigs, def).map(|s| s.scheme.ty) match {
+    Some(TyFn(f)) -> (f.params.map(|t| mono(c, scope, t)), mono(c, scope, f.ret))
+    _             -> ([], MUNIT)
+  }
+  HostExport(made.name, name_of(c.x, def), made.sets.suspends, params.zip(tys), ret, names)
 }
 
-## The shape of a type: `Ref(name)` if its name is being visited, and otherwise a Record or
-## Variants whose fields are read with the name added (`Std.Shape.visit`).
-fn derived_shape(ty: Type, is_enum: Bool, ctors: List[DCtor], visiting: Int) -> Expr
-  uses { State[Lowering] } {
-  program = st().program
-  (def, targs) = ty match {
-    CEnum(d, a) -> (d, a)
-    _           -> (-1, [])
-  }
-  type_name = def_of(program, def).name
-  name = if targs.is_empty() {
-    str_lit(type_name)
-  } else {
-    shape_call(
-      "generic_name",
-      [],
-      [str_lit(type_name), XList(CUnit, targs.map(|t| field_shape(t, visiting)), None)],
-    )
-  }
-  n = fresh_local("name", CString, None)
-  inner = fresh_local("visiting", CList(CString), None)
-  fields_of = |c: DCtor| {
-    XList(
-      CUnit,
-      c.fields.map(
-        |(key, t)| shape_call("derived_field", [], [str_lit(key), field_shape(t, inner)]),
-      ),
-      None,
-    )
-  }
-  build = if is_enum {
-    variants = ctors.map(|c| {
-      if c.fields.is_empty() {
-        shape_call("derived_no_fields", [], [str_lit(c.tag)])
-      } else if c.named {
-        shape_call("derived_named_fields", [], [str_lit(c.tag), fields_of(c)])
-      } else {
-        shapes = XList(CUnit, c.fields.map(|(_, t)| field_shape(t, inner)), None)
-        shape_call("derived_positional_fields", [], [str_lit(c.tag), shapes])
-      }
-    })
-    shape_call("derived_variants", [], [XVar(n), XList(CUnit, variants, None)])
-  } else {
-    first = ctors.head().or(DCtor(CtorRef(0, 0), "", [], True))
-    shape_call("derived_record", [], [XVar(n), fields_of(first)])
-  }
-  enter = shape_call("derived_enter", [], [XVar(n), XVar(visiting)])
-  visited = shape_call("derived_visited", [], [XVar(n), XVar(visiting)])
-  reference = shape_call("derived_ref", [], [XVar(n)])
-  XLet(n, name, XIf(visited, reference, XLet(inner, enter, build)))
-}
-
-## `check(v); value` when `c` has fields.
-fn check_fields(c: DCtor, check: String, v: Int, value: Expr) -> Expr uses { State[Lowering] } {
-  if c.fields.is_empty() { value } else { then_(dynamic_call(check, [], [XVar(v)]), value) }
-}
-
-## Reads every part into an `Attempt`, fails with all their failures if any failed, and otherwise
-## constructs `c`.
-fn all_or_fail(c: DCtor, parts: List[(Type, Expr)]) -> Expr uses { State[Lowering] } {
-  if parts.is_empty() {
-    XCtor(c.ctor, [], [])
-  } else {
-    binds = parts.map(|(t, read)| (fresh_local("a", CUnit, None), t, read))
-    errors = binds.map(|(a, t, _)| dynamic_call("errors_of", [t], [XVar(a)]))
-    check = dynamic_call("derived_check", [], [XList(CUnit, errors, None)])
-    args = binds.map(|(a, t, _)| dynamic_call("derived_decoded", [t], [XVar(a)]))
-    body = then_(check, XCtor(c.ctor, [], args))
-    binds.reverse().fold(body, |acc, (a, _, read)| XLet(a, read, acc))
-  }
+## The functions that show the errors in use at the entry. Showing one may use more constructors.
+fn error_shows(c: Cx, seen: Int) -> List[(String, String)] uses { State[Build] } {
+  errors = build().ctors.to_list().filter(|(_, k)| k.is_error)
+  shows = errors.filter_map(|(def, k)| Derive.error_show(c, def).map(|f| (k.name, f)))
+  drain(c)
+  if errors.length() == seen { shows } else { error_shows(c, errors.length()) }
 }

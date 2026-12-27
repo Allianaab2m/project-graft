@@ -1,0 +1,698 @@
+## What lowering reads and writes: the checked program, the module made so far, and the function being
+## lowered.
+##
+## Every definition is lowered for the types it is used with. A reference to one asks for a copy
+## (`instance`), whose name and whose way of being called follow from the signature alone; its body is a job
+## of the queue. So what is lowered is what the entry reaches, and functions that call each other need
+## no order.
+import Std.Bytes.{Bytes}
+import Std.Map
+import Std.Map.{Map}
+import Std.State.{State}
+import Check.Facts
+import Check.Facts.{Facts, con_def, core_def, def_of, is_provided_by_host, item_of, name_of}
+import Check.Hir.{
+  CtorKind,
+  EffectKind,
+  FnKind,
+  HandlerItem,
+  HandlerKind,
+  IConst,
+  ICtor,
+  IEnum,
+  IError,
+  IFn,
+  IHandler,
+  IMember,
+  IType,
+  ImplFnKind,
+  Fields,
+  NamedFields,
+  NoFields,
+  PatParamLocal,
+  PositionalFields,
+  ResDef,
+  SourceModule,
+  Span,
+  TraitFnKind,
+}
+import Check.IntMap
+import Check.IntMap.{IntMap}
+import Check.Signature.{Signatures, provides, sig_of}
+import Check.Traits.{Traits, head_of}
+import Check.Ty.{
+  RBound,
+  RCap,
+  ROf,
+  RTag,
+  RVar,
+  Row,
+  SetParamKind,
+  Tag,
+  Ty,
+  TyBound,
+  TyCap,
+  TyError,
+  TyFn,
+  TyList,
+  TyNamed,
+  TyNever,
+  TyPrim,
+  TySet,
+  TyTuple,
+  TyVar,
+}
+import Check.Typeck.{Types}
+import Ir.{Ctor, Expr, Function, NoWait, UNIT, Waits, XCall, XUse, XVar}
+import Mono.{
+  Effect,
+  FnType,
+  MArray,
+  MBytes,
+  MCap,
+  MFn,
+  MList,
+  MNamed,
+  MNever,
+  MPrim,
+  MSet,
+  MTuple,
+  MUNIT,
+  NO_SETS,
+  Sets,
+  Type,
+  key,
+  keys,
+}
+
+## What is only read.
+pub type Cx(
+  x: Facts,
+  sigs: Signatures,
+  traits: Traits,
+  types: Types,
+  ## The parts of handlers that may suspend, by the handler and whether the part is its release.
+  waiting: Map[(Int, Bool), Bool],
+  ## By module.
+  sources: IntMap[Bytes],
+  files: IntMap[String],
+  ## Effects → how a function that has one in its R is called.
+  effects: IntMap[Sets],
+  ## The bundled definitions that lowering names, by `Module.name`.
+  bundled: Map[String, Int],
+  ## Lowers an expression. A field, as what an expression is made of is lowered by modules that do not
+  ## know each other.
+  expr: fn(Cx, Int) -> Expr fails {} uses { State[Build], State[Frame] },
+  ## The types with those of the body of a definition (`Typeck.with_body`).
+  with_body: fn(Types, Int) -> Types fails {} uses {},
+)
+
+# ---------------------------------------------------------------------------------------------
+# The module made so far
+
+pub type Problem(span: Option[Span], code: String, message: String, help: String) derive Eq
+
+## A copy of a definition: the name of its function, and how it is called.
+pub type Made(name: String, sets: Sets)
+
+pub enum Part {
+  ## The body of a fn or a const, or an external fn.
+  Whole
+  ## The state of a handler.
+  Init
+  ## The handler value.
+  Value
+  Release
+} derive Eq
+
+pub enum Job {
+  OfDef(def: Int, args: List[Type], part: Part, made: Made)
+  ## The function that computes the argument `arg` of an item of a layer.
+  OfLayerArg(layer_def: Int, arg: Int, name: String)
+  ## The function of a derived impl of a trait of the bundled sources.
+  OfDerived(trait_fn: Int, args: List[Type], name: String)
+}
+
+pub type Build(
+  next: Int,
+  instances: IntMap[Map[String, Made]],
+  ## Newest first.
+  queue: List[Job],
+  ## Newest first.
+  functions: List[Function],
+  effect_keys: Map[String, String],
+  ctors: IntMap[Ctor],
+  ## Functions made for types: what they do and the type → the name.
+  helpers: Map[String, String],
+  layer_args: IntMap[String],
+  problems: List[Problem],
+  ## What type checking knows, with the bodies inferred since (`Typeck.with_body`), and whose those are.
+  types: Types,
+  inferred: IntMap[Bool],
+)
+
+pub fn new_build(types: Types) -> Build {
+  Build(
+    1,
+    IntMap.empty(),
+    [],
+    [],
+    Map.empty(),
+    IntMap.empty(),
+    Map.empty(),
+    IntMap.empty(),
+    [],
+    types,
+    IntMap.empty(),
+  )
+}
+
+pub fn upd(f: fn(Build) -> Build) -> () uses { State[Build] } {
+  state <- State[Build]
+  state.set(f(state.get()))
+}
+
+pub fn build() -> Build uses { State[Build] } {
+  state <- State[Build]
+  state.get()
+}
+
+## A new name in the module.
+pub fn fresh(hint: String) -> String uses { State[Build] } {
+  n = build().next
+  upd(|b| Build(next: n + 1, ..b))
+  "#{hint}$#{n}"
+}
+
+## The context for lowering `def`: with the types of its body.
+pub fn for_body(c: Cx, def: Int) -> Cx uses { State[Build] } {
+  if !build().inferred.contains(def) {
+    types = c.with_body(build().types, def)
+    upd(|b| Build(types:, inferred: b.inferred.insert(def, True), ..b))
+  }
+  Cx(types: build().types, ..c)
+}
+
+pub fn define(f: Function) -> () uses { State[Build] } {
+  upd(|b| Build(functions: [f, ..b.functions], ..b))
+}
+
+pub fn enqueue(job: Job) -> () uses { State[Build] } {
+  upd(|b| Build(queue: [job, ..b.queue], ..b))
+}
+
+## Reports what cannot be lowered.
+pub fn unsupported(span: Option[Span], what: String) -> Expr uses { State[Build] } {
+  upd(|b| Build(problems: [Problem(span, "", "not supported yet: #{what}", ""), ..b.problems], ..b))
+  UNIT
+}
+
+# ---------------------------------------------------------------------------------------------
+# The function being lowered
+
+## Where a type is written: the definition, what its type parameters are, and in a handler or a layer
+## the effects of its capability sets.
+pub type Scope(def: Int, args: List[Type], held: Option[List[List[Tag]]])
+
+## A local fn, which is a function of the module that takes what it captures first.
+pub type Lifted(name: String, captures: List[Int], sets: Sets)
+
+## How a handler gets its own capability (`self` passed as a value).
+pub type SelfCap(made: Made, state: Option[String], ev: Option[String])
+
+## The cell that keeps the releases of what an init opened, and whether any may suspend.
+pub type Opened(cell: String, suspends: Bool)
+
+pub type Frame(
+  scope: Scope,
+  ## The name in source, for the names of what is made inside.
+  shown: String,
+  ## The locals of the source → those of the IR.
+  locals: IntMap[String],
+  local_fns: IntMap[Lifted],
+  ## The evidence table.
+  ev: Option[String],
+  ## The effects that a `with` around provides, by key, newest first: their handlers need no table.
+  bound: List[(String, String)],
+  self_cap: Option[SelfCap],
+  opened: Option[Opened],
+  ## `with`s inside an init → the cells of what they open.
+  with_cells: IntMap[Opened],
+  ## What the const patterns of the pattern being lowered compare.
+  guards: List[Expr],
+)
+
+pub fn new_frame(scope: Scope, shown: String) -> Frame {
+  Frame(scope, shown, IntMap.empty(), IntMap.empty(), None, [], None, None, IntMap.empty(), [])
+}
+
+pub fn upd_frame(f: fn(Frame) -> Frame) -> () uses { State[Frame] } {
+  state <- State[Frame]
+  state.set(f(state.get()))
+}
+
+pub fn frame() -> Frame uses { State[Frame] } {
+  state <- State[Frame]
+  state.get()
+}
+
+## Runs `f` with the evidence table `ev` and none of the handlers that are known around, as in the body of
+## another function.
+pub fn with_ev[A](
+  ev: Option[String],
+  f: fn() -> A fails {} uses { State[Build], State[Frame] },
+) -> A uses { State[Build], State[Frame] } {
+  outer = frame()
+  upd_frame(|r| Frame(ev:, bound: [], ..r))
+  value = f()
+  upd_frame(|r| Frame(ev: outer.ev, bound: outer.bound, ..r))
+  value
+}
+
+## The IR local of a local of the source.
+pub fn local(c: Cx, id: Int) -> String uses { State[Build], State[Frame] } {
+  frame().locals.get(id) match {
+    Some(name) -> name
+    None -> {
+      data = Facts.local_of(c.x, id)
+      name = fresh(if data.kind == PatParamLocal { "arg" } else { data.name })
+      bind_local(id, name)
+      name
+    }
+  }
+}
+
+pub fn bind_local(id: Int, name: String) -> () uses { State[Frame] } {
+  upd_frame(|r| Frame(locals: r.locals.insert(id, name), ..r))
+}
+
+## The evidence table to pass.
+pub fn ev_arg() -> Expr uses { State[Frame] } {
+  frame().ev.map(XVar).or(UNIT)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Types
+
+pub fn sets_in(c: Cx, s: Scope, row: Row) -> Sets {
+  row.elems.fold(NO_SETS, |acc, e| {
+    more = e match {
+      RTag(t) -> tag_sets(c, t.def)
+      RCap(k) -> tag_sets(c, k.tag.def)
+      RBound(i) -> s.held.and_then(|h| h.get(i)) match {
+        Some(tags) -> tags.fold(NO_SETS, |a, t| Mono.join(a, tag_sets(c, t.def)))
+        None       -> set_arg(s, i)
+      }
+      RVar(v) -> c.types.generalized_rows.get(s.def).or([]).find(|(w, _)| w == v) match {
+        Some((_, i)) -> set_arg(s, i)
+        # Nothing decides it, so be ready for anything that does not wait.
+        None         -> Sets(True, False, True)
+      }
+      ROf(_)  -> Sets(True, False, False)
+    }
+    Mono.join(acc, more)
+  })
+}
+
+fn set_arg(s: Scope, i: Int) -> Sets {
+  s.args.get(i) match {
+    Some(MSet(set)) -> set
+    _               -> NO_SETS
+  }
+}
+
+fn tag_sets(c: Cx, def: Int) -> Sets {
+  c.effects.get(def).or(Sets(True, False, False))
+}
+
+pub fn mono(c: Cx, s: Scope, ty: Ty) -> Type {
+  all = |tys: List[Ty]| tys.map(|t| mono(c, s, t))
+  ty match {
+    TyPrim(p)      -> MPrim(p)
+    TyNever        -> MNever
+    TyVar(v) -> c.types.generalized_tys.get(s.def).or([]).find(|(w, _)| w == v) match {
+      Some((_, i)) -> s.args.get(i).or(MUNIT)
+      None         -> MUNIT
+    }
+    TyBound(i)     -> s.args.get(i).or(MUNIT)
+    TyFn(f)        -> MFn(FnType(all(f.params), mono(c, s, f.ret), fn_sets(c, s, f.fails, f.uses)))
+    TyTuple(es)    -> MTuple(all(es))
+    TyList(e)      -> MList(mono(c, s, e))
+    TyNamed(con, args) -> {
+      def = con_def(c.x, con)
+      if is_intrinsic_type(c, def) {
+        args match {
+          [elem, ..] -> MArray(mono(c, s, elem))
+          []         -> MBytes
+        }
+      } else {
+        MNamed(def, all(args.take(visible(c, def, args.length()))))
+      }
+    }
+    TySet(_, row)  -> MSet(sets_in(c, s, row))
+    TyCap(tags, _) -> MCap(tags.map(|t| Effect(t.def, all(t.args))))
+    TyError        -> MUNIT
+  }
+}
+
+## How a function with these E and R is called.
+pub fn fn_sets(c: Cx, s: Scope, fails: Row, uses_: Row) -> Sets {
+  if fails.elems.is_empty() && uses_.elems.is_empty() {
+    NO_SETS
+  } else {
+    used = sets_in(c, s, uses_)
+    Sets(sets_in(c, s, fails).fails, used.suspends, used.ev)
+  }
+}
+
+pub fn is_intrinsic_type(c: Cx, def: Int) -> Bool {
+  item_of(c.x, def) match {
+    Some(IType(t)) -> t.is_intrinsic
+    _              -> False
+  }
+}
+
+## The number of written type arguments of a type; the rest are its hidden sets.
+pub fn visible(c: Cx, def: Int, given: Int) -> Int {
+  Facts.decl_caps(c.x, def).map(|d| d.visible).or(given)
+}
+
+pub fn expr_ty(c: Cx, id: Int) -> Ty {
+  c.types.typed.exprs.get(id).or(TyError)
+}
+
+## The type of an expression of the function being lowered.
+pub fn type_of(c: Cx, id: Int) -> Type uses { State[Frame] } {
+  mono(c, frame().scope, expr_ty(c, id))
+}
+
+pub fn here(c: Cx, ty: Ty) -> Type uses { State[Frame] } {
+  mono(c, frame().scope, ty)
+}
+
+## How the function that the expression gives is called.
+pub fn callee_sets(c: Cx, id: Int) -> Sets uses { State[Frame] } {
+  expr_ty(c, id) match {
+    TyFn(f) -> fn_sets(c, frame().scope, f.fails, f.uses)
+    _       -> NO_SETS
+  }
+}
+
+pub fn row_sets(c: Cx, row: Option[Row]) -> Sets uses { State[Frame] } {
+  row.map(|r| sets_in(c, frame().scope, r)).or(NO_SETS)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Names
+
+## The name of a definition in the output, before a number makes it unique.
+fn output_name(c: Cx, def: Int) -> String {
+  x = c.x
+  data = def_of(x, def)
+  name = if data.kind == ImplFnKind {
+    data.parent.and_then(|i| head_of(c.traits, i)) match {
+      Some(h) -> "#{name_of(x, h.ty_def)}_#{name_of(x, h.trait_def)}_#{data.name}"
+      None    -> data.name
+    }
+  } else if data.kind == TraitFnKind || data.kind == HandlerKind || data.kind == CtorKind {
+    data.parent.map(|p| "#{name_of(x, p)}_#{data.name}").or(data.name)
+  } else {
+    data.name
+  }
+  data.module match {
+    SourceModule(m) where Facts.is_core_module(x, m) -> {
+      module = x.program.modules.get(m).map(|i| i.name).or([])
+      "#{String.join(module, "_")}_#{name}"
+    }
+    _ -> name
+  }
+}
+
+## The name of a definition as a program shows it.
+pub fn shown_name(c: Cx, def: Int) -> String {
+  name_of(c.x, def)
+}
+
+## The module and the name of a definition (`Std.Task.join`).
+pub fn full_name(c: Cx, def: Int) -> String {
+  data = def_of(c.x, def)
+  data.module match {
+    SourceModule(m) -> {
+      module = c.x.program.modules.get(m).map(|i| i.name).or([])
+      "#{String.join(module, ".")}.#{data.name}"
+    }
+    _ -> "Prelude.#{data.name}"
+  }
+}
+
+pub fn known(c: Cx, name: String) -> Int {
+  c.bundled.get(name) match {
+    Some(def) -> def
+    None      -> panic("the bundled sources have no `#{name}`")
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Effects
+
+## The key of an effect in evidence tables. The type arguments tell keys apart, their sets aside.
+pub fn effect_key(c: Cx, tag: Tag) -> String uses { State[Build], State[Frame] } {
+  key_of(c, frame().scope, tag)
+}
+
+pub fn key_of(c: Cx, s: Scope, tag: Tag) -> String uses { State[Build] } {
+  id = "#{tag.def}[#{keys(tag.args.map(|t| mono(c, s, t)), False)}]"
+  build().effect_keys.get(id) match {
+    Some(name) -> name
+    None -> {
+      name = fresh(output_name(c, tag.def))
+      upd(|b| Build(effect_keys: b.effect_keys.insert(id, name), ..b))
+      name
+    }
+  }
+}
+
+## The handler of an effect: that of a `with` around, or the one in the evidence table.
+pub fn lookup_effect(c: Cx, tag: Tag) -> Option[Expr] uses { State[Build], State[Frame] } {
+  k = effect_key(c, tag)
+  r = frame()
+  r.bound.find(|(e, _)| e == k) match {
+    Some((_, h)) -> Some(XVar(h))
+    None         -> r.ev.map(|ev| XUse(XVar(ev), k))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Copies of definitions
+
+## The function of a definition for the type arguments `args`.
+pub fn instance(c: Cx, def: Int, args: List[Type], part: Part) -> Made uses { State[Build] } {
+  mark = part match {
+    Whole   -> ""
+    Init    -> "init"
+    Value   -> ""
+    Release -> "release"
+  }
+  id = if args.is_empty() { mark } else { "#{mark}#{keys(args, True)}" }
+  copies = build().instances.get(def).or(Map.empty())
+  copies.get(id) match {
+    Some(made) -> made
+    None -> {
+      base = output_name(c, def)
+      name = fresh(if mark == "" { base } else { "#{base}_#{mark}" })
+      made = Made(name, part_sets(c, def, args, part))
+      upd(
+        |b| Build(
+          instances: b.instances.insert(def, copies.insert(id, made)),
+          queue: [OfDef(def, args, part, made), ..b.queue],
+          ..b,
+        ),
+      )
+      made
+    }
+  }
+}
+
+fn part_sets(c: Cx, def: Int, args: List[Type], part: Part) -> Sets {
+  part match {
+    Whole -> sig_of(c.sigs, def).map(|s| s.scheme.ty) match {
+      Some(TyFn(f)) -> {
+        sets = fn_sets(c, Scope(def, args, None), f.fails, f.uses)
+        if is_of_host(c, def) { Sets(False, sets.suspends, False) } else { sets }
+      }
+      _ -> NO_SETS
+    }
+    Value   -> Sets(False, False, handler_takes_ev(c, def))
+    Init -> {
+      fails = !c.types.handler_fails.get(def).map(|r| r.elems.is_empty()).or(True)
+      Sets(fails, c.waiting.contains((def, False)), handler_takes_ev(c, def))
+    }
+    Release -> Sets(False, c.waiting.contains((def, True)), handler_takes_ev(c, def))
+  }
+}
+
+## Whether a function has no body in the sources.
+fn is_of_host(c: Cx, def: Int) -> Bool {
+  item_of(c.x, def) match {
+    Some(IFn(f)) -> f.body.is_none()
+    _            -> False
+  }
+}
+
+pub fn handler_item(c: Cx, def: Int) -> HandlerItem {
+  item_of(c.x, def) match {
+    Some(IHandler(h)) -> h
+    _                 -> panic("`#{name_of(c.x, def)}` is no handler")
+  }
+}
+
+## Whether a handler has a state (`[effect.handler]`).
+pub fn is_stateful(h: HandlerItem) -> Bool {
+  !h.fields.is_empty() || h.init.is_some() || h.release.is_some()
+}
+
+## Whether the functions of a handler take the evidence table where it is provided.
+pub fn handler_takes_ev(c: Cx, def: Int) -> Bool {
+  c.types.handler_uses.get(def).map(|r| r.elems).or([]).any(|e| {
+    e match {
+      RTag(t) -> !is_provided_by_host(c.x, t.def)
+      _       -> True
+    }
+  })
+}
+
+## The sets in the init of a handler are those of its parameters.
+pub fn init_scope(c: Cx, def: Int, args: List[Type]) -> Scope {
+  Scope(def, args, c.sigs.init_params.get(def).map(|p| p.cap_effects))
+}
+
+## The sets in the operations and the release of a handler are those of its fields, which come after its
+## type parameters.
+pub fn field_scope(c: Cx, def: Int, args: List[Type]) -> Scope {
+  held = Facts.decl_caps(c.x, def).map(
+    |d| List.range(0, d.visible).fold(d.effects, |acc, _| [[], ..acc]),
+  )
+  Scope(def, args, held)
+}
+
+pub fn layer_scope(c: Cx, def: Int) -> Scope {
+  Scope(def, [], c.sigs.layer_params.get(def).map(|p| p.cap_effects))
+}
+
+## Whether `def` is the effect or the built-in handler `State` of the bundled std: the two have the same name.
+pub fn is_state(c: Cx, def: Int) -> Bool {
+  full_name(c, def) == "Std.State.State"
+}
+
+pub fn member_suspends(c: Cx, member: Int) -> Bool {
+  item_of(c.x, member) match {
+    Some(IMember(m)) -> m.sig.is_suspend
+    _                -> False
+  }
+}
+
+## The type arguments that the reference `expr` gives the definition `def`.
+pub fn ty_args(c: Cx, def: Int, expr: Int) -> List[Type] uses { State[Frame] } {
+  n = sig_of(c.sigs, def).map(|s| s.scheme.params.length()).or(0)
+  if n == 0 {
+    []
+  } else {
+    s = frame().scope
+    typed = c.types.typed
+    recorded = typed.type_args.get(expr).or([])
+    rows = typed.type_rows.get(expr)
+    if recorded.is_empty() && rows.is_none() && s.def == def {
+      s.args
+    } else {
+      params = sig_of(c.sigs, def).map(|g| g.scheme.params).or([])
+      variables = c.types.generalized_tys.get(def).or([])
+      sets = c.types.generalized_rows.get(def).or([])
+      at = |list: List[(Int, Int)], i: Int| list.find(|(_, j)| j == i).map(|(v, _)| v)
+      params.enumerate().map(|(i, p)| {
+        if p.kind == SetParamKind {
+          rows.and_then(|r| r.get(i)) match {
+            Some(row) -> MSet(sets_in(c, s, row))
+            None -> at(sets, i) match {
+              Some(v) -> MSet(sets_in(c, s, Row([RVar(v)])))
+              None    -> MSet(Sets(True, False, True))
+            }
+          }
+        } else {
+          recorded.get(i) match {
+            Some(t) -> mono(c, s, t)
+            None    -> at(variables, i).map(|v| mono(c, s, TyVar(v))).or(MUNIT)
+          }
+        }
+      })
+    }
+  }
+}
+
+## The number of type parameters that a copy of a handler is made for.
+pub fn handler_params(c: Cx, def: Int) -> Int {
+  visible(c, def, Facts.handler_type_params(c.x, def).length())
+}
+
+# ---------------------------------------------------------------------------------------------
+# Calls
+
+pub fn wait_of(sets: Sets) -> Ir.Wait {
+  if sets.suspends { Waits } else { NoWait }
+}
+
+## A call of a copy, with the evidence table if it takes one.
+pub fn call_made(made: Made, args: List[Expr], ev: Expr) -> Expr {
+  given = if made.sets.ev { args.append([ev]) } else { args }
+  XCall(XVar(made.name), given, made.sets.fails, wait_of(made.sets))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Constructors
+
+pub fn fields_of(c: Cx, ctor: Int) -> Fields {
+  item_of(c.x, ctor) match {
+    Some(ICtor(i))  -> i.fields
+    Some(IError(e)) -> e.fields
+    _               -> NoFields
+  }
+}
+
+## The constructors of a type, an enum, an error or a handler.
+pub fn ctors_of(c: Cx, owner: Int) -> List[Int] {
+  item_of(c.x, owner) match {
+    Some(IType(t))    -> t.ctor.map(|d| [d]).or([])
+    Some(IEnum(e))    -> e.variants
+    Some(IError(_))   -> [owner]
+    Some(IHandler(h)) -> h.ctor.map(|d| [d]).or([])
+    _                 -> []
+  }
+}
+
+pub fn ctor(c: Cx, def: Int) -> Ctor uses { State[Build] } {
+  build().ctors.get(def) match {
+    Some(found) -> found
+    None -> {
+      owner = item_of(c.x, def) match {
+        Some(ICtor(i)) -> i.owner
+        _              -> def
+      }
+      all = ctors_of(c, owner)
+      tag = all.find_index(|d| d == def).or(0)
+      fields = fields_of(c, def) match {
+        NoFields             -> []
+        NamedFields(fs)      -> fs.map(|f| f.name)
+        PositionalFields(ts) -> ts.enumerate().map(|(i, _)| "$#{i}")
+      }
+      shown = name_of(c.x, def)
+      base = if owner == def { shown } else { "#{name_of(c.x, owner)}$#{shown}" }
+      name = if Facts.is_prelude(c.x, def, "None") { "$None" } else { "#{base}$#{def}" }
+      made = Ctor(name, shown, tag, owner == def, all.length() == 1, fields)
+      upd(|b| Build(ctors: b.ctors.insert(def, made), ..b))
+      made
+    }
+  }
+}
+
+pub fn known_ctor(c: Cx, name: String) -> Ctor uses { State[Build] } {
+  ctor(c, known(c, name))
+}

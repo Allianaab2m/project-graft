@@ -1,0 +1,277 @@
+## Rewrites of the old forms the parser still reads (E1402 to E1405). Validation shows them in its
+## messages. Follows `rewrite.rs` of the reference implementation.
+import Cst
+import Cst.{Node, child_kind, child_token, child_tokens, children, has_child, has_token}
+import Source.{is_text}
+import Token.{Kind, Token, is_trivia}
+import Tree.{NodeKind}
+
+fn token_is(node: Node, t: Token, word: String) -> Bool {
+  t.kind == Kind.LowerName && is_text(Cst.src(node), t.start, t.end, word)
+}
+
+## The text with each run of whitespace (newlines included) made one space, and none just inside
+## brackets.
+pub fn compact(text: String) -> String {
+  words = text.split("\n")
+    |> List.flat_map(|l| l.split("\r"))
+    |> List.flat_map(|l| l.split("\t"))
+    |> List.flat_map(|l| l.split(" "))
+    |> List.filter(|w| w != "")
+  String.join(words, " ")
+    |> replace("[ ", "[")
+    |> replace(" ]", "]")
+    |> replace("( ", "(")
+    |> replace(" )", ")")
+}
+
+fn replace(text: String, from: String, to: String) -> String {
+  String.join(text.split(from), to)
+}
+
+## The end of the old head of an impl (`impl Show for User`, `impl[A: Eq] Box[A]: Eq`) that starts
+## at `impl`, and the head to write instead. None for the new form, or one too broken to rewrite.
+pub fn old_impl_head(node: Node) -> Option[(Int, Int, String)] {
+  leading = child_kind(node, NodeKind.TypeParamList)
+  has_for = has_token(node, Kind.ForKw)
+  parts = (
+    child_token(node, Kind.ImplKw),
+    child_kind(node, NodeKind.ImplType),
+    child_kind(node, NodeKind.Path),
+  )
+  parts match {
+    (Some(keyword), Some(ty), Some(trait_ref)) where leading.is_some() || has_for -> {
+      type_text = leading match {
+        Some(list) -> with_bounds(ty, list)
+        None       -> compact(Cst.text(ty))
+      }
+      head = "impl #{type_text}: #{compact(Cst.text(trait_ref))}"
+      Some((keyword.start, Int.max(ty.end, trait_ref.end), head))
+    }
+    _ -> None
+  }
+}
+
+## Moves the bounds of the leading type parameters (`impl[A: Eq] Box[A]`) onto the type's own
+## parameters (`Box[A: Eq]`).
+fn with_bounds(ty: Node, leading: Node) -> String {
+  params_of = |list| children(list).filter(|n| n.kind == NodeKind.TypeParam)
+  (child_kind(ty, NodeKind.Path), child_kind(ty, NodeKind.TypeParamList)) match {
+    (None, _)          -> compact(Cst.text(ty))
+    (Some(path), None) -> "#{compact(Cst.text(path))}#{compact(Cst.text(leading))}"
+    (Some(path), Some(list)) -> {
+      params = params_of(list).map(|param| {
+        own = compact(Cst.text(param))
+        if has_child(param, NodeKind.Path) {
+          own
+        } else {
+          params_of(leading).find(|p| param_name(p) == param_name(param)) match {
+            Some(p) -> compact(Cst.text(p))
+            None    -> own
+          }
+        }
+      })
+      "#{compact(Cst.text(path))}[#{String.join(params, ", ")}]"
+    }
+  }
+}
+
+fn param_name(param: Node) -> Option[String] {
+  child_tokens(param).find(|t| t.kind == Kind.UpperName || t.kind == Kind.TypeName).map(|t| {
+    Cst.token_text(param, t)
+  })
+}
+
+## The `implements` of the old head of a handler (`handler H implements E`), and the head to write
+## instead. None for the new form, or one too broken to rewrite.
+pub fn old_handler_head(node: Node) -> Option[(Token, String)] {
+  effects = children(node).filter(|n| n.kind == NodeKind.HandlerEffect).map(|e| {
+    compact(Cst.text(e))
+  })
+  implements = child_tokens(node).find(|t| token_is(node, t, "implements"))
+  (implements, child_token(node, Kind.TypeName)) match {
+    (Some(t), Some(name)) where !effects.is_empty() && name.end <= t.start -> {
+      fields = child_kind(node, NodeKind.FieldList).map(|f| compact(Cst.text(f))).or("")
+      head = "handler #{Cst.token_text(node, name)}#{fields}: #{String.join(effects, " + ")}"
+      Some((t, head))
+    }
+    _ -> None
+  }
+}
+
+## The old form of an anonymous function (`fn(x) { x + 1 }`): the end of its parameter list, and
+## what to write instead (`|x| x + 1`), or only the new parameter list if that spans lines.
+pub fn old_lambda(node: Node, outer: Option[Node]) -> Option[(Int, String)] {
+  (child_kind(node, NodeKind.ParamList), child_kind(node, NodeKind.BlockExpr)) match {
+    (Some(list), Some(block)) where has_token(node, Kind.FnKw) -> {
+      params = children(list).filter(|n| n.kind == NodeKind.Param).map(closure_param)
+      head = if params.is_empty() { "||" } else { "|#{String.join(params, ", ")}|" }
+      body = single_line_expression(block).or(block)
+      plain = "#{head} #{Cst.text(body)}"
+      written = if needs_parens(node, outer) { "(#{plain})" } else { plain }
+      Some((list.end, if written.contains("\n") { "#{head} ..." } else { written }))
+    }
+    _ -> None
+  }
+}
+
+## A parameter written for a closure's parameter list: a type with `|` outside brackets is
+## parenthesized.
+fn closure_param(param: Node) -> String {
+  children(param).filter(|n| is_type(n.kind)).last() match {
+    Some(ty) where pipe_outside_brackets(ty) -> {
+      before = Source.slice(Cst.src(param), param.start, ty.start)
+      "#{compact(before)} (#{compact(Cst.text(ty))})"
+    }
+    _ -> compact(Cst.text(param))
+  }
+}
+
+pub fn is_type(kind: NodeKind) -> Bool {
+  kind match {
+    NodeKind.PathType  -> True
+    NodeKind.TypeVar   -> True
+    NodeKind.SelfType  -> True
+    NodeKind.ParenType -> True
+    NodeKind.UnitType  -> True
+    NodeKind.TupleType -> True
+    NodeKind.FnType    -> True
+    NodeKind.CapType   -> True
+    _                  -> False
+  }
+}
+
+## Whether a `|` of the type is outside any bracket inside it.
+pub fn pipe_outside_brackets(ty: Node) -> Bool {
+  fn from(ts: List[Token], depth: Int) -> Bool {
+    ts match {
+      [] -> False
+      [t, ..rest] -> t.kind match {
+        Kind.LParen                -> from(rest, depth + 1)
+        Kind.LBrack                -> from(rest, depth + 1)
+        Kind.LBrace                -> from(rest, depth + 1)
+        Kind.RParen                -> from(rest, depth - 1)
+        Kind.RBrack                -> from(rest, depth - 1)
+        Kind.RBrace                -> from(rest, depth - 1)
+        Kind.Pipe where depth == 0 -> True
+        _                          -> from(rest, depth)
+      }
+    }
+  }
+  from(Cst.tokens(ty), 0)
+}
+
+## The expression of a block written on one line with one expression (`[fmt.closure]`), and None
+## for one with another statement, which can be written only in a block.
+pub fn single_line_expression(block: Node) -> Option[Node] {
+  broken = child_tokens(block).any(|t| {
+    t.kind == Kind.Newline || (is_trivia(t.kind) && t.kind != Kind.Whitespace)
+  })
+  children(block) match {
+    [only] where !broken && is_expr(only.kind) -> Some(only)
+    _                                          -> None
+  }
+}
+
+fn is_expr(kind: NodeKind) -> Bool {
+  kind match {
+    NodeKind.Binding     -> False
+    NodeKind.EffectAlias -> False
+    NodeKind.LocalFn     -> False
+    NodeKind.EnsureStmt  -> False
+    NodeKind.Error       -> False
+    _                    -> True
+  }
+}
+
+## Whether an anonymous function under `outer` is written in parentheses: where its body would
+## take what follows, and as an operand of an operator (`[fmt.closure]`).
+pub fn needs_parens(node: Node, outer: Option[Node]) -> Bool {
+  outer match {
+    None -> False
+    Some(p) -> {
+      first = p.index - p.size + node.size == node.index
+      p.kind match {
+        NodeKind.BinExpr    -> True
+        NodeKind.PrefixExpr -> True
+        NodeKind.CallExpr   -> first
+        NodeKind.FieldExpr  -> first
+        NodeKind.DivertExpr -> first
+        NodeKind.RejoinExpr -> first
+        NodeKind.MatchExpr  -> first
+        NodeKind.EscapeExpr -> first
+        _                   -> False
+      }
+    }
+  }
+}
+
+## The help for a line that starts with `||`.
+pub const OR_AT_LINE_START_HELP: String = "a line that starts with `||` starts an anonymous function; to continue the previous line with `||`, enclose the expression in parentheses"
+
+## Whether the anonymous function starts with `||` at the start of a line.
+pub fn starts_line_with_or(lambda: Node) -> Bool {
+  tokens = lambda.tree.tokens
+  fn after_newline(i: Int) -> Bool {
+    kind = Token.kind_at(tokens, i)
+    if i < 0 {
+      False
+    } else if kind == Kind.Newline || kind == Kind.NewlineCont {
+      True
+    } else {
+      is_trivia(kind) && after_newline(i - 1)
+    }
+  }
+  Token.kind_at(tokens, lambda.first) == Kind.Pipe2 && after_newline(lambda.first - 1)
+}
+
+fn without_comments(node: Node) -> String {
+  Cst.tokens(node).filter(|t| t.kind != Kind.Comment && t.kind != Kind.DocComment)
+    |> List.map(|t| Cst.token_text(node, t))
+    |> String.concat
+    |> compact
+}
+
+## The canonical form of a uses clause (`[fmt.signature]`), its set always in braces. None if the
+## clause has no set.
+pub fn canonical_uses_clause(node: Node) -> Option[String] {
+  child_kind(node, NodeKind.EffectSet).map(|set| {
+    items = children(set).map(without_comments)
+    if items.is_empty() { "uses {}" } else { "uses { #{String.join(items, ", ")} }" }
+  })
+}
+
+## The old effect clause (`use Db`): the `use` token, the clause to write instead, and the clause
+## as written.
+pub fn old_uses_clause(node: Node) -> Option[(Token, String, String)] {
+  (child_token(node, Kind.UseKw), canonical_uses_clause(node)) match {
+    (Some(keyword), Some(uses)) -> Some((keyword, uses, without_comments(node)))
+    _                           -> None
+  }
+}
+
+## The `uses {}` of an external function that has no `pure` (W5001): the formatter writes it as a
+## `pure fn` without the clause. None for a clause that holds a comment.
+pub fn uses_nothing_external(node: Node) -> Option[Node] {
+  external = (node.kind == NodeKind.FnDecl
+    && children(node).any(|c| c.kind == NodeKind.Annotation && is_named(c, "external")))
+  other_form = (
+    has_token(node, Kind.SuspendKw)
+      || has_child(node, NodeKind.PureMark)
+      || has_child(node, NodeKind.BlockExpr)
+  )
+  child_kind(node, NodeKind.UsesClause) match {
+    Some(clause) where external && !other_form && !Cst.has_comments(clause) -> {
+      if canonical_uses_clause(clause) == Some("uses {}") { Some(clause) } else { None }
+    }
+    _ -> None
+  }
+}
+
+## Whether the annotation's name (the token after `@`) is `name`.
+pub fn is_named(annotation: Node, name: String) -> Bool {
+  child_token(annotation, Kind.LowerName) match {
+    Some(t) -> token_is(annotation, t, name)
+    None    -> False
+  }
+}

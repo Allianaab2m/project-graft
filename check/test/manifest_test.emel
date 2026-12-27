@@ -1,0 +1,63 @@
+## `Pome.toml`, `Pome.lock` and SPDX license expressions.
+import License
+import Manifest
+import Toml
+import Toml.{Array, Flag, Str, Table}
+
+@test
+fn reads_values_with_their_places() {
+  text = "# c\n[pome]\nname = \"a # b\" # d\n\"q k\" = [\n  \"x\", # y\n  'z',\n]\n[[t]]\nt = { v = \"1\", w = true }\nbad\nn = 3\n"
+  entries = Toml.read(text)
+  assert entries.map(|e| (e.section, e.key))
+    == [("pome", "name"), ("pome", "q k"), ("t", "t"), ("t", "n")]
+  assert entries.map(|e| (e.key_start, e.key_end)).take(2) == [(11, 15), (30, 35)]
+  entries.map(|e| e.value) match {
+    [Str(name), Array([Str(x), Str(z)]), Table([("v", Str(v)), ("w", Flag(w))]), Toml.Other] -> {
+      assert (name, x, z, v, w) == ("a # b", "x", "z", "1", True)
+    }
+    _ -> panic("other values")
+  }
+}
+
+@test
+fn compares_versions() {
+  versions = Manifest.parse_lock(
+    "version = 1\n[[pome]]\npath = \"a\"\nversion = \"v1.10.0\"\n[[pome]]\npath = \"b\"\nversion = \"v1.9.0\"\n[[pome]]\npath = \"c\"\nversion = \"v1.10.0-rc.1\"\n",
+  )
+  compared = |a: String, b: String| {
+    versions.get(a).and_then(|x| versions.get(b).map(|y| Manifest.compare_versions(x, y)))
+  }
+  assert compared("a", "b") == Some(1)
+  assert compared("c", "a") == Some(-1)
+  assert compared("c", "c") == Some(0)
+}
+
+@test
+fn reads_license_expressions() {
+  right = [
+    "MIT",
+    "MIT OR Apache-2.0",
+    "(MIT AND GPL-2.0+) OR LicenseRef-x",
+    "GPL-3.0 WITH Classpath-exception-2.0",
+    "DocumentRef-a:LicenseRef-b",
+  ]
+  wrong = [
+    "",
+    "MIT/Apache-2.0",
+    "MIT OR",
+    "(MIT",
+    "MIT Apache-2.0",
+    "OR",
+    "LicenseRef-",
+    "MIT WITH",
+  ]
+  assert right.filter(|t| !License.is_expression(t)) == []
+  assert wrong.filter(License.is_expression) == []
+}
+
+@test
+fn warns_about_the_manifest() {
+  text = "[experimental]\nensure = true\nunsigned-int = true\nx = 1\n"
+  assert Manifest.experimental_warnings(text).map(|w| (w.code, w.start, w.end))
+    == [("W2304", 29, 41), ("W2304", 49, 50), ("W2305", 53, 54)]
+}

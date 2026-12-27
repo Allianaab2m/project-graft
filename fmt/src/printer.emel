@@ -4,7 +4,7 @@
 ## The document is built in source order, because `tok`, `line` and friends hand along the state
 ## (`pending`) that forces a newline after a trailing comment. The state, and the comments not yet
 ## printed, are in `State[Printer]`.
-import Std.Array.{Array}
+import Std.Bytes.{Bytes}
 import Std.Map.{Map}
 import Std.State.{State}
 import Syntax.Cst.{
@@ -13,9 +13,9 @@ import Syntax.Cst.{
   NodeElement,
   TokenElement,
   ElementKind,
-  TokenKind,
-  OfNode,
+  child_kind,
   child_token,
+  child_tokens,
   children,
   element_kind,
   first_significant_token,
@@ -28,156 +28,22 @@ import Syntax.Cst.{
   significant_children,
   tokens,
 }
-import Doc.{Doc, append, concat, flat_alt, group, hardline, nest, nil, render, spaces}
+import Doc.{Doc, append, concat, flat_alt, group, hardline, nest, empty, render, spaces}
+import Syntax.Rewrite.{
+  needs_parens,
+  pipe_outside_brackets,
+  single_line_expression,
+  uses_nothing_external,
+}
 import Syntax.Source.{slice}
-import Syntax.Tree.{
-  NodeKind,
-  Import,
-  ImportList,
-  Annotation,
-  AnnotArgList,
-  AnnotArg,
-  AnnotPath,
-  FnDecl,
-  LocalFn,
-  TypeDecl,
-  ErrorDecl,
-  EnumDecl,
-  FieldList,
-  Field,
-  VariantList,
-  Variant,
-  TupleFieldList,
-  DeriveClause,
-  ConstDecl,
-  EffectDecl,
-  OpSig,
-  EffectLabel,
-  MemberSig,
-  HandlerDecl,
-  HandlerEffect,
-  HandlerInit,
-  HandlerRelease,
-  LayerDecl,
-  TraitDecl,
-  ImplDecl,
-  ImplType,
-  ItemList,
-  TypeParamList,
-  TypeParam,
-  Path,
-  PathType,
-  TypeArgList,
-  TypeVar,
-  SelfType,
-  UnitType,
-  TupleType,
-  ParenType,
-  FnType,
-  CapType,
-  ParamTypeList,
-  RetType,
-  FailsClause,
-  ErrorSet,
-  UsesClause,
-  EffectSet,
-  Literal,
-  String,
-  Interp,
-  WildcardPat,
-  IdentPat,
-  LiteralPat,
-  ConstPat,
-  VariantPat,
-  PatArgList,
-  FieldPat,
-  UnitPat,
-  TuplePat,
-  ListPat,
-  RestPat,
-  NameRef,
-  PathExpr,
-  UnderscoreExpr,
-  UnitExpr,
-  ParenExpr,
-  TupleExpr,
-  ListExpr,
-  RestExpr,
-  CallExpr,
-  ArgList,
-  NamedArg,
-  SpreadArg,
-  FieldExpr,
-  PrefixExpr,
-  BinExpr,
-  UseExpr,
-  FailExpr,
-  AssertExpr,
-  BlockExpr,
-  Binding,
-  IfExpr,
-  MatchExpr,
-  MatchArmList,
-  MatchArm,
-  MatchGuard,
-  WithExpr,
-  WithBy,
-  Supply,
-  WithBind,
-  CapMember,
-  EscapeExpr,
-  LambdaExpr,
-  ParamList,
-  Param,
-  Root,
-  Error,
-  Tree,
-  Branch,
-  Leaf,
-}
-import Syntax.Token.{
-  Kind,
-  Token,
-  is_trivia,
-  Whitespace,
-  Newline,
-  NewlineCont,
-  Comment,
-  DocComment,
-  TripleQuote,
-  LowerName,
-  UseKw,
-  ElseKw,
-  LParen,
-  RParen,
-  LBrack,
-  RBrack,
-  LBrace,
-  RBrace,
-  Comma,
-  Colon,
-  ThinArrow,
-  Pipe,
-  PipeGt,
-  Plus,
-  Minus,
-  Star,
-  Slash,
-  Percent,
-  Eq2,
-  Neq,
-  Lt,
-  LtEq,
-  Gt,
-  GtEq,
-  Amp2,
-  Pipe2,
-}
+import Syntax.Tree.{NodeKind}
+import Syntax.Token
+import Syntax.Token.{Kind, Token, Tokens, is_trivia}
 
-pub const INDENT = 2
+pub const INDENT: Int = 2
 
 ## Rendering width used for measuring, wide enough that every group stays flat.
-pub const HUGE = 1073741824
+pub const HUGE: Int = 1073741824
 
 pub enum Leading {
   LeadingComment(text: String)
@@ -186,10 +52,8 @@ pub enum Leading {
 } derive Eq
 
 pub type Printer(
-  src: Array[Int],
-  ## All the tokens, and the index of each by its start.
-  all: Array[Token],
-  index: Map[Int, Int],
+  src: Bytes,
+  tokens: Tokens,
   ## Line comments and blank lines, by the start of the token they precede.
   leading: Map[Int, List[Leading]],
   ## Trailing comments, by the start of the token they follow.
@@ -220,20 +84,20 @@ type Scan(
 ## Attaches comments and blank lines to significant tokens. A trailing comment attaches to the
 ## preceding significant token; line comments and blank lines attach to the following one, or to
 ## the end of the input.
-pub fn new(src: Array[Int], root: Node, width: Int) -> Printer {
-  all = tokens(root)
+pub fn new(root: Node, width: Int) -> Printer {
+  src = Cst.src(root)
   initial = Scan(None, 0, [], Map.empty(), Map.empty())
-  scan = all.fold(initial, |s, token| {
+  scan = tokens(root).fold(initial, |s, token| {
     kind = token.kind
-    if kind == Whitespace {
+    if kind == Kind.Whitespace {
       s
-    } else if kind == Newline || kind == NewlineCont {
+    } else if kind == Kind.Newline || kind == Kind.NewlineCont {
       Scan(newlines: s.newlines + 1, ..s)
-    } else if kind == Comment || kind == DocComment {
+    } else if kind == Kind.Comment || kind == Kind.DocComment {
       # A comment starts with `#`, so trimming both ends trims its end.
       comment = slice(src, token.start, token.end).trim()
       (s.prev, s.items) match {
-        (Some(p), []) if s.newlines == 0 -> {
+        (Some(p), []) where s.newlines == 0 -> {
           earlier = s.trailing.get(p).or([])
           Scan(newlines: 0, trailing: s.trailing.insert(p, earlier.append([comment])), ..s)
         }
@@ -253,11 +117,9 @@ pub fn new(src: Array[Int], root: Node, width: Int) -> Printer {
   })
   eof = root.end
   done = flush(scan, eof)
-  index = all.enumerate().fold(Map.empty(), |m, (i, t)| m.insert(t.start, i))
   Printer(
     src:,
-    all: Array.from_list(all),
-    index:,
+    tokens: root.tree.tokens,
     leading: done.leading,
     trailing: done.trailing,
     eof:,
@@ -290,11 +152,12 @@ pub fn remaining(p: Printer) -> Int {
 }
 
 fn printer() -> Printer uses { State[Printer] } {
-  (use State[Printer]).get()
+  st <- State[Printer]
+  st.get()
 }
 
-fn update(f: fn(Printer) -> Printer) -> () uses { State[Printer] } {
-  st = use State[Printer]
+fn update(f: fn(Printer) -> Printer fails {} uses {}) -> () uses { State[Printer] } {
+  st <- State[Printer]
   st.set(f(st.get()))
 }
 
@@ -331,18 +194,15 @@ fn is_comment(item: Leading) -> Bool {
 ## newline after their own comments, so turning an outer separator into a space cannot break
 ## them.
 fn has_comments_outside_blocks(node: Node) -> Bool {
-  comment_outside(node.trees)
-}
-
-fn comment_outside(trees: List[Tree]) -> Bool {
-  trees.any(|tree| {
-    tree match {
-      Leaf(t) -> t.kind == Comment || t.kind == DocComment
-      Branch(kind, _, _, inner) -> kind != BlockExpr
-        && kind != MatchArmList
-        && comment_outside(inner)
-    }
-  })
+  has_comments(node)
+    && (
+      child_tokens(node).any(|t| t.kind == Kind.Comment || t.kind == Kind.DocComment)
+        || children(node).any(|n| {
+          n.kind != NodeKind.BlockExpr
+            && n.kind != NodeKind.MatchArmList
+            && has_comments_outside_blocks(n)
+        })
+    )
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -386,7 +246,7 @@ fn tok(token: Token) -> Doc uses { State[Printer] } {
 fn raw_tok(token: Token) -> Doc uses { State[Printer] } {
   lines = token_text(token).split("\n").map(|l| text(strip_cr(l)))
   doc = lines match {
-    [] -> nil()
+    [] -> empty()
     [first, ..rest] -> rest.fold(first, |doc, line| {
       # Cancel the current indentation and write from column 0. The newline takes the
       # indentation of the next piece, so the newline and the line are un-nested together. An
@@ -394,7 +254,7 @@ fn raw_tok(token: Token) -> Doc uses { State[Printer] } {
       append(
         doc,
         Doc.nesting(|indent| {
-          nest(concat([hardline(), Doc.column(|_| nil()), line]), -indent)
+          nest(concat([hardline(), Doc.column(|_| empty()), line]), -indent)
         }),
       )
     })
@@ -418,7 +278,7 @@ fn tok_as(token: Token, doc: Doc) -> Doc uses { State[Printer] } {
     set_flags(False, True)
     hardline()
   } else {
-    nil()
+    empty()
   }
   comments = take_leading(token).filter_map(|l| {
     l match {
@@ -427,9 +287,9 @@ fn tok_as(token: Token, doc: Doc) -> Doc uses { State[Printer] } {
     }
   })
   lead = if comments.is_empty() {
-    nil()
+    empty()
   } else {
-    start = if printer().at_break { nil() } else { hardline() }
+    start = if printer().at_break { empty() } else { hardline() }
     concat([start, ..List.map(comments, |c| append(text(c), hardline()))])
   }
   set_at_break(False)
@@ -451,6 +311,12 @@ fn hold_trailing(token: Token) -> List[String] uses { State[Printer] } {
 fn print_trailing(comments: List[String]) -> Doc uses { State[Printer] } {
   if !comments.is_empty() { set_pending() }
   concat(comments.map(|c| append(text(" "), text(c))))
+}
+
+## A comment, after which only a newline can follow.
+fn print_comment(comment: String) -> Doc uses { State[Printer] } {
+  set_flags(True, False)
+  text(comment)
 }
 
 fn line() -> Doc uses { State[Printer] } {
@@ -540,7 +406,7 @@ fn first_line_width(doc: Doc) -> Int {
 fn unbreakable(doc: Doc) -> Doc {
   lines = render(doc, HUGE).split("\n")
   lines match {
-    [] -> nil()
+    [] -> empty()
     [first, ..rest] -> {
       rest.fold(text(first), |d, line| concat([d, hardline(), text(line)]))
     }
@@ -549,7 +415,7 @@ fn unbreakable(doc: Doc) -> Doc {
 
 ## The child token of `kind`, printed, or nothing.
 fn child_tok(node: Node, kind: Kind) -> Doc uses { State[Printer] } {
-  child_token(node, kind).map(tok).or(nil())
+  child_token(node, kind).map(tok).or(empty())
 }
 
 fn element(e: Element) -> Doc uses { State[Printer] } {
@@ -599,37 +465,39 @@ fn list_parts(node: Node, item: fn(Node, Bool) -> Doc uses { State[Printer] }) -
   uses { State[Printer] } {
   shape = significant_children(node).fold(ListShape([], None, None, []), |s, child| {
     child match {
-      TokenElement(t) if t.kind == Comma -> s.elements match {
+      TokenElement(t) where t.kind == Kind.Comma -> s.elements match {
         [(e, _), ..rest] -> ListShape(elements: [(e, Some(t)), ..rest], ..s)
         []               -> s
       }
-      TokenElement(t) if s.open.is_none()
-        && (t.kind == LParen || t.kind == LBrack || t.kind == LBrace) -> {
+      TokenElement(t) where s.open.is_none()
+        && (t.kind == Kind.LParen || t.kind == Kind.LBrack || t.kind == Kind.LBrace) -> {
         ListShape(open: Some(t), ..s)
       }
-      TokenElement(t) if t.kind == RParen || t.kind == RBrack || t.kind == RBrace -> {
+      TokenElement(t) where (
+        t.kind == Kind.RParen || t.kind == Kind.RBrack || t.kind == Kind.RBrace
+      ) -> {
         ListShape(close: Some(t), ..s)
       }
       # Tokens before the opening bracket (the `.` of an import).
-      TokenElement(t) if s.open.is_none() -> ListShape(prefix: [t, ..s.prefix], ..s)
-      _                                   -> ListShape(elements: [(child, None), ..s.elements], ..s)
+      TokenElement(t) where s.open.is_none() -> ListShape(prefix: [t, ..s.prefix], ..s)
+      _ -> ListShape(elements: [(child, None), ..s.elements], ..s)
     }
   })
   # Effect-set braces get inner spaces (`{ Io, Clock }`); an import's `.{a, b}` does not.
-  braces = shape.open.map(|t| t.kind) == Some(LBrace) && node.kind != ImportList
+  braces = shape.open.map(|t| t.kind) == Some(Kind.LBrace) && node.kind != NodeKind.ImportList
   prefix_docs = shape.prefix.reverse().map(tok)
-  open_doc = append(concat(prefix_docs), shape.open.map(tok).or(nil()))
+  open_doc = append(concat(prefix_docs), shape.open.map(tok).or(empty()))
   elements = shape.elements.reverse()
   n = elements.length()
-  trailing_comma = flat_alt(text(","), nil())
+  trailing_comma = flat_alt(text(","), empty())
   (breaks, docs, last_comma) = List.fold(
     elements.enumerate(),
-    ([], [], nil()),
+    ([], [], empty()),
     |(breaks, docs, last_comma), (i, (elem, comma))| {
       b = if i == 0 && !braces { line_() } else { line() }
       lead = first_token_of(elem) match {
         Some(t) -> leading_in_list(t)
-        None    -> nil()
+        None    -> empty()
       }
       last = i + 1 == n
       elem_doc = elem match {
@@ -652,13 +520,15 @@ fn list_parts(node: Node, item: fn(Node, Bool) -> Doc uses { State[Printer] }) -
     Some(t) -> {
       items = take_leading(t)
       has = items.any(is_comment)
-      start = if n == 0 && has { hard() } else { nil() }
+      start = if n == 0 && has { hard() } else { empty() }
       append(start, closing_comments(items, n > 0))
     }
-    None -> nil()
+    None -> empty()
   }
-  end_break = if braces && n > 0 { line() } else { line_() }
-  close_doc = shape.close.map(tok).or(nil())
+  # An empty sequence has no element to put on its own line (`[fmt.wrap]`), so `()` never breaks. A
+  # comment inside it starts `closing` with a hard line break, which ends on its own line already.
+  end_break = if n == 0 { empty() } else if braces { line() } else { line_() }
+  close_doc = shape.close.map(tok).or(empty())
   ListParts(
     open: open_doc,
     breaks: breaks.reverse(),
@@ -687,10 +557,10 @@ fn grouped(parts: ListParts) -> Doc {
 ## Keeps at most one blank line between declarations and ends with a newline.
 pub fn root(node: Node) -> Doc uses { State[Printer] } {
   (docs, started) = children(node).fold(([], False), |(docs, started), d| {
-    sep = if started { hard() } else { nil() }
+    sep = if started { hard() } else { empty() }
     lead = first_significant_token(d) match {
       Some(first) -> leading_lines(first, !started)
-      None        -> nil()
+      None        -> empty()
     }
     body = decl(d)
     ([body, lead, sep, ..docs], True)
@@ -698,24 +568,24 @@ pub fn root(node: Node) -> Doc uses { State[Printer] } {
   items = take_leading_eof()
   any_comment = items.any(is_comment)
   closing = closing_comments(items, started)
-  end = if started || any_comment { hard() } else { nil() }
+  end = if started || any_comment { hard() } else { empty() }
   concat(List.reverse([end, closing, ..docs]))
 }
 
 fn decl(node: Node) -> Doc uses { State[Printer] } {
   kind = node.kind
   is_decl = (
-    kind == FnDecl
-      || kind == TypeDecl
-      || kind == ErrorDecl
-      || kind == EnumDecl
-      || kind == ConstDecl
-      || kind == EffectDecl
-      || kind == HandlerDecl
-      || kind == LayerDecl
-      || kind == TraitDecl
-      || kind == ImplDecl
-      || kind == Import
+    kind == NodeKind.FnDecl
+      || kind == NodeKind.TypeDecl
+      || kind == NodeKind.ErrorDecl
+      || kind == NodeKind.EnumDecl
+      || kind == NodeKind.ConstDecl
+      || kind == NodeKind.EffectDecl
+      || kind == NodeKind.HandlerDecl
+      || kind == NodeKind.LayerDecl
+      || kind == NodeKind.TraitDecl
+      || kind == NodeKind.ImplDecl
+      || kind == NodeKind.Import
   )
   if is_decl { decl_seq(node) } else { verbatim(node) }
 }
@@ -736,16 +606,29 @@ fn newline_before_first(n: Node) -> Bool uses { State[Printer] } {
   }
 }
 
-## Also prints effect operations and handler `init` and `release`. Each annotation goes on its own
-## line. Type parameter, parameter and field lists attach to the name.
+## Also prints effect operations, handler `init` and `release`, and loop expressions. Each
+## annotation goes on its own line. Type parameter, parameter and field lists attach to the name.
 ##
 ## `fails` and `uses` clauses go on their own lines, indented, when they do not fit on the line,
 ## and stay there if the source had them there, like `derive`. Both clauses are one group, so they
 ## break together. Each clause itself never breaks.
+##
+## An external function written with `uses {}` is printed as a pure fn without the clause (W5001,
+## `[fmt.signature]`).
 fn decl_seq(node: Node) -> Doc uses { State[Printer] } {
+  made_pure = uses_nothing_external(node)
   acc = significant_children(node).fold(DeclAcc([], None, True), |acc, child| {
     child match {
-      NodeElement(n) if n.kind == FailsClause || n.kind == UsesClause -> {
+      NodeElement(n) where Some(n) == made_pure -> {
+        flushed = flush_clauses(acc)
+        DeclAcc(docs: [comments_around(n), ..flushed.docs], ..flushed)
+      }
+      TokenElement(t) where t.kind == Kind.FnKw && made_pure.is_some() -> {
+        sep = if acc.first { empty() } else { space() }
+        doc = tok_as(t, text("pure fn"))
+        DeclAcc(docs: [doc, sep, ..acc.docs], first: False, ..acc)
+      }
+      NodeElement(n) where n.kind == NodeKind.FailsClause || n.kind == NodeKind.UsesClause -> {
         b = brk(newline_before_first(n))
         doc = unbreakable(doc_of(n))
         clause = nest(append(b, doc), INDENT)
@@ -761,15 +644,34 @@ fn decl_seq(node: Node) -> Doc uses { State[Printer] } {
   concat(flush_clauses(acc).docs.reverse())
 }
 
+## The comments before and after `clause`, which is not printed: a comment on a line of its own
+## goes on the next line, and one at the end of a line stays there. `clause` has none inside.
+fn comments_around(clause: Node) -> Doc uses { State[Printer] } {
+  before = first_significant_token(clause).map(take_leading).or([]).filter_map(|item| {
+    item match {
+      LeadingComment(c) -> {
+        start = hard()
+        Some(append(start, print_comment(c)))
+      }
+      BlankLine -> None
+    }
+  })
+  after = last_token(clause).map(hold_trailing).or([]).map(|c| {
+    sep = if is_pending() { hard() } else { text(" ") }
+    append(sep, print_comment(c))
+  })
+  concat(before.append(after))
+}
+
 fn decl_child(acc: DeclAcc, child: Element) -> DeclAcc uses { State[Printer] } {
   child match {
-    NodeElement(n) if n.kind == Annotation -> {
+    NodeElement(n) where n.kind == NodeKind.Annotation -> {
       doc = element(child)
       DeclAcc(docs: [hard(), doc, ..acc.docs], ..acc)
     }
     # Keep `derive` on the next line if the source had it there; it also moves to the next line
     # when it does not fit.
-    NodeElement(n) if n.kind == DeriveClause -> {
+    NodeElement(n) where n.kind == NodeKind.DeriveClause -> {
       b = brk(newline_before_first(n))
       doc = element(child)
       DeclAcc(docs: [group(nest(append(b, doc), INDENT)), ..acc.docs], ..acc)
@@ -777,25 +679,29 @@ fn decl_child(acc: DeclAcc, child: Element) -> DeclAcc uses { State[Printer] } {
     _ -> {
       attached = child match {
         NodeElement(n) -> (
-          n.kind == TypeParamList
-            || n.kind == ParamList
-            || n.kind == FieldList
-            || n.kind == TupleFieldList
-            || n.kind == ImportList
+          n.kind == NodeKind.TypeParamList
+            || n.kind == NodeKind.ParamList
+            || n.kind == NodeKind.LoopParamList
+            || n.kind == NodeKind.FieldList
+            || n.kind == NodeKind.TupleFieldList
+            || n.kind == NodeKind.ImportList
         )
-        TokenElement(t) -> t.kind == Colon
+        TokenElement(t) -> t.kind == Kind.Colon
       }
-      sep = if !acc.first && !attached { space() } else { nil() }
+      sep = if !acc.first && !attached { space() } else { empty() }
       doc = child match {
         TokenElement(t) -> tok(t)
         NodeElement(n) -> {
-          if n.kind == BlockExpr {
+          if n.kind == NodeKind.BlockExpr {
             group(assemble(block(n), False))
-          } else if n.kind == RetType {
+          } else if n.kind == NodeKind.RetType {
             # The return type never breaks.
             unbreakable(doc_of(n))
-          } else if n.kind == ItemList || n.kind == VariantList {
+          } else if n.kind == NodeKind.ItemList || n.kind == NodeKind.VariantList {
             item_list(n)
+          } else if n.kind == NodeKind.PureMark {
+            # `pure`, whose node has one token.
+            first_significant_token(n).map(tok).or(empty())
           } else {
             doc_of(n)
           }
@@ -816,29 +722,29 @@ type ItemAcc(body: List[Doc], count: Int, close: Option[Token])
 fn item_list(node: Node) -> Doc uses { State[Printer] } {
   # A variant with attributes has them on lines of their own, so the list is multiline.
   annotated = children(node).any(|c| {
-    c.kind == Variant && children(c).any(|a| a.kind == Annotation)
+    c.kind == NodeKind.Variant && children(c).any(|a| a.kind == NodeKind.Annotation)
   })
   multi = has_newline_child(node) || annotated
-  open = child_tok(node, LBrace)
+  open = child_tok(node, Kind.LBrace)
   forced = is_pending()
   first_break = brk(multi)
   kids = significant_children(node)
   acc = kids.enumerate().fold(ItemAcc([], 0, None), |acc, (i, child)| {
     child match {
-      TokenElement(t) if t.kind == Comma -> {
+      TokenElement(t) where t.kind == Kind.Comma -> {
         # The comma is printed only when the list stays flat on one line.
-        last = kids.drop(i + 1).all(|c| is_token(c, RBrace))
-        doc = if multi || last { nil() } else { flat_alt(nil(), text(",")) }
+        last = kids.drop(i + 1).all(|c| is_token(c, Kind.RBrace))
+        doc = if multi || last { empty() } else { flat_alt(empty(), text(",")) }
         ItemAcc(body: [tok_as(t, doc), ..acc.body], ..acc)
       }
-      TokenElement(t) if t.kind == RBrace -> ItemAcc(close: Some(t), ..acc)
-      TokenElement(t) if t.kind == LBrace -> acc
-      TokenElement(t)                     -> ItemAcc(body: [tok(t), ..acc.body], ..acc)
+      TokenElement(t) where t.kind == Kind.RBrace -> ItemAcc(close: Some(t), ..acc)
+      TokenElement(t) where t.kind == Kind.LBrace -> acc
+      TokenElement(t)                             -> ItemAcc(body: [tok(t), ..acc.body], ..acc)
       NodeElement(n) -> {
-        sep = if acc.count > 0 { brk(multi) } else { nil() }
+        sep = if acc.count > 0 { brk(multi) } else { empty() }
         lead = first_significant_token(n) match {
           Some(first) -> leading_lines(first, acc.count == 0)
-          None        -> nil()
+          None        -> empty()
         }
         doc = item(n)
         ItemAcc(body: [doc, lead, sep, ..acc.body], count: acc.count + 1, ..acc)
@@ -854,9 +760,9 @@ fn item_list(node: Node) -> Doc uses { State[Printer] } {
     None -> (acc.body, False)
   }
   last_break = brk(multi)
-  close = acc.close.map(tok).or(nil())
+  close = acc.close.map(tok).or(empty())
   if acc.count == 0 && !has_closing {
-    inner = if forced { hardline() } else { nil() }
+    inner = if forced { hardline() } else { empty() }
     concat([open, inner, close])
   } else {
     inner = append(first_break, concat(body.reverse()))
@@ -867,12 +773,12 @@ fn item_list(node: Node) -> Doc uses { State[Printer] } {
 fn item(node: Node) -> Doc uses { State[Printer] } {
   kind = node.kind
   if (
-    kind == FnDecl
-      || kind == OpSig
-      || kind == MemberSig
-      || kind == HandlerDecl
-      || kind == HandlerInit
-      || kind == HandlerRelease
+    kind == NodeKind.FnDecl
+      || kind == NodeKind.OpSig
+      || kind == NodeKind.MemberSig
+      || kind == NodeKind.HandlerDecl
+      || kind == NodeKind.HandlerInit
+      || kind == NodeKind.HandlerRelease
   ) {
     decl_seq(node)
   } else {
@@ -887,21 +793,21 @@ fn item(node: Node) -> Doc uses { State[Printer] } {
 ## one chain.
 fn op_class(kind: Kind) -> Int {
   kind match {
-    PipeGt  -> 1
-    Pipe2   -> 2
-    Amp2    -> 3
-    Eq2     -> 4
-    Neq     -> 4
-    Lt      -> 4
-    LtEq    -> 4
-    Gt      -> 4
-    GtEq    -> 4
-    Plus    -> 5
-    Minus   -> 5
-    Star    -> 6
-    Slash   -> 6
-    Percent -> 6
-    _       -> 0
+    Kind.PipeGt  -> 1
+    Kind.Pipe2   -> 2
+    Kind.Amp2    -> 3
+    Kind.Eq2     -> 4
+    Kind.Neq     -> 4
+    Kind.Lt      -> 4
+    Kind.LtEq    -> 4
+    Kind.Gt      -> 4
+    Kind.GtEq    -> 4
+    Kind.Plus    -> 5
+    Kind.Minus   -> 5
+    Kind.Star    -> 6
+    Kind.Slash   -> 6
+    Kind.Percent -> 6
+    _            -> 0
   }
 }
 
@@ -914,126 +820,122 @@ fn never(_prev: ElementKind, _cur: ElementKind) -> Bool {
 }
 
 fn not_before_colon(_prev: ElementKind, cur: ElementKind) -> Bool {
-  cur != TokenKind(Colon)
+  cur != ElementKind.TokenKind(Kind.Colon)
 }
 
 fn not_before_type_args(_prev: ElementKind, cur: ElementKind) -> Bool {
-  cur != OfNode(TypeArgList)
+  cur != ElementKind.OfNode(NodeKind.TypeArgList)
 }
 
 fn is_any(kind: NodeKind, kinds: List[NodeKind]) -> Bool {
   kinds.any(|k| k == kind)
 }
 
-const PLAIN_SEQ = [
-  Path,
-  PathType,
-  TypeVar,
-  SelfType,
-  NameRef,
-  PathExpr,
-  UnderscoreExpr,
-  ParenExpr,
-  FieldExpr,
-  PrefixExpr,
-  RestExpr,
-  Literal,
-  ParenType,
-  SpreadArg,
-  WildcardPat,
-  IdentPat,
-  ConstPat,
-  LiteralPat,
-  VariantPat,
-  RestPat,
-  Annotation,
-  AnnotPath,
-  CapMember,
-]
-
-const LISTS = [
-  TypeArgList,
-  ParamTypeList,
-  UnitType,
-  TupleType,
-  TypeParamList,
-  ParamList,
-  UnitExpr,
-  TupleExpr,
-  ListExpr,
-  PatArgList,
-  UnitPat,
-  TuplePat,
-  ListPat,
-  AnnotArgList,
-  FieldList,
-  TupleFieldList,
-  ImportList,
-]
-
-const SPACED_SEQ = [RetType, FailsClause, FailExpr, AssertExpr, MatchGuard, CapType, WithBind]
-
-const COLON_SEQ = [Param, TypeParam, NamedArg, FieldPat, Binding, AnnotArg]
-
 fn doc_of(node: Node) -> Doc uses { State[Printer] } {
-  kind = node.kind
-  if kind == ParenExpr && paren_or_chain_of(node).is_some() {
-    paren_or_chain(node)
-  } else if is_any(kind, PLAIN_SEQ) {
-    seq(node, never)
-  } else if is_any(kind, LISTS) {
-    list(node, doc_of)
-  } else if kind == Variant {
-    variant(node)
-  } else if kind == Field {
-    seq(node, not_before_colon)
-  } else if kind == DeriveClause {
-    seq(node, |_, cur| cur != TokenKind(Comma))
-  } else if kind == HandlerEffect || kind == UseExpr || kind == EffectLabel || kind == WithBy {
-    # Effect type arguments (`handler H: State[Int]`, `use State[Int]`) attach to the name.
-    seq(node, not_before_type_args)
-  } else if kind == ImplType {
-    # `Map[K: Eq, V: Eq]` in `impl Map[K: Eq, V: Eq]: Eq`.
-    seq(node, |_, cur| cur != OfNode(TypeParamList))
-  } else if is_any(kind, SPACED_SEQ) {
-    seq(node, always)
-  } else if kind == UsesClause {
-    uses_clause(node)
-  } else if is_any(kind, COLON_SEQ) {
+  node.kind match {
+    NodeKind.Path           -> seq(node, never)
+    NodeKind.PathType       -> seq(node, never)
+    NodeKind.TypeVar        -> seq(node, never)
+    NodeKind.SelfType       -> seq(node, never)
+    NodeKind.NameRef        -> seq(node, never)
+    NodeKind.PathExpr       -> seq(node, never)
+    NodeKind.UnderscoreExpr -> seq(node, never)
+    NodeKind.FieldExpr      -> seq(node, never)
+    NodeKind.PrefixExpr     -> seq(node, never)
+    NodeKind.DivertExpr     -> seq(node, never)
+    NodeKind.RejoinExpr     -> seq(node, never)
+    NodeKind.RestExpr       -> seq(node, never)
+    NodeKind.Literal        -> seq(node, never)
+    NodeKind.ParenType      -> seq(node, never)
+    NodeKind.SpreadArg      -> seq(node, never)
+    NodeKind.WildcardPat    -> seq(node, never)
+    NodeKind.IdentPat       -> seq(node, never)
+    NodeKind.ConstPat       -> seq(node, never)
+    NodeKind.LiteralPat     -> seq(node, never)
+    NodeKind.VariantPat     -> seq(node, never)
+    NodeKind.RestPat        -> seq(node, never)
+    NodeKind.Annotation     -> seq(node, never)
+    NodeKind.AnnotPath      -> seq(node, never)
+    NodeKind.CapMember      -> seq(node, never)
+    NodeKind.BreakExpr      -> seq(node, never)
+    NodeKind.TypeArgList    -> list(node, doc_of)
+    NodeKind.ParamTypeList  -> list(node, doc_of)
+    NodeKind.UnitType       -> list(node, doc_of)
+    NodeKind.TupleType      -> list(node, doc_of)
+    NodeKind.TypeParamList  -> list(node, doc_of)
+    NodeKind.ParamList      -> list(node, doc_of)
+    NodeKind.UnitExpr       -> list(node, doc_of)
+    NodeKind.TupleExpr      -> list(node, doc_of)
+    NodeKind.ListExpr       -> list(node, doc_of)
+    NodeKind.PatArgList     -> list(node, doc_of)
+    NodeKind.UnitPat        -> list(node, doc_of)
+    NodeKind.TuplePat       -> list(node, doc_of)
+    NodeKind.ListPat        -> list(node, doc_of)
+    NodeKind.AnnotArgList   -> list(node, doc_of)
+    NodeKind.FieldList      -> list(node, doc_of)
+    NodeKind.TupleFieldList -> list(node, doc_of)
+    NodeKind.ImportList     -> list(node, doc_of)
+    NodeKind.LoopParamList  -> list(node, doc_of)
+    NodeKind.RetType        -> seq(node, always)
+    NodeKind.FailsClause    -> seq(node, always)
+    NodeKind.FailExpr       -> seq(node, always)
+    NodeKind.AssertExpr     -> seq(node, always)
+    NodeKind.ForExpr        -> seq(node, always)
+    NodeKind.EnsureStmt     -> seq(node, always)
+    NodeKind.CapType        -> seq(node, always)
+    NodeKind.WithBind       -> seq(node, always)
     # No space before `:`.
-    seq(node, not_before_colon)
-  } else if kind == FnType {
-    seq(node, |_, cur| cur != OfNode(ParamTypeList))
-  } else if kind == ErrorSet {
-    seq(node, |prev, cur| prev != TokenKind(LBrace) && cur != TokenKind(RBrace))
-  } else if kind == EffectSet {
-    if child_token(node, LBrace).is_some() { list(node, doc_of) } else { seq(node, always) }
-  } else if kind == String {
-    string(node)
-  } else if kind == Interp {
-    interp(node)
-  } else if kind == CallExpr || kind == Supply {
+    NodeKind.Param          -> seq(node, not_before_colon)
+    NodeKind.TypeParam      -> seq(node, not_before_colon)
+    NodeKind.NamedArg       -> seq(node, not_before_colon)
+    NodeKind.FieldPat       -> seq(node, not_before_colon)
+    NodeKind.Binding        -> seq(node, not_before_colon)
+    NodeKind.AnnotArg       -> seq(node, not_before_colon)
+    NodeKind.LoopParam      -> seq(node, not_before_colon)
+    NodeKind.Field          -> seq(node, not_before_colon)
+    # Effect type arguments (`handler H: State[Int]`, `x <- State[Int]`) attach to the name.
+    NodeKind.HandlerEffect  -> seq(node, not_before_type_args)
+    NodeKind.UseExpr        -> seq(node, not_before_type_args)
+    NodeKind.EffectLabel    -> seq(node, not_before_type_args)
+    NodeKind.EffectAlias    -> seq(node, not_before_type_args)
+    NodeKind.WithBy         -> seq(node, not_before_type_args)
+    NodeKind.ParenExpr -> paren_or_chain_of(node) match {
+      Some(chain) -> paren_or_chain(node, chain)
+      None        -> seq(node, never)
+    }
+    NodeKind.Variant        -> variant(node)
+    NodeKind.DeriveClause   -> seq(node, |_, cur| cur != ElementKind.TokenKind(Kind.Comma))
+    # `Map[K: Eq, V: Eq]` in `impl Map[K: Eq, V: Eq]: Eq`.
+    NodeKind.ImplType       -> seq(node, |_, cur| cur != ElementKind.OfNode(NodeKind.TypeParamList))
+    NodeKind.MatchGuard     -> match_guard(node)
+    NodeKind.UsesClause     -> uses_clause(node)
+    NodeKind.FnType         -> seq(node, |_, cur| cur != ElementKind.OfNode(NodeKind.ParamTypeList))
+    NodeKind.ErrorSet -> seq(node, |prev, cur| {
+      prev != ElementKind.TokenKind(Kind.LBrace) && cur != ElementKind.TokenKind(Kind.RBrace)
+    })
+    NodeKind.EffectSet -> if child_token(node, Kind.LBrace).is_some() {
+      list(node, doc_of)
+    } else {
+      seq(node, always)
+    }
+    NodeKind.String         -> string(node)
+    NodeKind.Interp         -> interp(node)
     # `WorkerKv(binding: "KV")` in `with` and `layer` reads as a call.
-    call(node)
-  } else if kind == BinExpr {
-    bin_chain(node)
-  } else if kind == BlockExpr {
-    group(assemble(block(node), False))
-  } else if kind == LocalFn {
-    # A local fn is laid out as a top-level fn, indented in its block (`[fn.local]`).
-    decl_seq(node)
-  } else if kind == IfExpr {
-    group(if_chain(node))
-  } else if kind == MatchExpr || kind == EscapeExpr {
-    arms_expr(node)
-  } else if kind == MatchArmList {
-    arm_list(node)
-  } else if kind == WithExpr {
-    with_expr(node)
-  } else if kind == LambdaExpr {
-    lambda(node)
-  } else {
-    verbatim(node)
+    NodeKind.CallExpr       -> call(node)
+    NodeKind.Supply         -> call(node)
+    NodeKind.BinExpr        -> bin_chain(node)
+    NodeKind.BlockExpr      -> group(assemble(block(node), False))
+    # A local fn is laid out as a top-level fn, indented in its block (`[fn.local]`), and a loop
+    # expression has the signature of a local fn (`[fn.loop]`).
+    NodeKind.LocalFn        -> decl_seq(node)
+    NodeKind.LoopExpr       -> decl_seq(node)
+    NodeKind.IfExpr         -> group(if_chain(node))
+    NodeKind.MatchExpr      -> arms_expr(node)
+    NodeKind.EscapeExpr     -> arms_expr(node)
+    NodeKind.MatchArmList   -> arm_list(node)
+    NodeKind.WithExpr       -> with_expr(node)
+    NodeKind.LambdaExpr     -> lambda(node)
+    _                       -> verbatim(node)
   }
 }
 
@@ -1043,8 +945,8 @@ fn seq(node: Node, space_between: fn(ElementKind, ElementKind) -> Bool fails {} 
   (docs, _) = significant_children(node).fold(([], None), |(docs, prev), child| {
     kind = element_kind(child)
     sep = prev match {
-      Some(p) if space_between(p, kind) -> space()
-      _                                 -> nil()
+      Some(p) where space_between(p, kind) -> space()
+      _                                    -> empty()
     }
     doc = element(child)
     ([doc, sep, ..docs], Some(kind))
@@ -1056,7 +958,7 @@ fn seq(node: Node, space_between: fn(ElementKind, ElementKind) -> Bool fails {} 
 ## lines, the keyword starts the next line so the arms do not hang off the last link.
 fn arms_expr(node: Node) -> Doc uses { State[Printer] } {
   significant_children(node) match {
-    [] -> nil()
+    [] -> empty()
     [first, ..others] -> {
       pipe = first match {
         NodeElement(n)  -> is_pipe(n)
@@ -1071,7 +973,7 @@ fn arms_expr(node: Node) -> Doc uses { State[Printer] } {
         }
         (g, [element(child), ..r])
       })
-      gap_doc = gap.or(nil())
+      gap_doc = gap.or(empty())
       rest_doc = concat(rest.reverse())
       if !pipe {
         concat([lhs, gap_doc, rest_doc])
@@ -1104,7 +1006,7 @@ fn arms_expr(node: Node) -> Doc uses { State[Printer] } {
 fn variant(node: Node) -> Doc uses { State[Printer] } {
   docs = significant_children(node).fold([], |docs, child| {
     doc = element(child)
-    if is_node(child, Annotation) { [hard(), doc, ..docs] } else { [doc, ..docs] }
+    if is_node(child, NodeKind.Annotation) { [hard(), doc, ..docs] } else { [doc, ..docs] }
   })
   concat(docs.reverse())
 }
@@ -1113,7 +1015,7 @@ fn variant(node: Node) -> Doc uses { State[Printer] } {
 ## inside as printed.
 fn verbatim(node: Node) -> Doc uses { State[Printer] } {
   first_significant_token(node) match {
-    None -> nil()
+    None -> empty()
     Some(first) -> {
       last = last_token(node)
       tokens(node).each(|t| {
@@ -1127,7 +1029,7 @@ fn verbatim(node: Node) -> Doc uses { State[Printer] } {
       source = slice(printer().src, first.start, node.end)
       lines = source.split("\n").map(|l| text(strip_cr(l)))
       doc = lines match {
-        []             -> nil()
+        []             -> empty()
         [line, ..rest] -> rest.fold(line, |d, l| concat([d, hardline(), l]))
       }
       set_at_break(False)
@@ -1168,29 +1070,29 @@ fn assemble(b: BlockDoc, force: Bool) -> Doc {
 ## `{ stmt NL ... }`. A one-line source (at most one statement) stays on one line while it fits.
 fn block(node: Node) -> BlockDoc uses { State[Printer] } {
   multi = has_newline_child(node)
-  open = child_tok(node, LBrace)
+  open = child_tok(node, Kind.LBrace)
   # A trailing comment after `{` forces a newline here.
   forced = is_pending()
   first_break = brk(multi)
   stmts = children(node)
   body = stmts.enumerate().fold([], |docs, (i, stmt)| {
-    sep = if i > 0 { hard() } else { nil() }
+    sep = if i > 0 { hard() } else { empty() }
     lead = first_significant_token(stmt) match {
       Some(first) -> leading_lines(first, i == 0)
-      None        -> nil()
+      None        -> empty()
     }
     doc = doc_of(stmt)
     [doc, lead, sep, ..docs]
   })
-  (closing, has_closing) = child_token(node, RBrace) match {
+  (closing, has_closing) = child_token(node, Kind.RBrace) match {
     Some(t) -> {
       items = take_leading(t)
       (closing_comments(items, !stmts.is_empty()), items.any(is_comment))
     }
-    None -> (nil(), False)
+    None -> (empty(), False)
   }
   last_break = brk(multi)
-  close = child_tok(node, RBrace)
+  close = child_tok(node, Kind.RBrace)
   BlockDoc(
     open:,
     first_break:,
@@ -1219,30 +1121,30 @@ type ArmDoc(
 ## Arms of `match` and `escape`. One-line arms get their `->` aligned.
 fn arm_list(node: Node) -> Doc uses { State[Printer] } {
   multi = has_newline_child(node)
-  open = child_tok(node, LBrace)
+  open = child_tok(node, Kind.LBrace)
   forced = is_pending()
   first_break = brk(multi)
   arms = children(node)
   docs = arms.enumerate().fold([], |docs, (i, a)| {
-    sep = if i > 0 { hard() } else { nil() }
+    sep = if i > 0 { hard() } else { empty() }
     lead = first_significant_token(a) match {
       Some(first) -> leading_lines(first, i == 0)
-      None        -> nil()
+      None        -> empty()
     }
     [arm(a, append(sep, lead)), ..docs]
   }) |> List.reverse
-  (closing, has_closing) = child_token(node, RBrace) match {
+  (closing, has_closing) = child_token(node, Kind.RBrace) match {
     Some(t) -> {
       items = take_leading(t)
       (closing_comments(items, !arms.is_empty()), items.any(is_comment))
     }
-    None -> (nil(), False)
+    None -> (empty(), False)
   }
   last_break = brk(multi)
-  close = child_tok(node, RBrace)
+  close = child_tok(node, Kind.RBrace)
   if arms.is_empty() && !has_closing {
     # Even when `{` has a trailing comment, print only one newline.
-    inner = if forced { hardline() } else { nil() }
+    inner = if forced { hardline() } else { empty() }
     concat([open, inner, close])
   } else {
     w = target_width()
@@ -1254,24 +1156,38 @@ fn arm_list(node: Node) -> Doc uses { State[Printer] } {
 
 type ArmAcc(head: List[Doc], gap: Doc, arrow: Doc, after_arrow: Doc, body: Doc, seen_arrow: Bool)
 
-## `pattern [ "if" expr ] "->" expr`
+## `"where" expr`. A guard written after `if` (W1401) is printed with `where` (`[fmt.block]`); the
+## arm measures the printed head, so the `->` are aligned after the rewrite.
+fn match_guard(node: Node) -> Doc uses { State[Printer] } {
+  docs = significant_children(node).enumerate().map(|(i, child)| {
+    sep = if i > 0 { space() } else { empty() }
+    doc = child match {
+      TokenElement(t) where t.kind == Kind.IfKw -> tok_as(t, text("where"))
+      _                                         -> element(child)
+    }
+    append(sep, doc)
+  })
+  concat(docs)
+}
+
+## `pattern [ "where" expr ] "->" expr`
 fn arm(node: Node, pre: Doc) -> ArmDoc uses { State[Printer] } {
-  initial = ArmAcc([], nil(), nil(), nil(), nil(), False)
+  initial = ArmAcc([], empty(), empty(), empty(), empty(), False)
   acc = significant_children(node).fold(initial, |acc, child| {
     child match {
-      TokenElement(t) if t.kind == ThinArrow -> {
+      TokenElement(t) where t.kind == Kind.ThinArrow -> {
         gap = space()
         arrow = tok(t)
         ArmAcc(gap:, arrow:, seen_arrow: True, ..acc)
       }
       TokenElement(t) -> ArmAcc(head: [tok(t), ..acc.head], ..acc)
-      NodeElement(n) if acc.seen_arrow -> {
+      NodeElement(n) where acc.seen_arrow -> {
         after_arrow = space()
         body = doc_of(n)
         ArmAcc(after_arrow:, body:, ..acc)
       }
       NodeElement(n) -> {
-        sep = if n.kind == MatchGuard { space() } else { nil() }
+        sep = if n.kind == NodeKind.MatchGuard { space() } else { empty() }
         doc = doc_of(n)
         ArmAcc(head: [doc, sep, ..acc.head], ..acc)
       }
@@ -1351,7 +1267,7 @@ fn align(arms: List[ArmDoc], aligned: List[Bool], indent: Int, width: Int) -> (I
 fn if_chain(node: Node) -> Doc uses { State[Printer] } {
   (docs, _) = significant_children(node).fold(([], 0), |(docs, nodes), child| {
     child match {
-      TokenElement(t) if t.kind == ElseKw -> {
+      TokenElement(t) where t.kind == Kind.ElseKw -> {
         before = space()
         keyword = tok(t)
         after = space()
@@ -1366,9 +1282,9 @@ fn if_chain(node: Node) -> Doc uses { State[Printer] } {
         doc = if nodes == 0 {
           cond = doc_of(n)
           append(cond, space())
-        } else if n.kind == BlockExpr {
+        } else if n.kind == NodeKind.BlockExpr {
           assemble(block(n), False)
-        } else if n.kind == IfExpr {
+        } else if n.kind == NodeKind.IfExpr {
           if_chain(n)
         } else {
           doc_of(n)
@@ -1380,26 +1296,127 @@ fn if_chain(node: Node) -> Doc uses { State[Printer] } {
   concat(docs.reverse())
 }
 
-## `with A, B { ... }`
+type WithParts(
+  keyword: Option[Token],
+  open: Option[Token],
+  close: Option[Token],
+  ## Newest first, each with the comma after it.
+  items: List[(Node, Option[Token])],
+  body: Option[Node],
+)
+
+## `with A, B { ... }`, or, when the header does not fit, `with (` with one item per line and a
+## trailing comma, closed by `) {` (`[fmt.wrap]`).
+##
+## Two or more items are laid out in one group whose parentheses and trailing comma are printed
+## only when it breaks, so the header is on one line exactly when it fits up to `{`. A single item
+## is printed without parentheses, and its own argument list breaks as a call, unless a comment in
+## the source parentheses sits outside the item's own brackets: the parentheses are then kept,
+## because the comment ends its line and a line break between the parts of a with outside
+## parentheses ends the statement (`[lex.continuation]`).
 fn with_expr(node: Node) -> Doc uses { State[Printer] } {
-  (docs, _) = significant_children(node).fold(([], None), |(docs, prev), child| {
-    kind = element_kind(child)
-    sep = prev match {
-      None                                                         -> nil()
-      Some(p) if p != TokenKind(Comma) && kind == TokenKind(Comma) -> nil()
-      Some(_)                                                      -> space()
+  initial = WithParts(None, None, None, [], None)
+  parts = significant_children(node).fold(initial, |p, child| {
+    child match {
+      TokenElement(t) -> t.kind match {
+        Kind.LParen -> WithParts(open: Some(t), ..p)
+        Kind.RParen -> WithParts(close: Some(t), ..p)
+        Kind.Comma -> p.items match {
+          [(item, _), ..rest] -> WithParts(items: [(item, Some(t)), ..rest], ..p)
+          []                  -> p
+        }
+        _           -> WithParts(keyword: Some(t), ..p)
+      }
+      NodeElement(n) where n.kind == NodeKind.BlockExpr -> WithParts(body: Some(n), ..p)
+      NodeElement(n) -> WithParts(items: [(n, None), ..p.items], ..p)
     }
-    doc = child match {
-      TokenElement(t) -> tok(t)
-      NodeElement(n) -> if n.kind == BlockExpr {
-        group(assemble(block(n), False))
-      } else {
-        doc_of(n)
+  })
+  items = parts.items.reverse()
+  between = parts.open match {
+    Some(t) -> comment_between_items(node, t)
+    None    -> False
+  }
+  keyword = parts.keyword.map(tok).or(empty())
+  gap = space()
+  header = if between || items.length() > 1 {
+    with_items_in_parens(parts.open, items, parts.close)
+  } else {
+    open = parts.open.map(|t| tok_as(t, empty())).or(empty())
+    docs = items.map(|(item, comma)| {
+      doc = doc_of(item)
+      append(doc, comma.map(|c| tok_as(c, empty())).or(empty()))
+    })
+    close = parts.close.map(|t| tok_as(t, empty())).or(empty())
+    concat([open, concat(docs), close])
+  }
+  body = parts.body match {
+    Some(b) -> {
+      before = space()
+      append(before, group(assemble(block(b), False)))
+    }
+    None -> empty()
+  }
+  concat([keyword, gap, header, body])
+}
+
+## The item list of a with as one group: `A, B` when it fits, otherwise `(`, one item per line with
+## a trailing comma, and `)`. The parentheses are added when the source has none, and printed only
+## when the group breaks.
+fn with_items_in_parens(
+  open: Option[Token],
+  items: List[(Node, Option[Token])],
+  close: Option[Token],
+) -> Doc uses { State[Printer] } {
+  paren = |s: String| flat_alt(text(s), empty())
+  open_doc = open match {
+    Some(t) -> tok_as(t, paren("("))
+    None    -> paren("(")
+  }
+  n = items.length()
+  docs = items.enumerate().map(|(i, (item, comma))| {
+    b = if i == 0 { line_() } else { line() }
+    lead = first_significant_token(item).map(leading_in_list).or(empty())
+    doc = doc_of(item)
+    after = (comma, i + 1 == n) match {
+      (Some(c), False) -> tok(c)
+      (Some(c), True)  -> tok_as(c, paren(","))
+      # A comma cannot follow a trailing comment, which breaks the list anyway.
+      (None, True)     -> if is_pending() { empty() } else { paren(",") }
+      (None, False)    -> empty()
+    }
+    concat([b, lead, doc, after])
+  })
+  closing = close.map(|t| closing_comments(take_leading(t), n > 0)).or(empty())
+  end = line_()
+  close_doc = close match {
+    Some(t) -> tok_as(t, paren(")"))
+    None    -> paren(")")
+  }
+  group(concat([open_doc, nest(append(concat(docs), closing), INDENT), end, close_doc]))
+}
+
+## Whether a comment lies inside the parentheses that `open` starts around the item list of a with,
+## outside the brackets of its items: one that is printed between the items, or between the parts
+## of an item (`log = # c` then `Console`).
+fn comment_between_items(node: Node, open: Token) -> Bool {
+  loop scan(ts: tokens(node).filter(|t| t.start > open.start), depth: 0) {
+    ts match {
+      [] -> False
+      [t, ..rest] -> t.kind match {
+        Kind.LParen      -> scan(rest, depth + 1)
+        Kind.LBrack      -> scan(rest, depth + 1)
+        Kind.LBrace      -> scan(rest, depth + 1)
+        Kind.InterpStart -> scan(rest, depth + 1)
+        Kind.RParen      -> depth > 0 && scan(rest, depth - 1)
+        Kind.RBrack      -> depth > 0 && scan(rest, depth - 1)
+        Kind.RBrace      -> depth > 0 && scan(rest, depth - 1)
+        Kind.InterpEnd   -> depth > 0 && scan(rest, depth - 1)
+        Kind.Comment     -> depth == 0 || scan(rest, depth)
+        Kind.DocComment  -> depth == 0 || scan(rest, depth)
+        _                -> scan(rest, depth)
       }
     }
-    ([doc, sep, ..docs], Some(kind))
-  })
-  concat(docs.reverse())
+  }
 }
 
 ## The body of an anonymous function: a block, which an argument list may hug, or an expression.
@@ -1410,7 +1427,7 @@ enum LambdaBody {
 
 ## An anonymous function (`[fmt.closure]`), in parentheses where it is an operand.
 fn lambda(node: Node) -> Doc uses { State[Printer] } {
-  parens = needs_parens(node)
+  parens = needs_parens(node, parent(node))
   # A trailing comment at the end of the function goes after the closing parenthesis.
   held = if parens {
     last_token(node) match {
@@ -1434,56 +1451,53 @@ fn lambda(node: Node) -> Doc uses { State[Printer] } {
 }
 
 ## `(a || b)`, laid out as the parentheses the formatter adds around a chain of `||`.
-fn paren_or_chain(node: Node) -> Doc uses { State[Printer] } {
-  open = child_tok(node, LParen)
-  chain = paren_or_chain_of(node) match {
-    Some(c) -> doc_of(c)
-    None    -> nil()
-  }
+fn paren_or_chain(node: Node, inner: Node) -> Doc uses { State[Printer] } {
+  open = child_tok(node, Kind.LParen)
+  chain = doc_of(inner)
   # After a trailing comment, `)` already starts a line of its own.
   close_breaks = is_pending()
-  close = child_tok(node, RParen)
-  or_chain_in_parens(open, chain, close, close_breaks, 1, target_width())
+  close = child_tok(node, Kind.RParen)
+  or_chain_in_parens(open, chain, close, close_breaks, False)
 }
 
 ## The parameter list and the space after it, and the body. A body block written on one line with
 ## one expression loses its braces; any other block keeps them.
 fn lambda_parts(node: Node) -> (Doc, LambdaBody) uses { State[Printer] } {
-  (head, body) = significant_children(node).fold((nil(), None), |(head, body), child| {
+  (head, body) = significant_children(node).fold((empty(), None), |(head, body), child| {
     child match {
       # The `fn` of the old form.
-      TokenElement(t)                       -> (append(head, tok_as(t, nil())), body)
-      NodeElement(n) if n.kind == ParamList -> (append(head, closure_params(n)), body)
+      TokenElement(t)                                   -> (append(head, tok_as(t, empty())), body)
+      NodeElement(n) where n.kind == NodeKind.ParamList -> (append(head, closure_params(n)), body)
       NodeElement(n) -> {
         s = space()
         stripped = strip_one_line_blocks(n)
-        b = if stripped.kind == BlockExpr {
+        b = if stripped.kind == NodeKind.BlockExpr {
           BlockBody(block(stripped))
         } else {
           # The braces removed: a comment before `{` is printed before the expression, and one
           # after `}` after it.
           removed = take_until(stripped.outer, node)
           opens = removed.reverse()
-            |> List.filter_map(|b| child_token(b, LBrace))
-            |> List.map(|t| tok_as(t, nil()))
+            |> List.filter_map(|b| child_token(b, Kind.LBrace))
+            |> List.map(|t| tok_as(t, empty()))
           expr = doc_of(stripped)
           closes = removed
-            |> List.filter_map(|b| child_token(b, RBrace))
-            |> List.map(|t| tok_as(t, nil()))
+            |> List.filter_map(|b| child_token(b, Kind.RBrace))
+            |> List.map(|t| tok_as(t, empty()))
           ExprBody(concat(opens.append([expr, ..closes])))
         }
         (append(head, s), Some(b))
       }
     }
   })
-  (head, body.or(ExprBody(nil())))
+  (head, body.or(ExprBody(empty())))
 }
 
 fn take_until(nodes: List[Node], stop: Node) -> List[Node] {
   nodes match {
-    []                       -> []
-    [n, ..rest] if n != stop -> [n, ..take_until(rest, stop)]
-    _                        -> []
+    []                          -> []
+    [n, ..rest] where n != stop -> [n, ..take_until(rest, stop)]
+    _                           -> []
   }
 }
 
@@ -1492,22 +1506,22 @@ fn take_until(nodes: List[Node], stop: Node) -> List[Node] {
 ## parenthesized, since there `|` closes the list.
 fn closure_params(node: Node) -> Doc uses { State[Printer] } {
   kids = significant_children(node)
-  empty = !kids.any(|c| is_node(c, Param))
-  last_param = kids.enumerate().fold(-1, |p, (i, c)| if is_node(c, Param) { i } else { p })
+  no_params = !kids.any(|c| is_node(c, NodeKind.Param))
+  last_param = kids.enumerate().fold(-1, |p, (i, c)| if is_node(c, NodeKind.Param) { i } else { p })
   last = kids.length() - 1
   docs = kids.enumerate().map(|(i, child)| {
     child match {
       TokenElement(t) -> {
-        closing = i == last && i > 0 && (t.kind == RParen || t.kind == Pipe)
-        doc = if t.kind == Comma && last_param >= 0 && i > last_param {
-          nil()
-        } else if t.kind == Comma {
+        closing = i == last && i > 0 && (t.kind == Kind.RParen || t.kind == Kind.Pipe)
+        doc = if t.kind == Kind.Comma && last_param >= 0 && i > last_param {
+          empty()
+        } else if t.kind == Kind.Comma {
           text(", ")
-        } else if closing && empty {
-          nil()
+        } else if closing && no_params {
+          empty()
         } else if closing {
           text("|")
-        } else if empty {
+        } else if no_params {
           text("||")
         } else {
           text("|")
@@ -1523,10 +1537,10 @@ fn closure_params(node: Node) -> Doc uses { State[Printer] } {
 fn closure_param(node: Node) -> Doc uses { State[Printer] } {
   docs = significant_children(node).map(|child| {
     child match {
-      TokenElement(t) if t.kind == Colon         -> append(tok(t), text(" "))
-      TokenElement(t)                            -> tok(t)
-      NodeElement(n) if pipe_outside_brackets(n) -> concat([text("("), doc_of(n), text(")")])
-      NodeElement(n)                             -> doc_of(n)
+      TokenElement(t) where t.kind == Kind.Colon    -> append(tok(t), text(" "))
+      TokenElement(t)                               -> tok(t)
+      NodeElement(n) where pipe_outside_brackets(n) -> concat([text("("), doc_of(n), text(")")])
+      NodeElement(n)                                -> doc_of(n)
     }
   })
   concat(docs)
@@ -1535,9 +1549,9 @@ fn closure_param(node: Node) -> Doc uses { State[Printer] } {
 fn call(node: Node) -> Doc uses { State[Printer] } {
   docs = significant_children(node).map(|child| {
     child match {
-      TokenElement(t)                     -> tok(t)
-      NodeElement(n) if n.kind == ArgList -> arg_list(n)
-      NodeElement(n)                      -> doc_of(n)
+      TokenElement(t)                                 -> tok(t)
+      NodeElement(n) where n.kind == NodeKind.ArgList -> arg_list(n)
+      NodeElement(n)                                  -> doc_of(n)
     }
   })
   concat(docs)
@@ -1590,15 +1604,15 @@ fn arg_list(node: Node) -> Doc uses { State[Printer] } {
 
 ## Returns (the plain form, the hugging form) of the trailing lambda argument.
 fn lambda_arg(node: Node) -> (Doc, Doc) uses { State[Printer] } {
-  (prefix, lam) = if node.kind == NamedArg {
-    significant_children(node).fold((nil(), node), |(prefix, lam), child| {
+  (prefix, lam) = if node.kind == NodeKind.NamedArg {
+    significant_children(node).fold((empty(), node), |(prefix, lam), child| {
       child match {
         TokenElement(t) -> (append(prefix, tok(t)), lam)
         NodeElement(n)  -> (append(prefix, space()), n)
       }
     })
   } else {
-    (nil(), node)
+    (empty(), node)
   }
   (head0, body) = lambda_parts(lam)
   head = append(prefix, head0)
@@ -1622,12 +1636,12 @@ fn interp(node: Node) -> Doc uses { State[Printer] } {
   doc = seq(node, never)
   update(|p| Printer(width: saved, ..p))
   # A multiline string inside must not be re-indented, so do not freeze the shape.
-  if tokens(node).any(|t| t.kind == TripleQuote) { doc } else { unbreakable(doc) }
+  if tokens(node).any(|t| t.kind == Kind.TripleQuote) { doc } else { unbreakable(doc) }
 }
 
 ## The pieces of a multiline string `"""` are printed verbatim.
 fn string(node: Node) -> Doc uses { State[Printer] } {
-  multiline = child_token(node, TripleQuote).is_some()
+  multiline = child_token(node, Kind.TripleQuote).is_some()
   docs = significant_children(node).map(|child| {
     child match {
       TokenElement(t) -> if multiline { raw_tok(t) } else { tok(t) }
@@ -1647,7 +1661,8 @@ fn chain_links(
   (children(node), bin_op(node)) match {
     ([lhs, rhs, ..], Some(op)) -> {
       more = [(op, rhs), ..links]
-      same_class = lhs.kind == BinExpr && bin_op(lhs).map(|t| op_class(t.kind)) == Some(class)
+      same_class = lhs.kind == NodeKind.BinExpr
+        && bin_op(lhs).map(|t| op_class(t.kind)) == Some(class)
       if same_class { chain_links(lhs, class, more) } else { Some((lhs, more)) }
     }
     _ -> None
@@ -1666,15 +1681,15 @@ fn bin_chain(node: Node) -> Doc uses { State[Printer] } {
   chain_links(node, class, []) match {
     None -> verbatim(node)
     Some((first, links)) -> {
-      pipe = class == op_class(PipeGt)
+      pipe = class == op_class(Kind.PipeGt)
       source_broken = pipe && links.any(|(op, _)| newline_before(op))
       first_doc = doc_of(first)
       (tail, ops) = links.fold(([], []), |(tail, ops), (op, rhs)| {
         # Breaking before `-` is only safe inside parentheses. A line comment before it keeps it
         # at the start of a line.
-        b = if op.kind == Minus && has_leading_comment(op) {
+        b = if op.kind == Kind.Minus && has_leading_comment(op) {
           hard()
-        } else if op.kind == Minus {
+        } else if op.kind == Kind.Minus {
           space()
         } else {
           brk(source_broken)
@@ -1688,8 +1703,8 @@ fn bin_chain(node: Node) -> Doc uses { State[Printer] } {
       })
       ops_in_order = ops.reverse()
       normal = group(append(first_doc, nest(concat(tail.reverse()), INDENT)))
-      if class == op_class(Pipe2) && !inside_brackets(node) {
-        or_chain_in_parens(text("("), normal, text(")"), False, 0, target_width())
+      if class == op_class(Kind.Pipe2) && !inside_brackets(node) {
+        or_chain_in_parens(text("("), normal, text(")"), False, True)
       } else if (pipe
         && !source_broken
         && ops_in_order.length() == 1
@@ -1697,7 +1712,7 @@ fn bin_chain(node: Node) -> Doc uses { State[Printer] } {
         && flat_width(normal).is_none()) {
         # When a single pipe breaks only inside a hugged body (`xs |> List.map(|x| {`), do not
         # break the pipe if the first line fits.
-        only = ops_in_order.head().or(nil())
+        only = ops_in_order.head().or(empty())
         spaced = concat([first_doc, text(" "), only])
         broken = append(first_doc, nest(append(hardline(), only), INDENT))
         head = first_line_width(spaced)
@@ -1710,36 +1725,27 @@ fn bin_chain(node: Node) -> Doc uses { State[Printer] } {
   }
 }
 
-## A chain of `||` that breaks before a `||` is written with `open` and `close` on lines of their
-## own around it (`[fmt.wrap]`); with `close_breaks`, `close` already starts a line. Otherwise the
-## chain is printed as is: alone for a chain outside brackets (`shift` 0: `open` and `close` are
-## the parentheses the formatter adds), or in its parentheses, `shift` being the width of `(`.
-fn or_chain_in_parens(
-  open: Doc,
-  chain: Doc,
-  close: Doc,
-  close_breaks: Bool,
-  shift: Int,
-  width: Int,
-) -> Doc {
-  inline = if shift == 0 { chain } else { concat([open, chain, close]) }
-  close_line = if close_breaks { close } else { append(hardline(), close) }
-  broken = concat([open, nest(append(hardline(), chain), INDENT), close_line])
-  Doc.column(|col| {
-    Doc.nesting(|indent| {
-      probe = nest(append(text(spaces(col + shift)), chain), indent)
-      broke = render(probe, width).split("\n")
-        |> List.drop(1)
-        |> List.any(|l| l.trim().starts_with("||"))
-      if broke { broken } else { inline }
-    })
-  })
+## A chain of `||` that does not fit on its line, counting what follows it there (the `-> body` of
+## an arm, the `{` of an `if`), is written with `open` and `close` on lines of their own around it
+## (`[fmt.wrap]`); with `close_breaks`, `close` already starts a line (after a trailing comment).
+## Otherwise the chain is printed flat, alone when `added` (`open` and `close` are the parentheses
+## the formatter adds) or in its parentheses, so it never breaks before a `||` outside them.
+fn or_chain_in_parens(open: Doc, chain: Doc, close: Doc, close_breaks: Bool, added: Bool) -> Doc {
+  broken = append(open, nest(append(hardline(), chain), INDENT))
+  if close_breaks {
+    # The newline in `close` would keep the group from ever fitting, so it stays outside.
+    append(group(flat_alt(broken, append(open, chain))), close)
+  } else {
+    inline = if added { chain } else { concat([open, chain, close]) }
+    group(flat_alt(concat([broken, hardline(), close]), inline))
+  }
 }
 
 ## The chain of `||` that is the only thing in a ParenExpr.
 fn paren_or_chain_of(node: Node) -> Option[Node] {
   children(node) match {
-    [only] if only.kind == BinExpr && bin_op(only).map(|t| t.kind) == Some(Pipe2) -> {
+    [only] where only.kind == NodeKind.BinExpr
+      && bin_op(only).map(|t| t.kind) == Some(Kind.Pipe2) -> {
       Some(only)
     }
     _ -> None
@@ -1747,22 +1753,31 @@ fn paren_or_chain_of(node: Node) -> Option[Node] {
 }
 
 fn bin_op(node: Node) -> Option[Token] {
-  children_tokens(node).find(|t| op_class(t.kind) != 0)
+  child_tokens(node).find(|t| op_class(t.kind) != 0)
 }
 
 ## A uses clause in its canonical form (`[fmt.signature]`): `uses` and the set in braces. The old
-## keyword `use` (E0147) is printed as `uses`, and a bare element gets braces.
+## keyword `use` (E1404) is printed as `uses`, and a bare element gets braces. `uses E` of a
+## capability-bound type names one effect, without braces.
 fn uses_clause(node: Node) -> Doc uses { State[Printer] } {
+  bound = parent(node) match {
+    Some(p) -> p.kind == NodeKind.TypeDecl || p.kind == NodeKind.EnumDecl
+    None    -> False
+  }
   docs = significant_children(node).map(|child| {
     child match {
-      TokenElement(t) if t.kind == UseKw || t.kind == LowerName -> tok_as(t, text("uses"))
-      NodeElement(set) if set.kind == EffectSet -> {
+      TokenElement(t) where t.kind == Kind.UseKw || t.kind == Kind.LowerName -> {
+        tok_as(t, text("uses"))
+      }
+      NodeElement(set) where set.kind == NodeKind.EffectSet -> {
         s = space()
-        doc = if child_token(set, LBrace).is_some() {
+        doc = if child_token(set, Kind.LBrace).is_some() {
           doc_of(set)
+        } else if bound {
+          seq(set, always)
         } else {
-          # The same document as the braced set `{ X }` gives, so that the output reads back
-          # to itself at every width.
+          # The same document as the braced set `{ X }` gives, so that the output reads back to
+          # itself at every width.
           b = line()
           item = seq(set, always)
           end_break = line()
@@ -1771,8 +1786,8 @@ fn uses_clause(node: Node) -> Doc uses { State[Printer] } {
               open: text("{"),
               breaks: [b],
               elements: [item],
-              last_comma: flat_alt(text(","), nil()),
-              closing: nil(),
+              last_comma: flat_alt(text(","), empty()),
+              closing: empty(),
               end_break:,
               close: text("}"),
             ),
@@ -1780,7 +1795,7 @@ fn uses_clause(node: Node) -> Doc uses { State[Printer] } {
         }
         append(s, doc)
       }
-      other                                                     -> element(other)
+      other -> element(other)
     }
   })
   concat(docs)
@@ -1789,46 +1804,37 @@ fn uses_clause(node: Node) -> Doc uses { State[Printer] } {
 ## Whether there is a newline in the trivia right before the token.
 fn newline_before(token: Token) -> Bool uses { State[Printer] } {
   p = printer()
-  p.index.get(token.start) match {
-    None    -> False
-    Some(i) -> newline_before_index(p.all, i - 1)
-  }
+  newline_before_index(p.tokens, Token.index_at(p.tokens, token.start) - 1)
 }
 
-fn newline_before_index(all: Array[Token], i: Int) -> Bool {
-  all.get(i) match {
-    None -> False
-    Some(t) -> {
-      if t.kind == Newline || t.kind == NewlineCont {
-        True
-      } else if is_trivia(t.kind) {
-        newline_before_index(all, i - 1)
-      } else {
-        False
-      }
-    }
+fn newline_before_index(all: Tokens, i: Int) -> Bool {
+  kind = Token.kind_at(all, i)
+  if kind == Kind.Newline || kind == Kind.NewlineCont {
+    True
+  } else {
+    is_trivia(kind) && newline_before_index(all, i - 1)
   }
 }
 
 ## A `|>` chain.
 fn is_pipe(node: Node) -> Bool {
-  node.kind == BinExpr && bin_op(node).map(|t| t.kind) == Some(PipeGt)
+  node.kind == NodeKind.BinExpr && bin_op(node).map(|t| t.kind) == Some(Kind.PipeGt)
 }
 
 ## A lambda whose body is printed as a block, or a named argument whose value is one.
 fn is_lambda_arg(node: Node) -> Bool {
-  lam = if node.kind == LambdaExpr {
+  lam = if node.kind == NodeKind.LambdaExpr {
     Some(node)
-  } else if node.kind == NamedArg {
-    children(node).find(|n| n.kind == LambdaExpr)
+  } else if node.kind == NodeKind.NamedArg {
+    children(node).find(|n| n.kind == NodeKind.LambdaExpr)
   } else {
     None
   }
   lam match {
     None -> False
-    Some(l) -> children(l).find(|n| n.kind != ParamList) match {
+    Some(l) -> children(l).find(|n| n.kind != NodeKind.ParamList) match {
       None       -> False
-      Some(body) -> strip_one_line_blocks(body).kind == BlockExpr
+      Some(body) -> strip_one_line_blocks(body).kind == NodeKind.BlockExpr
     }
   }
 }
@@ -1837,7 +1843,7 @@ fn is_lambda_arg(node: Node) -> Bool {
 ## is replaced by that expression, repeatedly (`|x| { { x } }` is `|x| x`), so that formatting
 ## twice gives the same result.
 fn strip_one_line_blocks(body: Node) -> Node {
-  if body.kind != BlockExpr {
+  if body.kind != NodeKind.BlockExpr {
     body
   } else {
     single_line_expression(body) match {
@@ -1847,77 +1853,24 @@ fn strip_one_line_blocks(body: Node) -> Node {
   }
 }
 
-## The expression of a block written on one line with one statement that is not a binding.
-fn single_line_expression(block: Node) -> Option[Node] {
-  children(block) match {
-    [only] if only.kind != Binding && only.kind != Error -> {
-      broken = children_tokens(block).any(|t| {
-        t.kind == Newline || t.kind == NewlineCont || t.kind == Comment || t.kind == DocComment
-      })
-      if broken { None } else { Some(only) }
-    }
-    _ -> None
-  }
-}
-
-fn children_tokens(node: Node) -> List[Token] {
-  node.trees.filter_map(|tree| {
-    tree match {
-      Leaf(t) -> Some(t)
-      _       -> None
-    }
-  })
-}
-
-## Whether an anonymous function needs parentheses where it stands: as an operand.
-fn needs_parens(node: Node) -> Bool {
-  parent(node) match {
-    None -> False
-    Some(p) -> {
-      first = children(p).head() == Some(node)
-      if p.kind == BinExpr || p.kind == PrefixExpr {
-        True
-      } else if (
-        p.kind == CallExpr || p.kind == FieldExpr || p.kind == MatchExpr || p.kind == EscapeExpr
-      ) {
-        first
-      } else {
-        False
-      }
-    }
-  }
-}
-
-## Whether a `|` of the type is outside any bracket inside it.
-fn pipe_outside_brackets(ty: Node) -> Bool {
-  pipe_outside(tokens(ty), 0)
-}
-
-fn pipe_outside(ts: List[Token], depth: Int) -> Bool {
-  ts match {
-    [] -> False
-    [t, ..rest] -> {
-      kind = t.kind
-      if kind == LParen || kind == LBrack || kind == LBrace {
-        pipe_outside(rest, depth + 1)
-      } else if kind == RParen || kind == RBrack || kind == RBrace {
-        pipe_outside(rest, depth - 1)
-      } else if kind == Pipe && depth == 0 {
-        True
-      } else {
-        pipe_outside(rest, depth)
-      }
-    }
-  }
-}
-
 ## Whether a line break here continues the line by rule 2 of `[lex.continuation]`: the innermost
 ## bracket around the node is `(`, `[` or an interpolation, not a block or arm list.
 fn inside_brackets(node: Node) -> Bool {
-  node.outer.find(|a| {
-    is_any(a.kind, [ArgList, ParenExpr, TupleExpr, ListExpr, Interp, BlockExpr, MatchArmList, Root])
-  }) match {
-    Some(a) -> is_any(a.kind, [ArgList, ParenExpr, TupleExpr, ListExpr, Interp])
-    None    -> False
+  loop up(outer: node.outer) {
+    outer match {
+      [] -> False
+      [a, ..rest] -> a.kind match {
+        NodeKind.ArgList       -> True
+        NodeKind.LoopParamList -> True
+        NodeKind.ParenExpr     -> True
+        NodeKind.TupleExpr     -> True
+        NodeKind.ListExpr      -> True
+        NodeKind.Interp        -> True
+        NodeKind.BlockExpr     -> False
+        NodeKind.MatchArmList  -> False
+        NodeKind.Root          -> False
+        _                      -> up(rest)
+      }
+    }
   }
 }

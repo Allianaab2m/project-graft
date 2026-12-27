@@ -1,18 +1,25 @@
-## Types, sets and type schemes. Follows `ty.rs`, `row.rs` and `scheme.rs` of the reference type
-## checker (emela-types).
+## Types, sets and type schemes. Follows `ty.rs` of the reference type checker (emela-types).
 ##
 ## Types are nominal: types declared with `type` and `enum` (and errors and handlers) are named by
 ## the index of their entry in the table of named types (`TyCon`). Primitive types, `List`, tuples
 ## and functions are structural. The Prelude's `Bool` is the primitive Bool.
 ##
-## Error sets E (spec chapter 7) and effect sets R (spec chapter 8) share one representation, a
-## `Row` of elements: tags (an error definition, or an effect definition with its type
-## arguments), set type parameters of a scheme, the tag of an error type not known yet, set
-## variables, and capabilities.
+## Error sets E (spec chapter 7), effect sets R (spec chapter 8) and the capability sets that
+## capability types record (`[type.rules]`) share one representation, a `Row` of elements: tags (an
+## error definition, or an effect definition with its type arguments), set type parameters of a
+## scheme, the tag of an error type not known yet, set variables, and capabilities. A capability
+## stands for one handler between its init and its release, and is not widened to its effect.
+import IntMap
+import IntMap.{IntMap}
+import Table
+import Table.{Table}
 
 pub enum Prim {
   PInt
   PInt64
+  PUInt8
+  PUInt
+  PUInt64
   PFloat
   PBool
   PString
@@ -24,6 +31,9 @@ pub fn prim_name(p: Prim) -> String {
   p match {
     PInt    -> "Int"
     PInt64  -> "Int64"
+    PUInt8  -> "UInt8"
+    PUInt   -> "UInt"
+    PUInt64 -> "UInt64"
     PFloat  -> "Float"
     PBool   -> "Bool"
     PString -> "String"
@@ -31,17 +41,55 @@ pub fn prim_name(p: Prim) -> String {
   }
 }
 
+## The five integer types, the types an integer literal can have (`[lex.literal]`).
+pub fn is_integer(p: Prim) -> Bool {
+  p == PInt || p == PInt64 || is_unsigned(p)
+}
+
+## On these, unary minus is not defined (`[fn.operator]`).
+pub fn is_unsigned(p: Prim) -> Bool {
+  p == PUInt8 || p == PUInt || p == PUInt64
+}
+
 pub enum SetKind {
   Errors
   Effects
+  ## The capabilities that a capability type or a capability-bound type records.
+  Caps
 } derive Eq
 
 ## An error definition, or an effect definition with its type arguments (`State[Int]`).
 pub type Tag(def: Int, args: List[Ty]) derive Eq
 
-## A capability as an element of an effect set: the local holding the capability value, its name
-## for display, and its effect.
-pub type CapElem(local: Int, name: String, tag: Tag) derive Eq
+## Which capability an element is (`[effect.with]`, `[type.rules]`).
+pub enum CapId {
+  ## The capability that the `item`-th item of the `with` expression `site` makes.
+  ItemCap(site: Int, item: Int)
+  ## The name of an effect inside something that provides it by name: a `with`, or the lambda
+  ## passed to a parameter whose function type writes the effect out while the callee does not have
+  ## it. In R it is the effect itself; in capability sets it is told apart from the plain name.
+  NamedCap(provider: Int, eff: Int)
+  ## `self` in an operation body or the release of a handler.
+  SelfCap(owner: Int)
+  ## The unknown set that a lambda receives for the `index`-th quantified set of the function type
+  ## it is checked against.
+  RigidCap(binder: Int, index: Int)
+  ## The `index`-th capability set quantified at a function type (`fn(use ReadFile) -> String`). The
+  ## function type that has it in its R binds it.
+  QuantCap(index: Int)
+  ## The unknown set put for a quantified set where a function value other than a lambda is placed
+  ## at a quantified function type.
+  SkolemCap(index: Int)
+} derive Eq
+
+## The `item` of the handler members that an init opens through the handlers of a `with` inside the
+## init: they live as long as that `with`, which removes them from R.
+pub const OPENED_IN_INIT = -1
+
+## A capability as an element of a set, how it is shown (the variable of a named item, the handler
+## of an item without a name, `self`, or `any`), and its effect. The `id` alone tells whether two
+## are the same.
+pub type CapElem(id: CapId, name: String, tag: Tag) derive Eq
 
 pub enum RowElem {
   RTag(tag: Tag)
@@ -68,21 +116,25 @@ pub enum Ty {
   ## A type parameter quantified by a scheme: an index into its parameters.
   TyBound(index: Int)
   TyFn(f: FnTy)
-  ## At least two elements.
+  ## At least two elements, except one after a syntax error.
   TyTuple(elems: List[Ty])
   TyList(elem: Ty)
   ## An application of a named type (`Pair[A, B]`).
   TyNamed(con: Int, args: List[Ty])
   ## A set passed as a set type argument of a named type.
   TySet(kind: SetKind, row: Row)
-  ## The type of a capability value, its effects in the order of their definitions.
-  TyCap(tags: List[Tag])
+  ## The type of a capability value: its effects in the order of their definitions, and the set of
+  ## capabilities it may be, which is neither written nor shown.
+  TyCap(tags: List[Tag], caps: Row)
   ## A broken type. Unification accepts it against any type, so errors do not cascade.
   TyError
 } derive Eq
 
 pub const INT = TyPrim(PInt)
 pub const INT64 = TyPrim(PInt64)
+pub const UINT8 = TyPrim(PUInt8)
+pub const UINT = TyPrim(PUInt)
+pub const UINT64 = TyPrim(PUInt64)
 pub const FLOAT = TyPrim(PFloat)
 pub const BOOL = TyPrim(PBool)
 pub const STRING = TyPrim(PString)
@@ -93,20 +145,34 @@ pub fn func(params: List[Ty], ret: Ty, fails: Row, uses: Row) -> Ty {
 }
 
 ## The type of a capability of `tags`, sorted by definition; a tag that appears twice is kept once.
-pub fn cap(tags: List[Tag]) -> Ty {
+pub fn cap(tags: List[Tag], caps: Row) -> Ty {
   unique = tags.fold([], |acc, t| if acc.any(|x| x == t) { acc } else { acc.append([t]) })
-  TyCap(unique.sort_by(|a, b| Ord.compare(a.def, b.def)))
+  TyCap(unique.sort_by(|a, b| Ord.compare(a.def, b.def)), caps)
+}
+
+## A tuple without an element comes only from source with a syntax error.
+pub fn tuple(elems: List[Ty]) -> Ty {
+  if elems.is_empty() { TyError } else { TyTuple(elems) }
 }
 
 pub fn map_args(t: Tag, f: fn(Ty) -> Ty) -> Tag {
   Tag(t.def, t.args.map(f))
 }
 
+## The type with TyError in place of each type variable: for a type whose variables an error was reported
+## for, before it leaves the group of definitions they belong to.
+pub fn vars_to_error(ty: Ty) -> Ty {
+  ty match {
+    TyVar(_) -> TyError
+    _        -> map_children(ty, vars_to_error)
+  }
+}
+
 ## Replaces the immediate child types with `f`, including the types inside a function type's sets
 ## and the type arguments of tags.
 pub fn map_children(ty: Ty, f: fn(Ty) -> Ty) -> Ty {
   ty match {
-    TyCap(tags)    -> TyCap(tags.map(|t| map_args(t, f)))
+    TyCap(tags, caps) -> TyCap(tags.map(|t| map_args(t, f)), map_tys(caps, f))
     TyFn(g)        -> TyFn(FnTy(g.params.map(f), f(g.ret), map_tys(g.fails, f), map_tys(g.uses, f)))
     TySet(kind, row) -> TySet(kind, map_tys(row, f))
     TyTuple(elems) -> TyTuple(elems.map(f))
@@ -119,7 +185,7 @@ pub fn map_children(ty: Ty, f: fn(Ty) -> Ty) -> Ty {
 ## The immediate child types (`map_children` without replacing).
 pub fn child_types(ty: Ty) -> List[Ty] {
   ty match {
-    TyCap(tags)    -> tags.flat_map(|t| t.args)
+    TyCap(tags, caps) -> tags.flat_map(|t| t.args).append(row_types(caps))
     TyFn(g)        -> g.params.append([g.ret]).append(row_types(g.fails)).append(row_types(g.uses))
     TySet(_, row)  -> row_types(row)
     TyTuple(elems) -> elems
@@ -129,24 +195,8 @@ pub fn child_types(ty: Ty) -> List[Ty] {
   }
 }
 
-## The type with every capability element of its sets replaced by its effect.
-pub fn widened(ty: Ty) -> Ty {
-  ty match {
-    TyFn(g) -> TyFn(
-      FnTy(
-        g.params.map(widened),
-        widened(g.ret),
-        map_tys(widened_row(g.fails), widened),
-        map_tys(widened_row(g.uses), widened),
-      ),
-    )
-    TySet(kind, row) -> TySet(kind, map_tys(widened_row(row), widened))
-    _ -> map_children(ty, widened)
-  }
-}
-
 # ---------------------------------------------------------------------------------------------
-# Rows (`row.rs`)
+# Rows
 
 pub const EMPTY_ROW = Row([])
 
@@ -170,41 +220,63 @@ pub fn is_empty_row(row: Row) -> Bool {
 fn order(e: RowElem) -> (Int, Int) {
   e match {
     RTag(t)   -> (0, t.def)
-    RCap(c)   -> (0, 1073741823 + c.local)
-    RBound(i) -> (1, i)
-    ROf(_)    -> (2, 0)
-    RVar(v)   -> (3, v)
+    RCap(c)   -> (1, cap_order(c.id))
+    RBound(i) -> (2, i)
+    ROf(_)    -> (3, 0)
+    RVar(v)   -> (4, v)
   }
+}
+
+fn cap_order(id: CapId) -> Int {
+  id match {
+    ItemCap(site, item)     -> site * 8 + item
+    NamedCap(provider, _)   -> provider
+    SelfCap(owner)          -> owner
+    RigidCap(binder, index) -> binder + index
+    QuantCap(i)             -> i
+    SkolemCap(i)            -> i
+  }
+}
+
+pub fn contains(row: Row, e: RowElem) -> Bool {
+  e match {
+    RCap(c) -> has_cap(row, c)
+    _       -> row.elems.any(|x| x == e)
+  }
+}
+
+## Whether the set has the capability `cap`.
+pub fn has_cap(row: Row, cap: CapElem) -> Bool {
+  row.elems.any(|x| {
+    x match {
+      RCap(c) -> c.id == cap.id
+      _       -> False
+    }
+  })
 }
 
 ## Does nothing if the element is already present.
 pub fn insert(row: Row, e: RowElem) -> Row {
-  if row.elems.any(|x| x == e) {
+  if row.elems.is_empty() {
+    Row([e])
+  } else if contains(row, e) {
     row
   } else {
-    key = order(e)
-    (before, after) = split_before(row.elems, key, [])
-    Row(before.append([e, ..after]))
+    Row(put(row.elems, order(e), e))
   }
 }
 
-fn split_before(
-  elems: List[RowElem],
-  key: (Int, Int),
-  acc: List[RowElem],
-) -> (List[RowElem], List[RowElem]) {
+## `e`, whose key is `key`, before the first element with a greater key.
+fn put(elems: List[RowElem], key: (Int, Int), e: RowElem) -> List[RowElem] {
   elems match {
-    [] -> (acc.reverse(), [])
-    [x, ..rest] -> if Ord.compare(order(x), key) == Greater {
-      (acc.reverse(), elems)
-    } else {
-      split_before(rest, key, [x, ..acc])
-    }
+    []          -> [e]
+    [x, ..rest] -> if order(x) > key { [e, ..elems] } else { [x, ..put(rest, key, e)] }
   }
 }
 
 pub fn union(a: Row, b: Row) -> Row {
-  b.elems.fold(a, insert)
+  # `b` is already sorted without repeats, so it is the result as it is.
+  if a.elems.is_empty() { b } else { b.elems.fold(a, insert) }
 }
 
 pub fn tags(row: Row) -> List[Tag] {
@@ -230,13 +302,23 @@ pub fn effect_tags(row: Row) -> List[Tag] {
   row.elems.filter_map(effect_tag)
 }
 
-## The set with each capability element replaced by its effect.
-pub fn widened_row(row: Row) -> Row {
+pub fn caps_of(row: Row) -> List[CapElem] {
+  row.elems.filter_map(|e| {
+    e match {
+      RCap(c) -> Some(c)
+      _       -> None
+    }
+  })
+}
+
+## The set with each named effect of a provider (`NamedCap`) replaced by the effect: in R, the name
+## of an effect is the effect.
+pub fn names_as_effects(row: Row) -> Row {
   row_of(
     row.elems.map(|e| {
       e match {
-        RCap(c) -> RTag(c.tag)
-        _       -> e
+        RCap(CapElem(NamedCap(_, _), _, tag)) -> RTag(tag)
+        _                                     -> e
       }
     }),
   )
@@ -263,8 +345,21 @@ pub fn row_types(row: Row) -> List[Ty] {
   })
 }
 
+fn has_types(e: RowElem) -> Bool {
+  e match {
+    ROf(_)  -> True
+    RTag(t) -> !t.args.is_empty()
+    RCap(c) -> !c.tag.args.is_empty()
+    _       -> False
+  }
+}
+
 ## Replaces the types inside the elements with `f`.
 pub fn map_tys(row: Row, f: fn(Ty) -> Ty) -> Row {
+  if !row.elems.any(has_types) { row } else { map_all_tys(row, f) }
+}
+
+fn map_all_tys(row: Row, f: fn(Ty) -> Ty) -> Row {
   row_of(
     row.elems.map(|e| {
       e match {
@@ -302,19 +397,41 @@ pub enum ParamKind {
   SetParamKind
 } derive Eq
 
+## The names of the built-in bounds.
+pub const IMMEDIATE = "Immediate"
+pub const PURE = "Pure"
+pub const CAPABILITY = "Capability"
+
 ## A type parameter, the names of its constraints for display, and the trait constraints checked
-## where it is instantiated.
-pub type TyParam(name: String, bounds: List[String], traits: List[Int], kind: ParamKind) derive Eq
+## where it is instantiated. For the set type parameter of a capability parameter (`C(db)`), `caps`
+## is the effects of its capability type, which decide whether its operations may suspend.
+pub type TyParam(
+  name: String,
+  bounds: List[String],
+  traits: List[Int],
+  kind: ParamKind,
+  caps: Option[List[Tag]],
+) derive Eq
 
 pub fn ty_param(name: String) -> TyParam {
-  TyParam(name, [], [], TypeParamKind)
+  TyParam(name, [], [], TypeParamKind, None)
 }
 
 pub fn set_param(name: String) -> TyParam {
-  TyParam(name, [], [], SetParamKind)
+  TyParam(name, [], [], SetParamKind, None)
 }
 
 pub type TyCon(name: String, kind: TyConKind, params: List[TyParam])
+
+## The named types, the names of set tags (error and effect definitions) for display, and Async and
+## Io of the Prelude: a set with Async has Io too (`[effect.async]`), which its display leaves out.
+pub type TyCons(cons: Table[TyCon], tag_names: IntMap[String], async_io: Option[(Int, Int)])
+
+const NO_CON = TyCon("", ConType, [])
+
+pub fn con_of(cons: TyCons, id: Int) -> TyCon {
+  cons.cons.get(id).or(NO_CON)
+}
 
 ## `TyBound(i)` inside `ty` refers to `params[i]`.
 pub type Scheme(params: List[TyParam], ty: Ty) derive Eq
@@ -331,4 +448,163 @@ pub fn param_name(i: Int) -> String {
 ## Names for generalized set type parameters: `E`, `E1`, `E2`, ... with the prefix.
 pub fn set_param_name(prefix: String, i: Int) -> String {
   if i == 0 { prefix } else { "#{prefix}#{i}" }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Substitution
+
+## Replaces `TyBound(i)` with `args[i]`, for the type arguments of a named type. Set type parameters
+## are replaced when `args[i]` is a set, and left as they are otherwise.
+pub fn substitute_bound(ty: Ty, args: List[Ty]) -> Ty {
+  if args.is_empty() {
+    ty
+  } else {
+    rows = args.enumerate().map(|(i, a)| {
+      a match {
+        TySet(_, row) -> row
+        _             -> Row([RBound(i)])
+      }
+    })
+    substitute(ty, args, rows)
+  }
+}
+
+## Replaces `TyBound(i)` with `tys[i]` and `RBound(i)` in sets with `rows[i]`. Indices out of range
+## are left as they are.
+pub fn substitute(ty: Ty, tys: List[Ty], rows: List[Row]) -> Ty {
+  ty match {
+    TyBound(i) -> tys.get(i).or(ty)
+    TyPrim(_) -> ty
+    TyFn(f) -> TyFn(
+      FnTy(
+        f.params.map(|p| substitute(p, tys, rows)),
+        substitute(f.ret, tys, rows),
+        substitute_row(f.fails, tys, rows),
+        substitute_row(f.uses, tys, rows),
+      ),
+    )
+    TySet(kind, row) -> TySet(kind, substitute_row(row, tys, rows))
+    TyCap(tags, caps) -> TyCap(
+      tags.map(|t| map_args(t, |a| substitute(a, tys, rows))),
+      substitute_row(caps, tys, rows),
+    )
+    _ -> map_children(ty, |child| substitute(child, tys, rows))
+  }
+}
+
+pub fn substitute_row(row: Row, tys: List[Ty], rows: List[Row]) -> Row {
+  flat_map_row(row, |e| {
+    e match {
+      RBound(i) -> rows.get(i).or(Row([e]))
+      ROf(t)    -> Row([ROf(substitute(t, tys, rows))])
+      RTag(t)   -> Row([RTag(map_args(t, |a| substitute(a, tys, rows)))])
+      RCap(c)   -> Row([RCap(CapElem(tag: map_args(c.tag, |a| substitute(a, tys, rows)), ..c))])
+      _         -> Row([e])
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Quantified capability sets (`[type.rules]`)
+
+## Whether the function type quantifies capability sets: its R has them.
+pub fn quantifies(f: FnTy) -> Bool {
+  f.uses.elems.any(|e| {
+    e match {
+      RCap(CapElem(QuantCap(_), _, _)) -> True
+      _                                -> False
+    }
+  })
+}
+
+## The capability sets a function type quantifies, each once, in the order they are written.
+## Function types inside that quantify their own are left out.
+pub fn quantified(f: FnTy) -> List[(Int, CapElem)] {
+  inside = f.params.append([f.ret]).flat_map(quants_in).append(quants_of(f.uses))
+  inside.fold([], |acc: List[(Int, CapElem)], (i, c)| {
+    if acc.any(|(j, _)| j == i) { acc } else { acc.append([(i, c)]) }
+  })
+}
+
+fn quants_of(row: Row) -> List[(Int, CapElem)] {
+  row.elems.filter_map(|e| {
+    e match {
+      RCap(c) -> c.id match {
+        QuantCap(i) -> Some((i, c))
+        _           -> None
+      }
+      _ -> None
+    }
+  })
+}
+
+fn quants_in(ty: Ty) -> List[(Int, CapElem)] {
+  ty match {
+    TyFn(f) where quantifies(f) -> []
+    TyFn(f)        -> f.params.append([f.ret]).flat_map(quants_in).append(quants_of(f.uses))
+    TyCap(_, caps) -> quants_of(caps)
+    TySet(_, caps) -> quants_of(caps)
+    _              -> child_types(ty).flat_map(quants_in)
+  }
+}
+
+## The function type with each capability set it quantifies replaced by the row `rows` has for it.
+pub fn open_quantified(f: FnTy, rows: List[(Int, Row)]) -> FnTy {
+  FnTy(f.params.map(|p| open_in(p, rows)), open_in(f.ret, rows), f.fails, open_row(f.uses, rows))
+}
+
+fn open_in(ty: Ty, rows: List[(Int, Row)]) -> Ty {
+  ty match {
+    TyFn(f) where quantifies(f) -> ty
+    TyFn(f)                     -> TyFn(open_quantified(f, rows))
+    TyCap(tags, caps)           -> TyCap(tags, open_row(caps, rows))
+    TySet(kind, caps)           -> TySet(kind, open_row(caps, rows))
+    _                           -> map_children(ty, |c| open_in(c, rows))
+  }
+}
+
+fn open_row(row: Row, rows: List[(Int, Row)]) -> Row {
+  flat_map_row(row, |e| {
+    e match {
+      RCap(CapElem(QuantCap(i), _, _)) -> rows.find(|(j, _)| j == i).map(|(_, r)| r).or(Row([e]))
+      _                                -> Row([e])
+    }
+  })
+}
+
+## Whether an element is a quantified set or a skolem. Neither is a capability.
+pub fn is_quantified(e: RowElem) -> Bool {
+  e match {
+    RCap(CapElem(QuantCap(_), _, _))  -> True
+    RCap(CapElem(SkolemCap(_), _, _)) -> True
+    _                                 -> False
+  }
+}
+
+## The capabilities that `ty` records (`[effect.use]`): the sets of its capability types and
+## capability-bound types, those outside the parameters of function types and those inside. In R, the
+## name of an effect is the effect. The R of a function type is not counted: it enters R where the
+## function is called.
+pub fn caps_in(ty: Ty) -> (Row, Row) {
+  collect_caps(ty, False, (EMPTY_ROW, EMPTY_ROW))
+}
+
+fn collect_caps(ty: Ty, in_param: Bool, acc: (Row, Row)) -> (Row, Row) {
+  all = |tys: List[Ty], start: (Row, Row)| tys.fold(start, |a, t| collect_caps(t, in_param, a))
+  recorded = |caps: Row| {
+    (out, params) = acc
+    effects = names_as_effects(caps)
+    found = if in_param { (out, union(params, effects)) } else { (union(out, effects), params) }
+    all(child_types(ty), found)
+  }
+  ty match {
+    TyPrim(_)         -> acc
+    TyCap(_, caps)    -> recorded(caps)
+    TySet(Caps, caps) -> recorded(caps)
+    TyFn(f) -> {
+      params = f.params.fold(acc, |a, p| collect_caps(p, True, a))
+      all(row_types(f.fails), collect_caps(f.ret, in_param, params))
+    }
+    _                 -> all(child_types(ty), acc)
+  }
 }

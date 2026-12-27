@@ -1,0 +1,654 @@
+## Errors and effects of a body that are not in what is declared (E3201, E4301, E4007, E4016), reported at
+## the expressions that they come from. Follows the reports of `body/errors.rs` of the reference type
+## checker.
+##
+## The sets of the expressions are resolved only on the way from a body to where an element comes from.
+import Std.State.{State}
+import BodyState.{
+  Body,
+  EffectContext,
+  Env,
+  InConst,
+  InDeclared,
+  InExport,
+  InLayerArg,
+  InMain,
+  InTest,
+  LayerArgOf,
+  def_params,
+  entries_of,
+  fn_parts,
+  group,
+  handler_deps,
+  items,
+  provided_hosts,
+  rows,
+  span_of,
+  type_of,
+  typed,
+}
+import Dot.{callee_def}
+import Facts.{
+  Facts,
+  Findings,
+  def_of,
+  expr_of,
+  external_module,
+  is_host_effect,
+  is_intrinsic_effect,
+  item_as_opened,
+  item_of,
+  local_of,
+  name_of,
+  problem,
+  report,
+  show_effects,
+  show_errors,
+  with_help,
+  with_label,
+  with_note,
+}
+import Hir.{
+  EBinary,
+  ECall,
+  ELambda,
+  EPath,
+  EWith,
+  IConst,
+  IHandler,
+  IMember,
+  IOp,
+  OpPipe,
+  ResDef,
+  ResLocal,
+  SourceModule,
+  Span,
+  WithItem,
+  supplier,
+}
+import Infer.{Infer, resolve, resolve_row}
+import Layer.{handler_of, layer_member_as_written}
+import Rows.{sub_exprs}
+import Ty.{EMPTY_ROW, RCap, RTag, Row, RowElem, TyFn, TyParam, contains, effect_tag, tags}
+import Wording.{and_list, or_list, quoted, quoted_list}
+
+# ---------------------------------------------------------------------------------------------
+# Where an element comes from
+
+## The E (the R if `effects`) of `expr`, with set variables solved.
+pub fn solved(expr: Int, effects: Bool) -> Row uses { State[Body], State[Infer] } {
+  r = rows()
+  resolve_row((if effects { r.uses_ } else { r.fails }).get(expr).or(EMPTY_ROW))
+}
+
+## The expressions from `expr` down to the one that `elem` comes from, that one first: each is the first
+## in source order whose set has `elem`.
+fn path_to(g: Env, expr: Int, elem: RowElem, effects: Bool, above: List[Int]) -> List[Int]
+  uses { State[Body], State[Infer] } {
+  path = [expr, ..above]
+  sub_exprs(g, expr).find(|e| contains(solved(e, effects), elem)) match {
+    Some(next) -> path_to(g, next, elem, effects, path)
+    None       -> path
+  }
+}
+
+## An expression with the elements that come from it.
+type Blamed(origin: Int, elems: List[RowElem])
+
+## Groups `missing` by the expression that raised or required each.
+fn blame(g: Env, body: Int, missing: List[RowElem], effects: Bool) -> List[Blamed]
+  uses { State[Body], State[Infer] } {
+  begin: List[Blamed] = []
+  missing.fold(begin, |found, e| {
+    origin = path_to(g, body, e, effects, []).head().or(body)
+    if found.any(|b| b.origin == origin) {
+      found.map(|b| if b.origin == origin { Blamed(elems: b.elems.append([e]), ..b) } else { b })
+    } else {
+      found.append([Blamed(origin, [e])])
+    }
+  })
+}
+
+## The bodies of a fn or a const, with whether what it may raise is declared.
+fn body_of(g: Env, def: Int) -> Option[(Int, Bool)] {
+  item_of(g.x, def) match {
+    Some(IConst(c)) -> Some((c.value, False))
+    _ -> fn_parts(g.x, def).and_then(|p| {
+      p.body.map(|b| (b, p.sig.and_then(|s| s.fails).is_some()))
+    })
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# E
+
+## Errors of the body of `def` that are not in its declared E.
+pub fn unhandled(g: Env, def: Int, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  body_of(g, def) match {
+    Some((body, declared)) -> push_unhandled(g, body, declared, None, def_params(g, def), missing)
+    None                   -> ()
+  }
+}
+
+## Errors of the body of a handler's operation that are not in the E of the operation.
+pub fn unhandled_op(g: Env, handler_def: Int, index: Int, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  item_of(g.x, handler_def) match {
+    Some(IHandler(h)) -> h.ops.get(index) match {
+      Some(op) -> op.body match {
+        Some(body) -> {
+          declared = Facts.res_def(op.op).and_then(|d| item_of(g.x, d)) match {
+            Some(IOp(o)) -> o.sig.fails.is_some()
+            _            -> False
+          }
+          push_unhandled(g, body, declared, None, [], missing)
+        }
+        None -> ()
+      }
+      None -> ()
+    }
+    _ -> ()
+  }
+}
+
+## The E of the init of an inner handler that is not in the `fails` of its handler member.
+pub fn unhandled_init(g: Env, handler_def: Int, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  item_of(g.x, handler_def) match {
+    Some(IHandler(h)) -> h.init match {
+      Some(init) -> {
+        declared = h.member.and_then(Facts.res_def).and_then(|d| item_of(g.x, d)) match {
+          Some(IMember(m)) -> m.sig.fails.is_some()
+          _                -> False
+        }
+        push_unhandled(g, init, declared, None, [], missing)
+      }
+      None -> ()
+    }
+    _ -> ()
+  }
+}
+
+## Errors of the body of a local fn that are not in its declared E.
+pub fn unhandled_local(g: Env, local: Int, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  group().local_fns.get(local) match {
+    Some(info) where info.fails_declared -> push_unhandled(
+      g,
+      info.body,
+      info.fails_written,
+      None,
+      owner_params(g, local),
+      missing,
+    )
+    _ -> ()
+  }
+}
+
+fn owner_params(g: Env, local: Int) -> List[TyParam] uses { State[Body] } {
+  typed().owners.get(local).map(|def| def_params(g, def)).or([])
+}
+
+## The item of a layer whose arguments are looked at.
+fn layer_arg(x: Facts, layer_def: Int, item: Int) -> LayerArgOf {
+  name = name_of(x, layer_def)
+  handler_name = layer_member_as_written(x, layer_def, item)
+  LayerArgOf(
+    name,
+    item_as_opened(x, layer_def, name),
+    if handler_name == "" { "?" } else { handler_name },
+  )
+}
+
+fn layer_arg_help(arg: LayerArgOf) -> String {
+  (layer_name, h) = (arg.owner, arg.handler_name)
+  "the arguments in a layer must be pure; take the value as a parameter of `#{layer_name}`, or list `#{h}` after the layer: `with #{arg.item}, #{h}(...) { ... }`"
+}
+
+## Errors of an argument of an item of a layer.
+pub fn unhandled_arg(g: Env, layer_def: Int, item: Int, arg: Int, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  push_unhandled(g, arg, False, Some(layer_arg(g.x, layer_def, item)), [], missing)
+}
+
+fn push_unhandled(
+  g: Env,
+  body: Int,
+  declared: Bool,
+  arg: Option[LayerArgOf],
+  params: List[TyParam],
+  missing: List[RowElem],
+) -> () uses { State[Body], State[Infer], State[Findings] } {
+  blame(g, body, missing, False).each(|b| {
+    names = b.elems.map(|e| show_errors(g.x, params, Row([e])))
+    listed = quoted_list("error", "errors", names)
+    found = |message: String| problem(Some(span_of(g, b.origin)), "E3201", message)
+    report(
+      arg match {
+        Some(a) -> with_help(found("unhandled #{listed}"), layer_arg_help(a))
+        None -> if declared {
+          verb = if names.length() == 1 { "is" } else { "are" }
+          with_help(
+            found("#{listed} #{verb} not declared in `fails`"),
+            "add it to `fails` or handle it with `escape`",
+          )
+        } else {
+          with_help(
+            found("unhandled #{listed}"),
+            "handle it with `escape`, or declare it with `fails`",
+          )
+        }
+      },
+    )
+  })
+}
+
+## Errors of a release, which cannot fail (E4007).
+pub fn release_fails(g: Env, handler_def: Int, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  item_of(g.x, handler_def).and_then(|item| {
+    item match {
+      IHandler(h) -> h.release
+      _           -> None
+    }
+  }) match {
+    Some((_, body)) -> blame(g, body, missing, False).each(|b| {
+      names = b.elems.map(|e| show_errors(g.x, [], Row([e])))
+      listed = quoted_list("error", "errors", names)
+      report(
+        with_help(
+          problem(
+            Some(span_of(g, b.origin)),
+            "E4007",
+            "`release` of handler `#{name_of(g.x, handler_def)}` cannot fail, but this may fail with #{listed}",
+          ),
+          "handle it with `escape`, or turn it into a defect with `panic`",
+        ),
+      )
+    })
+    None -> ()
+  }
+}
+
+## Reports a release that yields (E4016), at each expression that requires Yield, also through a
+## capability in a field of the handler.
+pub fn check_releases(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  g.known.yields match {
+    None -> ()
+    Some(yields) -> group().parts.reverse().filter(|p| p.is_release).each(|p| {
+      found = solved(p.body, True).elems.filter(|e| {
+        effect_tag(e) match {
+          Some(t) -> t.def == yields
+          # The set of a field: the R of the release leaves it out, since the `with` that opens the
+          # handler has it, but the release may still call it.
+          None    -> field_effects(g, p.owner, e).any(|t| t.def == yields)
+        }
+      })
+      blame(g, p.body, found, True).each(|b| {
+        name = name_of(g.x, p.owner)
+        report(
+          with_help(
+            problem(
+              Some(span_of(g, b.origin)),
+              "E4016",
+              "a release cannot `yield`, but `release` of handler `#{name}` may",
+            ),
+            "yield the value at the end of the code inside the `with` instead",
+          ),
+        )
+      })
+    })
+  }
+}
+
+## The effects of the capabilities in a field of the handler, if `e` is the set of one.
+pub fn field_effects(g: Env, handler_def: Int, e: RowElem) -> List[Ty.Tag] {
+  field_param(g, handler_def, e).and_then(|p| p.caps).or([])
+}
+
+## The type parameter of the handler that `e` stands for in the bodies of its operations and its release,
+## if it is the capability set of a field.
+pub fn field_param(g: Env, handler_def: Int, e: RowElem) -> Option[TyParam] {
+  e match {
+    Ty.RBound(i) -> Facts.decl_caps(g.x, handler_def).and_then(|d| {
+      if i < d.visible {
+        None
+      } else {
+        Facts.con_id(g.x, handler_def).and_then(|c| Facts.con_data(g.x, c).params.get(i))
+      }
+    })
+    _ -> None
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# R
+
+## Effects of the body of `def` that `context` does not allow.
+pub fn effects_left(g: Env, def: Int, missing: List[RowElem], context: EffectContext) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  body_of(g, def) match {
+    Some((body, _)) -> push_effects(g, body, def_params(g, def), missing, context)
+    None            -> ()
+  }
+}
+
+## Effects of the body of a local fn that are not in its `uses` clause.
+pub fn local_effects(g: Env, local: Int, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  group().local_fns.get(local) match {
+    Some(info) where info.uses_written -> push_effects(
+      g,
+      info.body,
+      owner_params(g, local),
+      missing,
+      InDeclared,
+    )
+    _ -> ()
+  }
+}
+
+## Effects of an argument of an item of a layer.
+pub fn arg_effects(g: Env, layer_def: Int, item: Int, arg: Int, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  push_effects(g, arg, [], missing, InLayerArg(layer_arg(g.x, layer_def, item)))
+}
+
+fn has_effect(elems: List[RowElem], def: Option[Int]) -> Bool {
+  elems.any(|e| {
+    e match {
+      RTag(t) -> Some(t.def) == def
+      _       -> False
+    }
+  })
+}
+
+fn push_effects(
+  g: Env,
+  body: Int,
+  params: List[TyParam],
+  missing: List[RowElem],
+  context: EffectContext,
+) -> () uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  io = Facts.prelude_def(x, "Io")
+  blame(g, body, missing, True).each(|b| {
+    # Async has Io, so it is reported alone.
+    elems = if has_effect(b.elems, Facts.prelude_def(x, "Async")) {
+      b.elems.filter(|e| !has_effect([e], io))
+    } else {
+      b.elems
+    }
+    names = elems.map(|e| show_effects(x, params, Row([e])))
+    hosts = elems.filter_map(|e| {
+      e match {
+        RTag(t) where is_host_effect(x, t.def) -> Some(name_of(x, t.def))
+        _                                      -> None
+      }
+    })
+    started = started_from(g, b.origin, elems)
+    in_task = started.is_some()
+    all_hosts = hosts.length() == names.length()
+    listed = quoted_list("effect", "effects", names)
+    verb = if names.length() == 1 { "is" } else { "are" }
+    not_provided = |what: String| (
+      "#{listed} #{verb} not provided in #{what}",
+      if in_task { "provide it with `with` outside the group" } else { "provide it with `with`" },
+    )
+    (message, first_help) = context match {
+      InDeclared -> (
+        "#{listed} #{verb} not declared in `uses`",
+        if in_task {
+          "add it to `uses` or provide it with `with` outside the group"
+        } else {
+          "add it to `uses` or provide it with `with`"
+        },
+      )
+      InConst      -> ("constant values cannot use #{listed}", "")
+      InLayerArg(arg) -> (
+        "arguments in layer `#{arg.owner}` cannot use #{listed}",
+        layer_arg_help(arg),
+      )
+      InMain       -> not_provided("`main`")
+      InExport(name, _) -> not_provided("exported function `#{name}`")
+      InTest(name) -> not_provided("test function `#{name}`")
+    }
+    # Later notes and helps say more, and take the place of earlier ones.
+    task_note = if in_task {
+      "tasks get their handlers from outside the `with` of their group, so `with` inside it does not reach them"
+    } else {
+      ""
+    }
+    # A `with` outside the group does not provide a host effect either: what matters is where Io comes
+    # from.
+    io_note = if has_effect(elems, io) && (!in_task || all_hosts) {
+      from = io_source(g, started.or(b.origin), io).map(quoted).or("this call")
+      "`Io` comes from #{from}, and a `with` does not remove it"
+    } else {
+      task_note
+    }
+    host_note = if hosts.is_empty() { io_note } else { entry_note(context, hosts).or(io_note) }
+    d = problem(Some(span_of(g, started.or(b.origin))), "E4301", message)
+    # A bound item provides nothing by name.
+    bound = elems.filter_map(|e| bound_item(g, body, e)).head()
+    (noted, bound_help) = bound match {
+      Some((span, name, eff)) -> (
+        with_label(
+          with_note(d, "`#{name}` is a bound item, so it does not provide `#{eff}` by name"),
+          span,
+          "`#{name}` is bound here",
+        ),
+        "remove `#{name} =` to provide it by name, or call through `#{name}`",
+      )
+      None -> (with_note(d, host_note), first_help)
+    }
+    is_process = elems.any(|e| {
+      effect_tag(e).map(|t| needs_process(x, t.def)).or(False) && under_platform(g, body, e)
+    })
+    help = module_of_external(x, elems) match {
+      # Only the handlers of a module remove its External: neither `uses` nor `with` helps.
+      Some(
+        m,
+      ) -> "`External` of `#{m}` is removed only in the handlers of `#{m}`; call it in a handler of `#{m}`, or declare in `#{m}` an effect and a handler that call it"
+      None -> if is_process {
+        "`Platform` has only the handlers every host has; use `Process` for the ones that need a process"
+      } else if all_hosts {
+        # A `with` cannot provide a host effect.
+        ""
+      } else {
+        bound_help
+      }
+    }
+    report(with_help(noted, help))
+  })
+}
+
+## What the entry that `context` stands for provides, for a host effect that it does not.
+fn entry_note(context: EffectContext, hosts: List[String]) -> Option[String] {
+  entry = context match {
+    InMain            -> Some("`main`")
+    InTest(_)         -> Some("the test runner")
+    InExport(_, [])   -> Some("the host of an exported function")
+    InExport(name, _) -> Some(quoted(name))
+    _                 -> None
+  }
+  entry.map(|e| {
+    # The host effects Async and Io, then the host kinds.
+    provided = provided_hosts(context).map(quoted)
+    effects = and_list(provided.take(2))
+    shown = provided.drop(2) match {
+      []     -> "only #{effects}"
+      [kind] -> "#{effects}, and the host kind #{kind}"
+      kinds  -> "#{effects}, and the host kinds #{and_list(kinds)}"
+    }
+    "#{e} provides #{shown}, not #{or_list(hosts.map(quoted))}"
+  })
+}
+
+## The name of the module whose External is among `elems`.
+pub fn module_of_external(x: Facts, elems: List[RowElem]) -> Option[String] {
+  elems.filter_map(|e| {
+    e match {
+      RTag(t) -> external_module(x, t.def)
+      _       -> None
+    }
+  }).head().map(|m| module_name(x, m))
+}
+
+pub fn module_name(x: Facts, module: Int) -> String {
+  String.join(x.program.modules.get(module).map(|m| m.name).or([]), ".")
+}
+
+## Where the Io that `expr` adds comes from: the item of the `with` whose handler requires it, the first
+## of them in source order, or the function whose call adds it. None if it has no name.
+fn io_source(g: Env, expr: Int, io: Option[Int]) -> Option[String]
+  uses { State[Body], State[Infer] } {
+  x = g.x
+  elem = RTag(Ty.Tag(io.or(-1), []))
+  has_io = |row: Row| contains(resolve_row(row), elem)
+  expr_of(x, expr).kind match {
+    EWith(listed, _) -> {
+      by_handlers = entries_of(g, expr).filter(|e| {
+        handler_of(e).map(|h| has_io(handler_deps(g, h))).or(False)
+      }).map(|e| e.origin)
+      # An item that opens a handler member requires what the member declares.
+      by_members = items().members.get(expr).or([]).filter(|(_, f)| has_io(f.uses)).map(|(i, _)| i)
+      by_handlers.append(by_members).sort().head().and_then(|i| listed.get(i)).and_then(
+        |item| item_name(x, item),
+      )
+    }
+    ECall(callee, args) -> args.head() match {
+      # A task: what the function given to `start` reaches.
+      Some(task) where !contains(solved(expr, True), elem) -> expr_of(x, task.value).kind match {
+        ELambda(_, body) -> io_source(g, path_to(g, body, elem, True, []).head().or(body), io)
+        _                -> callee_name(g, task.value)
+      }
+      _ -> callee_name(g, callee)
+    }
+    EBinary(OpPipe, _, rhs) -> callee_name(g, rhs)
+    _                       -> callee_name(g, expr)
+  }
+}
+
+pub fn callee_name(g: Env, callee: Int) -> Option[String] uses { State[Body] } {
+  expr_of(g.x, callee).kind match {
+    EPath(ResLocal(l)) -> Some(local_of(g.x, l).name)
+    _                  -> callee_def(g.x, callee).map(|def| name_of(g.x, def))
+  }
+}
+
+## The handler or the layer that an item lists: the one after `by` for a label item.
+fn item_name(x: Facts, item: WithItem) -> Option[String] {
+  s = supplier(item)
+  s.res match {
+    ResDef(d) -> Some(name_of(x, d))
+    # A member of a capability (`fs.Open(path)`).
+    _         -> s.cap.map(|(_, member)| member.name)
+  }
+}
+
+## If `origin` is a `with` whose items start tasks and a task started in its body requires some of
+## `elems`, the call of `start` that started it.
+fn started_from(g: Env, origin: Int, elems: List[RowElem]) -> Option[Int]
+  uses { State[Body], State[Infer] } {
+  x = g.x
+  expr_of(x, origin).kind match {
+    EWith(_, body) -> {
+      within = expr_of(x, body).span
+      begin: Option[(Int, Int)] = None
+      typed().calls.fold(begin, |found, call, args| {
+        e = expr_of(x, call)
+        earlier = found.map(|(_, start)| e.span.start < start).or(True)
+        is_inside = (e.span.module == within.module
+          && e.span.start >= within.start
+          && e.span.end <= within.end)
+        if earlier && is_inside && starts_task(x, call) {
+          args.head().and_then(|a| a).map(|f| resolve(type_of(f))) match {
+            Some(TyFn(f)) where elems.any(|n| needs(f.uses, n)) -> Some((call, e.span.start))
+            _                                                   -> found
+          }
+        } else {
+          found
+        }
+      }).map(|(call, _)| call)
+    }
+    _ -> None
+  }
+}
+
+fn needs(row: Row, elem: RowElem) -> Bool {
+  elem match {
+    RTag(t) -> tags(row).any(|u| u.def == t.def)
+    _       -> contains(row, elem)
+  }
+}
+
+fn starts_task(x: Facts, call: Int) -> Bool uses { State[Body] } {
+  expr_of(x, call).kind match {
+    ECall(callee, _) -> typed().ops.get(callee).map(|op| {
+      d = def_of(x, op)
+      d.name == "start" && d.parent.map(|p| is_intrinsic_effect(x, p)).or(False)
+    }).or(False)
+    _ -> False
+  }
+}
+
+## The first bound item of the effect of `elem` in a `with` on the way to where it comes from: the place
+## of the item, its name and the effect.
+fn bound_item(g: Env, body: Int, elem: RowElem) -> Option[(Span, String, String)]
+  uses { State[Body], State[Infer] } {
+  x = g.x
+  elem match {
+    RTag(tag) -> {
+      path_to(g, body, elem, True, []).reverse().filter_map(|e| {
+        expr_of(x, e).kind match {
+          EWith(listed, _) -> entries_of(g, e).filter(
+            |n| !n.named && n.eff.def == tag.def,
+          ).filter_map(
+            |n| listed.get(n.origin).and_then(
+              |item| item.bind.map(|l| (item.span, local_of(x, l).name, name_of(x, tag.def))),
+            ),
+          ).head()
+          _ -> None
+        }
+      }).head()
+    }
+    _ -> None
+  }
+}
+
+## Whether `def` is `name` in the bundled module `Std.<module>`.
+fn is_std(x: Facts, def: Int, module: String, name: String) -> Bool {
+  d = def_of(x, def)
+  is_there = d.module match {
+    SourceModule(m) -> x.program.modules.get(m).map(|i| i.name == ["Std", module]).or(False)
+    _               -> False
+  }
+  d.name == name && is_there
+}
+
+## Whether `eff` is one that the layer `Process` of `Std.Process` provides and `Platform` does not.
+fn needs_process(x: Facts, eff: Int) -> Bool {
+  (
+    ["Args", "Stdin", "Stdout", "Stderr"].any(|n| is_std(x, eff, "Process", n))
+      || is_std(x, eff, "Env", "Env")
+      || is_std(x, eff, "FileSystem", "FileSystem")
+      || is_std(x, eff, "Tcp", "Tcp")
+  )
+}
+
+## Whether a `with` on the way to where `elem` comes from lists the layer `Platform`.
+fn under_platform(g: Env, body: Int, elem: RowElem) -> Bool uses { State[Body], State[Infer] } {
+  path_to(g, body, elem, True, []).any(|e| {
+    expr_of(g.x, e).kind match {
+      EWith(listed, _) -> listed.any(|item| {
+        supplier(item).res match {
+          ResDef(d) -> is_std(g.x, d, "Platform", "Platform")
+          _         -> False
+        }
+      })
+      _ -> False
+    }
+  })
+}

@@ -1,8 +1,10 @@
 ## Syntax trees: the kinds of nodes and the lossless tree the parser builds.
 ##
 ## Node kinds follow `SyntaxKind` of the reference implementation in PascalCase (`FN_DECL` is
-## FnDecl), so that `graft tree` prints what `tools/oracle` prints.
-import Token.{Token}
+## FnDecl).
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+import Token.{Tokens}
 
 pub enum NodeKind {
   # Declarations (spec 17.3)
@@ -56,6 +58,7 @@ pub enum NodeKind {
   RetType
   FailsClause
   ErrorSet
+  PureMark
   UsesClause
   EffectSet
 
@@ -92,12 +95,16 @@ pub enum NodeKind {
   SpreadArg
   FieldExpr
   PrefixExpr
+  DivertExpr
+  RejoinExpr
   BinExpr
   UseExpr
   FailExpr
   AssertExpr
   BlockExpr
   Binding
+  EffectAlias
+  EnsureStmt
   IfExpr
   MatchExpr
   MatchArmList
@@ -110,6 +117,11 @@ pub enum NodeKind {
   CapMember
   EscapeExpr
   LambdaExpr
+  LoopExpr
+  ForExpr
+  BreakExpr
+  LoopParamList
+  LoopParam
   ParamList
   Param
 
@@ -142,29 +154,21 @@ pub fn takes_doc(kind: NodeKind) -> Bool {
   }
 }
 
-## A tree whose leaves are all the tokens of the source, trivia included, so its text is the
-## source. A node spans the code points `start` to `end`; an empty node sits where it was opened.
-pub enum Tree {
-  Branch(kind: NodeKind, start: Int, end: Int, children: List[Tree])
-  Leaf(token: Token)
-}
+## A node of the flat tree. `first` (inclusive) and `end` (exclusive) are indices of tokens, trivia
+## included; `size` counts the node and its descendants.
+pub type Entry(kind: NodeKind, first: Int, end: Int, size: Int)
 
-## A diagnostic over the code points `start` to `end`. `code` is of the form `E0110`.
-pub type Diagnostic(code: String, start: Int, end: Int, message: String)
+## The syntax tree of a source, lossless: every token, trivia included, belongs to the innermost
+## node whose range holds it.
+##
+## The nodes are in postorder: the children of the node at `i` are among the `size - 1` nodes just
+## before it, the last child at `i - 1`. So the parser completes a node by appending one entry, and
+## wrapping a completed node in a parent (`Parser.precede`) appends one more. The root is last.
+pub type Tree(src: Bytes, tokens: Tokens, nodes: Array[Entry])
 
-## The tree as `Kind@start..end` lines, nested elements indented by two spaces, in the format of
-## `tools/oracle`.
-pub fn dump(tree: Tree) -> List[String] {
-  dump_onto(tree, "", []).reverse()
-}
+## A diagnostic over the bytes `start` to `end`. `code` is of the form `E1101`.
+pub type Diagnostic(code: String, start: Int, end: Int, message: String, help: Option[String])
 
-fn dump_onto(tree: Tree, indent: String, acc: List[String]) -> List[String] {
-  tree match {
-    Leaf(t) -> ["#{indent}#{t.kind}@#{t.start}..#{t.end}\n", ..acc]
-    Branch(kind, start, end, children) -> {
-      line = "#{indent}#{kind}@#{start}..#{end}\n"
-      inner = "#{indent}  "
-      children.fold([line, ..acc], |lines, child| dump_onto(child, inner, lines))
-    }
-  }
+pub fn is_warning(d: Diagnostic) -> Bool {
+  d.code.starts_with("W")
 }

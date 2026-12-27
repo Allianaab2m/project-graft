@@ -1,0 +1,721 @@
+## Showing and comparing values, and which function a trait function is for a type
+## (`[trait.builtin]`, `[trait.derive]`).
+##
+## Each is written out for the type as ordinary functions, so nothing in the output looks at types.
+import Std.Map
+import Std.Map.{Map}
+import Std.State.{State}
+import Check.Facts
+import Check.Facts.{def_of, is_prelude, item_of, name_of, prelude_def, res_def}
+import Check.Hir.{IImpl, NamedFields, NoFields, TraitFnKind}
+import Check.Signature.{sig_of}
+import Check.Traits.{ImplHead, head_of}
+import Check.Ty.{
+  PBool,
+  PFloat,
+  PInt,
+  PInt64,
+  PString,
+  PUInt,
+  PUInt64,
+  PUInt8,
+  PUnit,
+  Prim,
+  Ty,
+  TyBound,
+  TyFn,
+  TyList,
+  TyNamed,
+  TyTuple,
+  prim_name,
+  is_empty_row,
+}
+import Cx.{
+  Build,
+  Cx,
+  Frame,
+  Made,
+  OfDerived,
+  Scope,
+  Whole,
+  ctor,
+  ctors_of,
+  define,
+  enqueue,
+  fields_of,
+  fresh,
+  instance,
+  known,
+  known_ctor,
+  mono,
+  is_state,
+  shown_name,
+  unsupported,
+  upd,
+}
+import Ir.{
+  Arm,
+  BAnd,
+  BEq,
+  BLt,
+  Code,
+  Ctor,
+  Expr,
+  Function,
+  OpBool,
+  OpFloat,
+  OpInt,
+  OpInt64,
+  OpString,
+  OpTag,
+  OpTy,
+  OpUInt,
+  OpUInt64,
+  OpUInt8,
+  Pat,
+  QBind,
+  QCtor,
+  QList,
+  QTuple,
+  QWild,
+  UNIT,
+  XBinary,
+  XConcat,
+  XCtor,
+  XElement,
+  XField,
+  XIf,
+  XLet,
+  XList,
+  XLoop,
+  XMatch,
+  XRecur,
+  XRuntime,
+  XVar,
+  call,
+  is_var,
+  text,
+  truth,
+}
+import Mono.{
+  MArray,
+  MBytes,
+  MCap,
+  MFn,
+  MList,
+  MNamed,
+  MNever,
+  MPrim,
+  MSet,
+  MTuple,
+  MUNIT,
+  NO_SETS,
+  Type,
+  key,
+}
+
+pub fn op_ty(ty: Type) -> Option[OpTy] {
+  ty match {
+    MPrim(PInt)    -> Some(OpInt)
+    MPrim(PInt64)  -> Some(OpInt64)
+    MPrim(PUInt8)  -> Some(OpUInt8)
+    MPrim(PUInt)   -> Some(OpUInt)
+    MPrim(PUInt64) -> Some(OpUInt64)
+    MPrim(PFloat)  -> Some(OpFloat)
+    MPrim(PBool)   -> Some(OpBool)
+    MPrim(PString) -> Some(OpString)
+    _              -> None
+  }
+}
+
+fn arm(pat: Pat, body: Expr) -> Arm {
+  Arm(pat, None, body)
+}
+
+pub fn both(a: Expr, b: Expr) -> Expr {
+  XBinary(BAnd, OpBool, a, b)
+}
+
+## `f` applied to a variable that holds `e`.
+pub fn bound(hint: String, e: Expr, f: fn(Expr) -> Expr fails {} uses { State[Build] }) -> Expr
+  uses { State[Build] } {
+  if is_var(e) {
+    f(e)
+  } else {
+    name = fresh(hint)
+    XLet(name, e, f(XVar(name)))
+  }
+}
+
+## The function that does `what` for `ty`, made by `make` from its parameters when it is first asked
+## for.
+fn helper(
+  what: String,
+  hint: String,
+  ty: Type,
+  params: Int,
+  make: fn(List[Expr]) -> Expr fails {} uses { State[Build] },
+) -> String uses { State[Build] } {
+  id = "#{what}:#{key(ty, True)}"
+  Cx.build().helpers.get(id) match {
+    Some(name) -> name
+    None -> {
+      name = fresh(hint)
+      upd(|b| Build(helpers: b.helpers.insert(id, name), ..b))
+      names = List.range(0, params).map(|_| fresh("x"))
+      define(Function(name, name, names, Code(make(names.map(XVar))), False))
+      name
+    }
+  }
+}
+
+fn hint_of(c: Cx, what: String, ty: Type) -> String {
+  ty match {
+    MNamed(def, _) -> "#{what}_#{name_of(c.x, def)}"
+    MList(_)       -> "#{what}_List"
+    _              -> what
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Impls
+
+## The definition that names a type's head.
+pub fn head_def(c: Cx, ty: Type) -> Option[Int] {
+  ty match {
+    MNamed(def, _) -> Some(def)
+    MPrim(PUnit)   -> None
+    MPrim(p)       -> prelude_def(c.x, prim_name(p))
+    MList(_)       -> prelude_def(c.x, "List")
+    MBytes         -> Some(known(c, "Std.Bytes.Bytes"))
+    MArray(_)      -> Some(known(c, "Std.Array.Array"))
+    _              -> None
+  }
+}
+
+## What the type parameters of `pattern` stand for in `actual`.
+fn match_type(pattern: Ty, actual: Type, found: Map[Int, Type]) -> Map[Int, Type] {
+  all = |ps: List[Ty], ts: List[Type]| ps.zip(ts).fold(found, |m, (p, t)| match_type(p, t, m))
+  (pattern, actual) match {
+    (TyBound(i), _)              -> if found.contains(i) { found } else { found.insert(i, actual) }
+    (TyList(p), MList(t))        -> match_type(p, t, found)
+    (TyTuple(ps), MTuple(ts))    -> all(ps, ts)
+    (TyNamed(_, ps), MNamed(_, ts)) -> all(ps, ts)
+    (TyNamed(_, [p]), MArray(t)) -> match_type(p, t, found)
+    (TyFn(f), MFn(g))            -> match_type(f.ret, g.ret, all(f.params, g.params))
+    _                            -> found
+  }
+}
+
+fn impl_args(head: ImplHead, ty: Type) -> List[Type] {
+  found = match_type(head.self_ty, ty, Map.empty())
+  List.range(0, head.params.length()).map(|i| found.get(i).or(MUNIT))
+}
+
+## Whether `ty` satisfies `trait_def`.
+pub fn satisfies(c: Cx, trait_def: Int, ty: Type) -> Bool {
+  head = head_def(c, ty).and_then(|d| {
+    c.traits.impls.get((trait_def, d)) match {
+      Some(i) -> head_of(c.traits, i)
+      None    -> c.traits.derived.get((trait_def, d)).map(|k| k.head)
+    }
+  })
+  head match {
+    Some(h) -> h.params.zip(impl_args(h, ty)).all(|(p, t)| p.traits.all(|n| satisfies(c, n, t)))
+    None -> {
+      is = |name: String| is_prelude(c.x, trait_def, name)
+      basic = is("Eq") || is("Ord") || is("Show")
+      ty match {
+        MPrim(PFloat) -> basic && !is("Ord")
+        MPrim(_)      -> basic
+        MNever        -> True
+        MSet(_)       -> True
+        MTuple(es)    -> basic && es.all(|e| satisfies(c, trait_def, e))
+        _             -> False
+      }
+    }
+  }
+}
+
+## The function of the impl of `trait_def` written for `ty` that implements `trait_fn`, and its type
+## arguments.
+fn written(c: Cx, trait_def: Int, trait_fn: Int, ty: Type) -> Option[(Int, List[Type])] {
+  head_def(c, ty).and_then(|d| c.traits.impls.get((trait_def, d))).and_then(|i| {
+    f = item_of(c.x, i) match {
+      Some(IImpl(item)) -> item.fns.find(|f| res_def(f.trait_fn) == Some(trait_fn)).map(|f| f.def)
+      _                 -> None
+    }
+    f.and_then(|def| head_of(c.traits, i).map(|h| (def, impl_args(h, ty))))
+  })
+}
+
+## The function that a definition is with the type arguments `args`: for a trait function, that of the
+## impl of the first of them, `Self`.
+pub fn target(c: Cx, def: Int, args: List[Type]) -> Made uses { State[Build] } {
+  if def_of(c.x, def).kind != TraitFnKind {
+    instance(c, def, args, Whole)
+  } else {
+    args match {
+      [ty, ..rest] -> {
+        trait_def = def_of(c.x, def).parent.or(-1)
+        written(c, trait_def, def, ty) match {
+          Some((impl_fn, own)) -> instance(c, impl_fn, own.append(rest), Whole)
+          None -> generated(c, trait_def, def, ty, args) match {
+            Some(made) -> made
+            None -> {
+              # The body it has in the trait.
+              instance(c, def, args, Whole)
+            }
+          }
+        }
+      }
+      [] -> instance(c, def, args, Whole)
+    }
+  }
+}
+
+## The function of the impl that the compiler makes, unless the trait has a body for it.
+fn generated(c: Cx, trait_def: Int, trait_fn: Int, ty: Type, args: List[Type]) -> Option[Made]
+  uses { State[Build] } {
+  plain = |name: String| Some(Made(name, NO_SETS))
+  is = |t: String, f: String| is_prelude(c.x, trait_def, t) && name_of(c.x, trait_fn) == f
+  if is("Eq", "eq") {
+    plain(helper("eq", "eq", ty, 2, |ps| of_two(ps, |a, b| eq(c, ty, a, b))))
+  } else if is("Ord", "compare") {
+    plain(helper("compare", "compare", ty, 2, |ps| of_two(ps, |a, b| compare(c, ty, a, b))))
+  } else if is("Show", "show") {
+    plain(helper("show", "show", ty, 1, |ps| show(c, ty, ps.head().or(UNIT))))
+  } else if !DERIVED.any(|n| n == name_of(c.x, trait_fn)) {
+    None
+  } else {
+    head_def(c, ty).and_then(|d| c.traits.derived.get((trait_def, d))).map(|_| {
+      fails = sig_of(c.sigs, trait_fn).map(|s| s.scheme.ty) match {
+        Some(TyFn(f)) -> !is_empty_row(f.fails)
+        _             -> False
+      }
+      id = "#{trait_fn}:#{Mono.keys(args, True)}"
+      name = Cx.build().helpers.get(id) match {
+        Some(name) -> name
+        None -> {
+          name = fresh("#{name_of(c.x, trait_def)}_#{name_of(c.x, trait_fn)}")
+          upd(|b| Build(helpers: b.helpers.insert(id, name), ..b))
+          enqueue(OfDerived(trait_fn, args, name))
+          name
+        }
+      }
+      Made(name, Mono.Sets(fails, False, False))
+    })
+  }
+}
+
+## The functions that `derive` writes for the traits of `Std.Dynamic` and `Std.Shape` (`derive_std.emel`).
+const DERIVED = ["to_dynamic", "from_dynamic", "from_dynamic_all", "to_key", "from_key", "shape_in"]
+
+fn of_two(ps: List[Expr], f: fn(Expr, Expr) -> Expr fails {} uses { State[Build] }) -> Expr
+  uses { State[Build] } {
+  ps match {
+    [a, b] -> f(a, b)
+    _      -> UNIT
+  }
+}
+
+fn prelude_fn(c: Cx, trait_name: String, name: String) -> (Int, Int) {
+  trait_def = known(c, trait_name)
+  (trait_def, Facts.trait_fns(c.x, trait_def).find(|f| name_of(c.x, f) == name).or(-1))
+}
+
+## The call of the impl of a trait of the Prelude written for `ty`, unless what is made from the
+## structure is the same: for List and Option.
+fn by_impl(c: Cx, trait_name: String, name: String, ty: Type, args: List[Expr]) -> Option[Expr]
+  uses { State[Build] } {
+  is_structural = ty match {
+    MList(_)       -> True
+    MNamed(def, _) -> is_option(c, def)
+    _              -> False
+  }
+  if is_structural {
+    None
+  } else {
+    (trait_def, trait_fn) = prelude_fn(c, trait_name, name)
+    written(c, trait_def, trait_fn, ty).map(|(def, own)| {
+      Cx.call_made(instance(c, def, own, Whole), args, UNIT)
+    })
+  }
+}
+
+pub fn is_option(c: Cx, def: Int) -> Bool {
+  is_prelude(c.x, def, "Option")
+}
+
+# ---------------------------------------------------------------------------------------------
+# Constructors
+
+## The types of the fields of a constructor of the type `ty`.
+pub fn field_types(c: Cx, ctor_def: Int, ty: Type) -> List[Type] {
+  args = ty match {
+    MNamed(_, a) -> a
+    _            -> []
+  }
+  sig_of(c.sigs, ctor_def).map(|s| s.scheme.ty) match {
+    Some(TyFn(f)) -> f.params.map(|t| mono(c, Scope(ctor_def, args, None), t))
+    _             -> []
+  }
+}
+
+## The constructors of `ty` with the types of their fields.
+fn variants(c: Cx, def: Int, ty: Type) -> List[(Int, Ctor, List[Type])] uses { State[Build] } {
+  ctors_of(c, def).map(|d| (d, ctor(c, d), field_types(c, d, ty)))
+}
+
+## Whether `ty` is an enum of several constructors without contents.
+pub fn is_plain_enum(c: Cx, ty: Type) -> Bool {
+  ty match {
+    MNamed(def, _) -> {
+      all = ctors_of(c, def)
+      !all.is_empty()
+        && all.all(|d| {
+          fields_of(c, d) match {
+            NoFields -> True
+            _        -> False
+          }
+        })
+    }
+    _ -> False
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Eq
+
+## Whether `a` and `b`, of the type `ty`, are equal.
+pub fn eq(c: Cx, ty: Type, a: Expr, b: Expr) -> Expr uses { State[Build] } {
+  op_ty(ty) match {
+    Some(op) -> XBinary(BEq, op, a, b)
+    None -> by_impl(c, "Eq", "eq", ty, [a, b]) match {
+      Some(e) -> e
+      None -> if is_plain_enum(c, ty) {
+        XBinary(BEq, OpTag, a, b)
+      } else {
+        name = helper("eq_of", hint_of(c, "eq", ty), ty, 2, |ps| {
+          of_two(ps, |x, y| eq_parts(c, ty, x, y))
+        })
+        call(name, [a, b])
+      }
+    }
+  }
+}
+
+fn eq_parts(c: Cx, ty: Type, a: Expr, b: Expr) -> Expr uses { State[Build] } {
+  ty match {
+    MTuple(es) -> conjunction(es.enumerate().map(|(i, t)| eq(c, t, XElement(a, i), XElement(b, i))))
+    MList(elem) -> {
+      (xs, ys, p, q, x, y) = (
+        fresh("xs"),
+        fresh("ys"),
+        fresh("p"),
+        fresh("q"),
+        fresh("x"),
+        fresh("y"),
+      )
+      cons = |head: String, rest: String| QList([QBind(head)], Some(QBind(rest)))
+      same = XIf(eq(c, elem, XVar(x), XVar(y)), XRecur([XVar(p), XVar(q)]), truth(False))
+      XLoop(
+        [xs, ys],
+        [a, b],
+        XMatch(
+          XVar(xs),
+          [
+            arm(
+              QList([], None),
+              XMatch(XVar(ys), [arm(QList([], None), truth(True)), arm(QWild, truth(False))]),
+            ),
+            arm(cons(x, p), XMatch(XVar(ys), [arm(cons(y, q), same), arm(QWild, truth(False))])),
+          ],
+        ),
+      )
+    }
+    MNamed(def, _) -> variants(c, def, ty) match {
+      [] -> truth(True)
+      [(_, k, tys)] -> conjunction(
+        tys.zip(k.fields).map(|(t, f)| eq(c, t, XField(a, f), XField(b, f))),
+      )
+      all -> XMatch(
+        a,
+        all.map(|(_, k, tys)| {
+          rest = tys.zip(k.fields).map(|(t, f)| eq(c, t, XField(a, f), XField(b, f)))
+          arm(QCtor(k, tys.map(|_| QWild)), conjunction([same_tag(k, tys, b), ..rest]))
+        }),
+      )
+    }
+    _          -> truth(True)
+  }
+}
+
+fn same_tag(k: Ctor, tys: List[Type], e: Expr) -> Expr {
+  XMatch(e, [arm(QCtor(k, tys.map(|_| QWild)), truth(True)), arm(QWild, truth(False))])
+}
+
+fn conjunction(parts: List[Expr]) -> Expr {
+  parts.reverse() match {
+    []               -> truth(True)
+    [last, ..before] -> before.fold(last, |acc, e| both(e, acc))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Ord
+
+## `Ord.compare(a, b)`.
+pub fn compare(c: Cx, ty: Type, a: Expr, b: Expr) -> Expr uses { State[Build] } {
+  by_impl(c, "Ord", "compare", ty, [a, b]) match {
+    Some(e) -> e
+    None -> {
+      name = helper("compare_of", hint_of(c, "compare", ty), ty, 2, |ps| {
+        of_two(ps, |x, y| compare_parts(c, ty, x, y))
+      })
+      call(name, [a, b])
+    }
+  }
+}
+
+fn ordering(c: Cx, name: String) -> Expr uses { State[Build] } {
+  XCtor(known_ctor(c, name), [])
+}
+
+fn compare_basic(c: Cx, op: OpTy, a: Expr, b: Expr) -> Expr uses { State[Build] } {
+  XIf(
+    XBinary(BLt, op, a, b),
+    ordering(c, "Less"),
+    XIf(XBinary(BEq, op, a, b), ordering(c, "Equal"), ordering(c, "Greater")),
+  )
+}
+
+fn compare_parts(c: Cx, ty: Type, a: Expr, b: Expr) -> Expr uses { State[Build] } {
+  op_ty(ty) match {
+    Some(op) -> compare_basic(c, op, a, b)
+    None -> ty match {
+      MTuple(es) -> in_order(
+        c,
+        es.enumerate().map(|(i, t)| compare(c, t, XElement(a, i), XElement(b, i))),
+      )
+      MList(elem) -> {
+        (xs, ys, p, q, x, y) = (
+          fresh("xs"),
+          fresh("ys"),
+          fresh("p"),
+          fresh("q"),
+          fresh("x"),
+          fresh("y"),
+        )
+        cons = |head: String, rest: String| QList([QBind(head)], Some(QBind(rest)))
+        next = then(c, compare(c, elem, XVar(x), XVar(y)), XRecur([XVar(p), XVar(q)]))
+        XLoop(
+          [xs, ys],
+          [a, b],
+          XMatch(
+            XVar(xs),
+            [
+              arm(
+                QList([], None),
+                XMatch(
+                  XVar(ys),
+                  [arm(QList([], None), ordering(c, "Equal")), arm(QWild, ordering(c, "Less"))],
+                ),
+              ),
+              arm(
+                cons(x, p),
+                XMatch(XVar(ys), [arm(cons(y, q), next), arm(QWild, ordering(c, "Greater"))]),
+              ),
+            ],
+          ),
+        )
+      }
+      MNamed(def, _) -> variants(c, def, ty) match {
+        [] -> ordering(c, "Equal")
+        all -> {
+          fields = |k: Ctor, tys: List[Type]| in_order(
+            c,
+            tys.zip(k.fields).map(|(t, f)| compare(c, t, XField(a, f), XField(b, f))),
+          )
+          all match {
+            [(_, k, tys)] -> fields(k, tys)
+            _ -> {
+              (l, r) = (XField(a, "$tag"), XField(b, "$tag"))
+              # None is less than any Some, though it is declared after it.
+              (s, t) = if is_option(c, def) { (r, l) } else { (l, r) }
+              filled = all.filter(|(_, _, tys)| !tys.is_empty())
+              arms = filled.map(|(_, k, tys)| arm(QCtor(k, tys.map(|_| QWild)), fields(k, tys)))
+              rest = if filled.length() == all.length() {
+                []
+              } else {
+                [arm(QWild, ordering(c, "Equal"))]
+              }
+              XIf(
+                XBinary(BLt, OpInt, s, t),
+                ordering(c, "Less"),
+                XIf(
+                  XBinary(BLt, OpInt, t, s),
+                  ordering(c, "Greater"),
+                  XMatch(a, arms.append(rest)),
+                ),
+              )
+            }
+          }
+        }
+      }
+      _ -> ordering(c, "Equal")
+    }
+  }
+}
+
+## `first`, or `next` if it is Equal.
+fn then(c: Cx, first: Expr, next: Expr) -> Expr uses { State[Build] } {
+  o = fresh("o")
+  XMatch(first, [arm(QCtor(known_ctor(c, "Equal"), []), next), arm(QBind(o), XVar(o))])
+}
+
+fn in_order(c: Cx, parts: List[Expr]) -> Expr uses { State[Build] } {
+  parts.reverse() match {
+    []               -> ordering(c, "Equal")
+    [last, ..before] -> before.fold(last, |acc, e| then(c, e, acc))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Show
+
+## `Show.show(e)`, or for what does not satisfy Show, the display of `dbg`: by the structure, with the
+## impls of the parts that do.
+pub fn show(c: Cx, ty: Type, e: Expr) -> Expr uses { State[Build] } {
+  ty match {
+    MPrim(PString) -> e
+    _              -> show_nested(c, ty, e)
+  }
+}
+
+## The display of a value inside another: strings are quoted.
+pub fn show_nested(c: Cx, ty: Type, e: Expr) -> Expr uses { State[Build] } {
+  runtime = |name: String| XRuntime(name, [e])
+  ty match {
+    MPrim(p) -> p match {
+      PInt    -> runtime("$showInt")
+      PUInt8  -> runtime("$showInt")
+      PUInt   -> runtime("$showInt")
+      PInt64  -> runtime("$showInt64")
+      PUInt64 -> runtime("$showInt64")
+      PFloat  -> runtime("$showFloat")
+      PBool   -> runtime("$showBool")
+      PString -> runtime("$showString")
+      PUnit   -> runtime("$showUnit")
+    }
+    MNever  -> e
+    MFn(_)  -> runtime("$showFn")
+    MSet(_) -> text("()")
+    MCap(effects) -> effects.head().map(|f| shown_name(c, f.def)) match {
+      Some("State") where effects.any(|f| is_state(c, f.def)) -> text("<state>")
+      Some("Queue")                                           -> text("<queue>")
+      Some("Semaphore")                                       -> text("<semaphore>")
+      Some("Generator")                                       -> text("<generator>")
+      Some("Yield")                                           -> text("<yield>")
+      _                                                       -> text("<capability>")
+    }
+    _ -> {
+      show_trait = known(c, "Show")
+      done = if satisfies(c, show_trait, ty) { by_impl(c, "Show", "show", ty, [e]) } else { None }
+      done match {
+        Some(shown) -> shown
+        None -> call(
+          helper("show_of", hint_of(c, "show", ty), ty, 1, |ps| {
+            show_parts(c, ty, ps.head().or(UNIT))
+          }),
+          [e],
+        )
+      }
+    }
+  }
+}
+
+fn show_parts(c: Cx, ty: Type, e: Expr) -> Expr uses { State[Build] } {
+  ty match {
+    MTuple(es) -> between(
+      "(",
+      es.enumerate().map(|(i, t)| [show_nested(c, t, XElement(e, i))]),
+      ")",
+    )
+    MList(elem) -> {
+      (x, first, rest, acc, y, more) = (
+        fresh("x"),
+        fresh("rest"),
+        fresh("rest"),
+        fresh("acc"),
+        fresh("y"),
+        fresh("more"),
+      )
+      cons = |head: String, tail: String| QList([QBind(head)], Some(QBind(tail)))
+      longer = XConcat([XVar(acc), text(", "), show_nested(c, elem, XVar(y))])
+      rest_shown = XLoop(
+        [rest, acc],
+        [XVar(first), XConcat([text("["), show_nested(c, elem, XVar(x))])],
+        XMatch(
+          XVar(rest),
+          [
+            arm(QList([], None), XConcat([XVar(acc), text("]")])),
+            arm(cons(y, more), XRecur([XVar(more), longer])),
+          ],
+        ),
+      )
+      XMatch(e, [arm(QList([], None), text("[]")), arm(cons(x, first), rest_shown)])
+    }
+    MArray(elem) -> XConcat(
+      [
+        text("Array.from_list("),
+        show_nested(c, MList(elem), XRuntime("$arrayToList", [e])),
+        text(")"),
+      ],
+    )
+    MBytes -> XRuntime("$showBytes", [e])
+    MNamed(def, _) -> variants(c, def, ty) match {
+      [] -> text("<external #{shown_name(c, def)}>")
+      [(d, k, tys)] -> show_ctor(c, d, k, tys, e)
+      all -> XMatch(
+        e,
+        all.map(|(d, k, tys)| arm(QCtor(k, tys.map(|_| QWild)), show_ctor(c, d, k, tys, e))),
+      )
+    }
+    _      -> text("()")
+  }
+}
+
+fn show_ctor(c: Cx, def: Int, k: Ctor, tys: List[Type], e: Expr) -> Expr uses { State[Build] } {
+  if tys.is_empty() {
+    text(k.shown)
+  } else {
+    is_named = fields_of(c, def) match {
+      NamedFields(_) -> True
+      _              -> False
+    }
+    parts = tys.zip(k.fields).map(|(t, f)| {
+      value = show_nested(c, t, XField(e, f))
+      if is_named { [text("#{f}: "), value] } else { [value] }
+    })
+    between("#{k.shown}(", parts, ")")
+  }
+}
+
+fn between(before: String, parts: List[List[Expr]], after: String) -> Expr {
+  inner = parts.enumerate().flat_map(|(i, p)| if i == 0 { p } else { [text(", "), ..p] })
+  XConcat([text(before), ..inner].append([text(after)]))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Errors
+
+## Makes the function that shows an error at the entry, if the error satisfies Show.
+pub fn error_show(c: Cx, def: Int) -> Option[String] uses { State[Build] } {
+  ty = MNamed(def, [])
+  if satisfies(c, known(c, "Show"), ty) {
+    Some(helper("error", "show_error", ty, 1, |ps| show(c, ty, ps.head().or(UNIT))))
+  } else {
+    None
+  }
+}

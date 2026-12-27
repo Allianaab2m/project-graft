@@ -1,0 +1,244 @@
+## Tasks and waiting (spec chapter 11). The scheduler is written in Emela (`Rootstock.Scheduler`), and
+## lowering calls its functions. Follows `lower/fiber.rs` and `lower/place.rs` of emela-core.
+import Std.State.{State}
+import Cx.{Build, Cx, Frame, Made, Whole, fresh, instance, known, known_ctor}
+import Ir.{
+  Arm,
+  Expr,
+  Interruptible,
+  MayWait,
+  NoWait,
+  QBind,
+  QCtor,
+  QWild,
+  UNIT,
+  Wait,
+  XCall,
+  XCtor,
+  XHandler,
+  XLambda,
+  XLet,
+  XLit,
+  XMatch,
+  XOp,
+  XVar,
+  children,
+  map_children,
+  text,
+  truth,
+  waits,
+}
+import Mono.{MSet, MUNIT, Sets, Type}
+
+## The set argument for an E that is empty or not.
+pub fn errors_arg(fails: Bool) -> Type {
+  MSet(Sets(fails, False, False))
+}
+
+## A function of the scheduler. What it does is the same for every type of a value, so all share the
+## copy for `()`.
+pub fn scheduler(c: Cx, name: String, args: List[Type]) -> Made uses { State[Build] } {
+  instance(c, known(c, "Rootstock.Scheduler.#{name}"), args, Whole)
+}
+
+pub fn call_scheduler(c: Cx, name: String, ty_args: List[Type], args: List[Expr]) -> Expr
+  uses { State[Build] } {
+  Cx.call_made(scheduler(c, name, ty_args), args, UNIT)
+}
+
+pub fn raise_cause(cause: Expr, fails: Bool) -> Expr {
+  XCall(XVar("$causeRaise"), [cause], fails, NoWait)
+}
+
+## The value of the `Exit` that `exit` gives, whose failure is raised here.
+pub fn raise_exit(c: Cx, exit: Expr, fails: Bool) -> Expr uses { State[Build] } {
+  (value, cause) = (fresh("value"), fresh("cause"))
+  XMatch(
+    exit,
+    [
+      Arm(QCtor(known_ctor(c, "Std.Exit.Success"), [QBind(value)]), None, XVar(value)),
+      Arm(
+        QCtor(known_ctor(c, "Std.Exit.Failure"), [QBind(cause)]),
+        None,
+        raise_cause(XVar(cause), fails),
+      ),
+    ],
+  )
+}
+
+# ---------------------------------------------------------------------------------------------
+# Waiting in a function that does not suspend
+
+## Runs `e`, which may wait, to its end on the spot.
+pub fn run_in_place(c: Cx, e: Expr, fails: Bool) -> Expr uses { State[Build] } {
+  run = XLambda([], e, True)
+  raise_exit(c, call_scheduler(c, "in_place", [MUNIT, errors_arg(fails)], [run]), fails)
+}
+
+## `e`, the body of a function that suspends or not, with every call that may wait where it cannot run in
+## place.
+pub fn place(c: Cx, e: Expr, suspends: Bool) -> Expr uses { State[Build] } {
+  if is_misplaced(e, suspends) { move(c, e, suspends) } else { e }
+}
+
+fn is_misplaced(e: Expr, suspends: Bool) -> Bool {
+  e match {
+    XLambda(_, body, inner) -> is_misplaced(body, inner)
+    XCall(_, _, _, wait) where !suspends && wait != NoWait -> True
+    _                       -> children(e).any(|k| is_misplaced(k, suspends))
+  }
+}
+
+fn move(c: Cx, e: Expr, suspends: Bool) -> Expr uses { State[Build] } {
+  e match {
+    XLambda(params, body, inner) -> XLambda(params, place(c, body, inner), inner)
+    XCall(_, _, _, wait) where !suspends && wait != NoWait -> map_children(
+      e,
+      |k| move(c, k, suspends),
+    ) match {
+      XCall(callee, args, fails, _) -> {
+        (lets, target) = callee match {
+          XOp(h, name) -> {
+            (l, value) = named("h", h)
+            (l, XOp(value, name))
+          }
+          _ -> named("f", callee)
+        }
+        begin: (List[(String, Expr)], List[Expr]) = (lets, [])
+        (all, given) = args.fold(begin, |(ls, vs), a| {
+          (l, value) = named("x", a)
+          (ls.append(l), [value, ..vs])
+        })
+        Ir.lets(all, run_in_place(c, XCall(target, given.reverse(), fails, wait), fails))
+      }
+      other -> other
+    }
+    _                            -> map_children(e, |k| move(c, k, suspends))
+  }
+}
+
+fn named(hint: String, e: Expr) -> (List[(String, Expr)], Expr) uses { State[Build] } {
+  is_simple = e match {
+    XVar(_) -> True
+    XLit(_) -> True
+    _       -> False
+  }
+  if is_simple {
+    ([], e)
+  } else {
+    name = fresh(hint)
+    ([(name, e)], XVar(name))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Tasks
+
+## The call `tasks.start(f)`, where `sets` are those of `f`. The implementation of `start` calls the
+## function that it gets with the table of the `with` that made the group.
+pub fn start(handler_value: Expr, f: Expr, sets: Sets) -> Expr uses { State[Build] } {
+  (tasks, run, ev) = (fresh("tasks"), fresh("f"), fresh("ev"))
+  given = if sets.ev { [XVar(ev)] } else { [] }
+  wait = if sets.suspends { MayWait } else { NoWait }
+  g = XLambda([ev], XCall(XVar(run), given, sets.fails, wait), sets.suspends)
+  XLet(tasks, handler_value, XLet(run, f, XCall(XOp(XVar(tasks), "start"), [g], False, NoWait)))
+}
+
+## What a background does with the failure of a task: a variable that holds it, and how it is called.
+pub type OnFailure(value: Expr, sets: Sets)
+
+## `rest`, the items after a group or a background and the body, in the run-time scope that the item
+## makes. `shown` is the function of std that it is in; `ev` the table for the tasks, and `fails` whether
+## they, and with them the scope, may fail.
+pub fn in_scope(
+  c: Cx,
+  item: String,
+  rest: Expr,
+  ev: Expr,
+  fails: Bool,
+  background: Option[OnFailure],
+  shown: Option[String],
+) -> Expr uses { State[Build] } {
+  scope = fresh("scope")
+  name = shown match {
+    Some(n) -> {
+      made = XCtor(known_ctor(c, "Rootstock.Scheduler.Name"), [text(n), truth(True)])
+      XCtor(known_ctor(c, "Some"), [made])
+    }
+    None -> XCtor(known_ctor(c, "None"), [])
+  }
+  on_failure = background.map(|f| (fresh("on_failure"), f))
+  tasks = handler_of_tasks(c, scope, ev, fails, on_failure.map(|(l, f)| (XVar(l), f.sets)))
+  body = XLambda([scope], XLet(item, tasks, rest), True)
+  exit = call_scheduler(
+    c,
+    "scope",
+    [MUNIT, errors_arg(fails)],
+    [truth(background.is_some()), name, body],
+  )
+  run = raise_exit(c, exit, fails)
+  on_failure match {
+    Some((l, f)) -> XLet(l, f.value, run)
+    None         -> run
+  }
+}
+
+## The handler value of a group or a background on the run-time scope `scope`:
+##
+## ```text
+## { start: |g| Scheduler.fork(scope, || g(ev)) }
+## { start: |g| { Scheduler.fork(scope, || attempt(|| g(ev)) match { Failure(c) -> on_failure(c), .. }); () } }
+## ```
+fn handler_of_tasks(
+  c: Cx,
+  scope: String,
+  ev: Expr,
+  fails: Bool,
+  on_failure: Option[(Expr, Sets)],
+) -> Expr uses { State[Build] } {
+  g = fresh("g")
+  run = XCall(XVar(g), [ev], fails, MayWait)
+  fork = |task: Expr, may_fail: Bool| call_scheduler(
+    c,
+    "fork",
+    [MUNIT, errors_arg(may_fail)],
+    [XVar(scope), XLambda([], task, True)],
+  )
+  start_op = on_failure match {
+    None -> fork(run, fails)
+    Some((f, sets)) -> {
+      cause = fresh("cause")
+      given = if sets.ev { [XVar(cause), ev] } else { [XVar(cause)] }
+      report = XCall(f, given, False, if sets.suspends { MayWait } else { NoWait })
+      attempt = call_scheduler(
+        c,
+        "attempt",
+        [MUNIT, errors_arg(fails), MSet(Sets(False, True, False))],
+        [XLambda([], run, True)],
+      )
+      failed = QCtor(known_ctor(c, "Std.Exit.Failure"), [QBind(cause)])
+      task = XMatch(attempt, [Arm(failed, None, report), Arm(QWild, None, UNIT)])
+      XLet(fresh("_"), fork(task, False), UNIT)
+    }
+  }
+  XHandler([("start", XLambda([g], start_op, False))])
+}
+
+# ---------------------------------------------------------------------------------------------
+# Kernel
+
+## The functions among the arguments of an intrinsic of `Rootstock.Kernel`: the runtime calls them without the
+## evidence table, so one that takes it is wrapped.
+pub fn without_ev(args: List[(Expr, Type)], ev: Expr) -> List[Expr] uses { State[Build] } {
+  args.map(|(e, ty)| {
+    ty match {
+      Mono.MFn(f) where f.sets.ev -> {
+        params = f.params.map(|_| fresh("x"))
+        given = params.map(XVar).append([ev])
+        wait = if f.sets.suspends { MayWait } else { NoWait }
+        XLambda(params, XCall(e, given, f.sets.fails, wait), f.sets.suspends)
+      }
+      _ -> e
+    }
+  })
+}

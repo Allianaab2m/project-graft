@@ -1,0 +1,328 @@
+## What is checked about handlers and the items of `with`s and layers without inferring an expression:
+## whether the type arguments of an item are determined (E4107), and whether a handler implements what
+## its effects declare. Follows `body/items.rs` and parts of `body/handlers.rs` of the reference type
+## checker.
+import IntMap
+import IntMap.{IntMap}
+import Std.State.{State}
+import BodyState.{Body, Env, ItemInst, Items, items, upd_items}
+import Facts.{
+  Facts,
+  Findings,
+  TyDiag,
+  def_of,
+  expr_of,
+  item_of,
+  local_of,
+  name_of,
+  problem,
+  report,
+  show,
+  show_effects,
+  with_help,
+  with_label,
+  with_note,
+}
+import Hir.{EWith, HandlerItem, IEffect, IHandler, IMember, Param, ResDef, Span}
+import Infer
+import Infer.{Infer, could_be_same_tag}
+import Layer.{Entry, FromEffect, FromHandler, FromMember, handler_of, member_as_written}
+import Refs.{freeze, handler_with_params, inner_member_ty, is_known}
+import Signature.{provides}
+import Ty.{EMPTY_ROW, RTag, Row, Tag, Ty, TyCap, TyVar, UNIT, cap, tags}
+import Wording.{quoted_list}
+
+# ---------------------------------------------------------------------------------------------
+# The type arguments of items
+
+## Why the type arguments of a handler are not determined.
+enum Reason {
+  Unknown
+  ## A layer infers them only from the arguments of init.
+  InLayer
+  ## Two effects fit an effect that the item provides.
+  Several(first: String, second: String)
+  ## The item may override `effect_name`, which `other` provides at `at`.
+  Overrides(effect_name: String, other: String, at: Span)
+}
+
+fn unknown_args(g: Env, inst: ItemInst, reason: Reason) -> () uses { State[Findings] } {
+  inst.handler_def match {
+    None -> ()
+    Some(h) -> {
+      base = "cannot infer the type arguments of handler `#{handler_with_params(g.x, h)}`"
+      of = |text: String| with_help(
+        problem(inst.span, "E4107", text),
+        "write them, like `#{name_of(g.x, h)}[...]`",
+      )
+      report(
+        reason match {
+          Unknown -> of(base)
+          InLayer -> with_note(
+            of(base),
+            "a layer infers type arguments only from the arguments of init",
+          )
+          Several(first, second) -> of("#{base}: both `#{first}` and `#{second}` fit")
+          Overrides(eff, other, at) -> with_label(
+            of("#{base}: it may override `#{eff}` of `#{other}`"),
+            at,
+            "`#{other}` provides `#{eff}` here",
+          )
+        },
+      )
+    }
+  }
+}
+
+## Reports E4107 for the `i`-th item of the `with` expression `site`, once.
+fn report_item(g: Env, site: Int, i: Int, reason: Reason) -> ()
+  uses { State[Body], State[Findings] } {
+  insts = items().insts.get(site).or([])
+  insts.get(i) match {
+    Some(inst) where !inst.reported -> {
+      set_inst(site, i, ItemInst(reported: True, ..inst))
+      unknown_args(g, inst, reason)
+    }
+    _ -> ()
+  }
+}
+
+pub fn set_inst(site: Int, i: Int, inst: ItemInst) -> () uses { State[Body] } {
+  upd_items(|at| {
+    found = at.insts.get(site).or([]).enumerate().map(|(j, old)| if j == i { inst } else { old })
+    Items(insts: at.insts.insert(site, found), ..at)
+  })
+}
+
+## An item whose type arguments the arguments of init have determined takes part in overriding from
+## here on.
+pub fn settle_items(site: Int) -> () uses { State[Body], State[Infer] } {
+  items().insts.get(site).or([]).enumerate().each(|(i, inst)| {
+    if !inst.args.is_empty() && !inst.determined && is_known(inst) {
+      set_inst(site, i, freeze(ItemInst(determined: True, ..inst)))
+    }
+  })
+}
+
+## Whether the `origin`-th item is bound to a name. Such an item neither overrides nor is overridden,
+## and its type arguments are not inferred from the R of the body.
+fn is_bound(entries: List[Entry], origin: Int) -> Bool {
+  entries.any(|e| e.origin == origin && !e.named)
+}
+
+fn show_tag(x: Facts, tag: Tag) -> String uses { State[Infer] } {
+  show_effects(x, [], Infer.resolve_row(Row([RTag(tag)])))
+}
+
+## E4107 for an unbound item whose type arguments are neither written nor determined by the arguments
+## of init, when one of its effects may be an effect that another unbound item provides: whether one
+## overrides the other would depend on what inference picks.
+pub fn check_overrides(g: Env, site: Int, entries: List[Entry]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  items().insts.get(site).or([]).enumerate().each(|(i, inst)| {
+    if !inst.args.is_empty() && !inst.determined && !is_bound(entries, i) {
+      own = entries.filter(|e| e.origin == i && handler_of(e).is_some()).map(|e| e.eff)
+      other = entries.find(|e| {
+        e.origin != i && e.named && own.any(|t| could_be_same_tag(t, e.eff))
+      })
+      other match {
+        Some(e) -> {
+          name = e.source match {
+            FromHandler(h) -> name_of(g.x, h)
+            FromEffect(t)  -> name_of(g.x, t.def)
+            FromMember(_, _, at) -> expr_of(g.x, site).kind match {
+              EWith(listed, _) -> listed.get(at).map(|item| member_as_written(g.x, item)).or("")
+              _                -> ""
+            }
+          }
+          report_item(g, site, i, Overrides(show_tag(g.x, e.eff), name, e.span))
+        }
+        None -> ()
+      }
+    }
+  })
+}
+
+## E4107 for an unbound item none of whose type arguments the arguments of init determine, when two or
+## more effects of the R of the body and of the requirements of the other items fit an effect it
+## provides.
+pub fn check_several_fits(g: Env, site: Int, entries: List[Entry], body: Row, deps: List[Row]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  items().insts.get(site).or([]).enumerate().each(|(i, inst)| {
+    if !inst.args.is_empty() && !inst.determined && !inst.reported && !is_bound(entries, i) {
+      others = entries.zip(deps).filter(|(e, _)| e.origin != i).map(|(_, d)| d)
+      candidates = [body, ..others].fold([], |acc: List[Tag], row| {
+        tags(Infer.resolve_row(row)).fold(
+          acc,
+          |a, t| if a.any(|b| b == t) { a } else { a.append([t]) },
+        )
+      })
+      fits = entries.filter(|e| e.origin == i).filter_map(|e| {
+        candidates.filter(|c| could_be_same_tag(e.eff, c)) match {
+          [first, second, ..] -> Some((first, second))
+          _                   -> None
+        }
+      })
+      fits.head() match {
+        Some((first, second)) -> {
+          reason = Several(show_tag(g.x, first), show_tag(g.x, second))
+          report_item(g, site, i, reason)
+        }
+        None -> ()
+      }
+    }
+  })
+}
+
+## The place of `A` in `Generator[Y, I, A, E, R]`.
+const GENERATOR_RESULT = 2
+
+## E4107 for the type variables left in the type arguments of items once the definitions of the group
+## are generalized: `generalized` has, per definition, the variables that became its type parameters.
+## A layer has nothing to generalize into.
+##
+## A `for` drops the result of its generator, so what is left only in the type of that result becomes
+## `()`, after every item is checked, so that an item that shares it is still reported.
+pub fn check_determined(g: Env, generalized: IntMap[List[(Int, Int)]]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  at = items()
+  in_withs = at.insts.to_list().flat_map(
+    |(site, insts)| insts.enumerate().map(|(i, inst)| (Some(site), i, inst)),
+  )
+  in_layers = at.layer_insts.to_list().flat_map(
+    |(_, insts)| insts.enumerate().map(|(i, inst)| (None, i, inst)),
+  )
+  begin: List[Int] = []
+  dropped = in_withs.append(in_layers).fold(begin, |acc, (site, i, inst)| {
+    if inst.args.is_empty() || inst.reported {
+      acc
+    } else {
+      kept = if inst.in_layer { [] } else { generalized.get(inst.owner).or([]) }
+      left = inst.args.map(|arg| Infer.free_vars(arg).filter(|v| !kept.any(|(k, _)| k == v)))
+      free = left.enumerate().any(
+        |(n, vars)| !vars.is_empty() && !(inst.of_for && n == GENERATOR_RESULT),
+      )
+      if free {
+        reason = if inst.in_layer { InLayer } else { Unknown }
+        site match {
+          Some(s) -> report_item(g, s, i, reason)
+          None    -> unknown_args(g, inst, reason)
+        }
+      }
+      if inst.of_for { left.get(GENERATOR_RESULT).or([]).append(acc) } else { acc }
+    }
+  })
+  dropped.each(|v| {
+    _ = Infer.unify(TyVar(v), UNIT)
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# What a handler implements
+
+## E4001 for the operations and handler members of the effects `effects` that the handler does not
+## implement, and E4002 for a handler member implemented twice.
+pub fn check_implements(g: Env, def: Int, item: HandlerItem, effects: List[Int]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  member_of = |inner: Int| item_of(x, inner) match {
+    Some(IHandler(h)) -> h.member.and_then(Facts.res_def)
+    _                 -> None
+  }
+  declared = effects.filter_map(|eff| {
+    item_of(x, eff) match {
+      Some(IEffect(e)) -> Some(e)
+      _                -> None
+    }
+  })
+  ops = declared.flat_map(|e| e.ops)
+  # An operation whose name another listed effect has too is E4012, not missing.
+  missing = ops.filter(|op| !item.ops.any(|h| h.op == ResDef(op))).map(|op| name_of(x, op)).filter(
+    |name| ops.filter(|o| name_of(x, o) == name).length() == 1,
+  )
+  implemented = item.inner.map(member_of)
+  missing_members = declared.flat_map(|e| e.members).filter(
+    |m| !implemented.any(|i| i == Some(m)),
+  ).map(|m| name_of(x, m))
+  item.inner.enumerate().each(|(k, inner)| {
+    member_of(inner) match {
+      Some(m) where implemented.take(k).any(|i| i == Some(m)) -> report(
+        implemented_twice(def_of(x, inner).span, name_of(x, m)),
+      )
+      _ -> ()
+    }
+  })
+  item.member.and_then(Facts.res_def) match {
+    Some(m) -> check_inner_handler(g, def, m, item)
+    None    -> ()
+  }
+  parts = [
+    ("operation", "operations", missing),
+    ("handler member", "handler members", missing_members),
+  ].filter(|(_, _, names)| !names.is_empty()).map(
+    |(one, many, names)| quoted_list(one, many, names),
+  )
+  if !parts.is_empty() {
+    report(
+      problem(
+        def_of(x, def).span,
+        "E4001",
+        "handler `#{name_of(x, def)}` does not implement #{String.join(parts, " or ")}",
+      ),
+    )
+  }
+}
+
+pub fn implemented_twice(span: Option[Span], op: String) -> TyDiag {
+  problem(span, "E4002", "operation `#{op}` is implemented more than once")
+}
+
+## An inner handler implements the effects that its handler member declares, in any order, and its init
+## takes the parameters of the member with the same names and types (E4011).
+fn check_inner_handler(g: Env, def: Int, member: Int, item: HandlerItem) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  (inner_member_ty(g, def, member), item_of(x, member)) match {
+    (Some(f), Some(IMember(m))) -> {
+      name = name_of(x, def)
+      whose = "handler member `#{name_of(x, member)}` of `#{Refs.parent_name(x, member)}`"
+      own = provides(g.sigs, def)
+      f.ret match {
+        TyCap(expected, _) where !own.is_empty()
+          && cap(own, EMPTY_ROW) != cap(expected, EMPTY_ROW) -> {
+          shown = |ts: List[Tag]| String.join(
+            ts.map(|t| show_effects(x, [], Row([RTag(t)]))),
+            " + ",
+          )
+          report(
+            problem(
+              def_of(x, def).span,
+              "E4011",
+              "`#{name}` implements `#{shown(own)}`, but #{whose} is `#{shown(expected)}`",
+            ),
+          )
+        }
+        _ -> ()
+      }
+      names = |ps: List[Param]| ps.map(|p| local_of(x, p.local).name)
+      shown_params = |ns: List[String], tys: List[Ty]| {
+        "(#{String.join(ns.zip(tys).map(|(n, t)| "#{n}: #{show(x, [], t)}"), ", ")})"
+      }
+      expected = shown_params(names(m.sig.params), f.params)
+      wrong = |text: String| report(
+        with_help(problem(def_of(x, def).span, "E4011", text), "write `init#{expected} { ... }`"),
+      )
+      tys = g.sigs.init_params.get(def).map(|p| p.tys).or([])
+      same = tys == f.params && names(item.init_params) == names(m.sig.params)
+      if item.init.is_none() {
+        if !f.params.is_empty() {
+          wrong("`#{name}` has no init, but #{whose} takes `#{expected}`")
+        }
+      } else if !same {
+        found = shown_params(names(item.init_params), tys)
+        wrong("the init of `#{name}` takes `#{found}`, but #{whose} takes `#{expected}`")
+      }
+    }
+    _ -> ()
+  }
+}

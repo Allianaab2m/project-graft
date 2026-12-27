@@ -1,117 +1,48 @@
 ## Splits a source into tokens, keeping trivia. Follows `[lex]` and `[grammar.lex]` of the
 ## specification and the token boundaries of the reference implementation (emela-syntax).
 ##
-## The source is read as an array of code points, and token and diagnostic positions count code
-## points.
+## The source is read as UTF-8, a byte at a time: every character the lexer looks for is ASCII, and
+## the bytes of other characters never look like one.
+import Std.Array
 import Std.Array.{Array}
+import Std.Bytes
+import Std.Bytes.{Bytes}
 import Continuation
-import Source.{slice}
+import Continuation.{Marked}
+import Source.{byte, is_text, slice}
+import Token.{Kind, Tokens}
 import Tree.{Diagnostic}
-import Token.{
-  Kind,
-  Token,
-  Whitespace,
-  Newline,
-  Comment,
-  DocComment,
-  IntLit,
-  FloatLit,
-  StringQuote,
-  TripleQuote,
-  StringText,
-  InterpStart,
-  InterpEnd,
-  LowerName,
-  TypeName,
-  UpperName,
-  Underscore,
-  FnKw,
-  TypeKw,
-  EnumKw,
-  ErrorKw,
-  ConstKw,
-  TraitKw,
-  ImplKw,
-  EffectKw,
-  HandlerKw,
-  LayerKw,
-  ImportKw,
-  PubKw,
-  OpaqueKw,
-  SuspendKw,
-  IfKw,
-  ElseKw,
-  MatchKw,
-  FailKw,
-  EscapeKw,
-  UseKw,
-  WithKw,
-  AssertKw,
-  SelfKw,
-  SelfTypeKw,
-  AsKw,
-  ReservedKw,
-  LParen,
-  RParen,
-  LBrack,
-  RBrack,
-  LBrace,
-  RBrace,
-  Comma,
-  Dot,
-  Dot2,
-  Colon,
-  Eq,
-  ThinArrow,
-  Pipe,
-  PipeGt,
-  Plus,
-  Minus,
-  Star,
-  Slash,
-  Percent,
-  Bang,
-  Eq2,
-  Neq,
-  Lt,
-  LtEq,
-  Gt,
-  GtEq,
-  Amp2,
-  Pipe2,
-  At,
-  ErrorToken,
-}
 
-const TAB = 0x09
-const LF = 0x0A
-const CR = 0x0D
-const SPACE = 0x20
-const BANG = 0x21
-const QUOTE = 0x22
-const HASH = 0x23
-const PERCENT = 0x25
-const AMP = 0x26
-const L_PAREN = 0x28
-const R_PAREN = 0x29
-const STAR = 0x2A
-const PLUS = 0x2B
-const COMMA = 0x2C
-const MINUS = 0x2D
-const DOT = 0x2E
-const SLASH = 0x2F
-const COLON = 0x3A
-const LT = 0x3C
-const EQ = 0x3D
-const GT = 0x3E
-const AT = 0x40
-const L_BRACK = 0x5B
-const BACKSLASH = 0x5C
-const R_BRACK = 0x5D
-const UNDERSCORE = 0x5F
-const L_BRACE = 0x7B
-const PIPE = 0x7C
-const R_BRACE = 0x7D
+const TAB: Int = 0x09
+const LF: Int = 0x0A
+const CR: Int = 0x0D
+const SPACE: Int = 0x20
+const BANG: Int = 0x21
+const QUOTE: Int = 0x22
+const HASH: Int = 0x23
+const PERCENT: Int = 0x25
+const AMP: Int = 0x26
+const L_PAREN: Int = 0x28
+const R_PAREN: Int = 0x29
+const STAR: Int = 0x2A
+const PLUS: Int = 0x2B
+const COMMA: Int = 0x2C
+const MINUS: Int = 0x2D
+const DOT: Int = 0x2E
+const SLASH: Int = 0x2F
+const COLON: Int = 0x3A
+const LT: Int = 0x3C
+const EQ: Int = 0x3D
+const GT: Int = 0x3E
+const QUESTION: Int = 0x3F
+const AT: Int = 0x40
+const L_BRACK: Int = 0x5B
+const BACKSLASH: Int = 0x5C
+const R_BRACK: Int = 0x5D
+const UNDERSCORE: Int = 0x5F
+const L_BRACE: Int = 0x7B
+const PIPE: Int = 0x7C
+const R_BRACE: Int = 0x7D
 
 ## What the lexer is inside. The bottom of the stack is always Code. `open` is where the string
 ## or interpolation starts.
@@ -125,197 +56,277 @@ enum Mode {
   Interp(open: Int, depth: Int)
 }
 
-## The result of one step: the token read (if any), the next position, the modes after it and
-## the diagnostics.
-type Step(tokens: List[Token], next: Int, modes: List[Mode], diagnostics: List[Diagnostic])
-
 ## The tokens of a source and the lexer's diagnostics, sorted by position (keeping the order they
 ## were found in for ties).
-pub type Lexed(tokens: List[Token], diagnostics: List[Diagnostic])
+pub type Lexed(marked: Marked, diagnostics: List[Diagnostic])
 
-pub fn lex(text: String) -> List[Token] {
-  tokens(Array.from_list(text.code_points()))
+pub fn lex(src: Bytes) -> Lexed {
+  lex_with(src, False)
 }
 
-pub fn tokens(src: Array[Int]) -> List[Token] {
-  lex_all(src).tokens
+## `ensures` is whether the experimental feature `ensure` is enabled: `ensure` and `instead` are
+## then reserved words (`[kw.reserved]`).
+pub fn lex_with(src: Bytes, ensures: Bool) -> Lexed {
+  size = Bytes.size(src)
+  # A token has at least one byte. The arrays are filled in place.
+  (tokens, diagnostics) = run(
+    src,
+    ensures,
+    0,
+    [Code],
+    0,
+    Array.repeat(Kind.Eof, size),
+    Array.repeat(size, size + 1),
+    [],
+  )
+  Lexed(
+    marked: Continuation.mark(src, tokens),
+    diagnostics: diagnostics.reverse().sort_by(
+      |a, b| Ord.compare((a.start, a.end), (b.start, b.end)),
+    ),
+  )
 }
 
-pub fn lex_all(src: Array[Int]) -> Lexed {
-  (raw, diagnostics) = run(src, 0, [Code], [], [])
-  marked = Continuation.mark(src, Array.from_list(raw.reverse()))
-  sorted = diagnostics.reverse().sort_by(|a, b| Ord.compare((a.start, a.end), (b.start, b.end)))
-  Lexed(marked, sorted)
+fn ensure_word(src: Bytes, start: Int, end: Int) -> Kind {
+  if is_text(src, start, end, "ensure") {
+    Kind.EnsureKw
+  } else if is_text(src, start, end, "instead") {
+    Kind.InsteadKw
+  } else {
+    Kind.LowerName
+  }
 }
 
-## Tokens and diagnostics newest first.
+fn problem(code: String, start: Int, end: Int, message: String) -> Diagnostic {
+  Diagnostic(code, start, end, message, None)
+}
+
+## Cuts the token at `pos` and goes on. `n` tokens are in `kinds` and `starts`; the diagnostics are newest
+## first.
 fn run(
-  src: Array[Int],
+  src: Bytes,
+  ensures: Bool,
   pos: Int,
   modes: List[Mode],
-  acc: List[Token],
-  diagnostics: List[Diagnostic],
-) -> (List[Token], List[Diagnostic]) {
-  if pos >= src.size() {
-    (acc, unclosed(src.size(), modes, diagnostics))
-  } else {
-    step = modes match {
-      [Str(open), ..]      -> string_step(src, pos, open, modes)
-      [MultiStr(_, _), ..] -> multi_string_step(src, pos, modes)
-      _                    -> code_step(src, pos, modes)
-    }
-    run(
-      src,
-      step.next,
-      step.modes,
-      step.tokens.reverse().append(acc),
-      step.diagnostics.reverse().append(diagnostics),
+  n: Int,
+  kinds: Array[Kind],
+  starts: Array[Int],
+  found: List[Diagnostic],
+) -> (Tokens, List[Diagnostic]) {
+  if pos >= Bytes.size(src) {
+    (
+      Tokens(
+        kinds: Array.slice(kinds, 0, n),
+        starts: Array.slice(Array.set(starts, n, pos), 0, n + 1),
+      ),
+      unclosed(pos, modes, found),
     )
+  } else {
+    modes match {
+      [Str(open), ..outer] where byte(src, pos) == LF || byte(src, pos) == CR -> {
+        # An unterminated string. The newline is read again as code.
+        report = problem("E1001", open, pos, "unterminated string literal")
+        run(src, ensures, pos, outer, n, kinds, starts, [report, ..found])
+      }
+      _ -> {
+        (kind, end, next_modes, more) = modes match {
+          [Str(_), ..outer]                -> string_step(src, pos, modes, outer, found)
+          [MultiStr(open, lines), ..outer] -> multi_string_step(src, pos, open, lines, outer, found)
+          _                                -> code_step(src, ensures, pos, modes, found)
+        }
+        run(
+          src,
+          ensures,
+          end,
+          next_modes,
+          n + 1,
+          Array.set(kinds, n, kind),
+          Array.set(starts, n, pos),
+          more,
+        )
+      }
+    }
+  }
+}
+
+## One step: the kind and the end of the token at `pos`, and the modes and the diagnostics after it.
+fn string_step(
+  src: Bytes,
+  pos: Int,
+  modes: List[Mode],
+  outer: List[Mode],
+  found: List[Diagnostic],
+) -> (Kind, Int, List[Mode], List[Diagnostic]) {
+  c = byte(src, pos)
+  if c == QUOTE {
+    (Kind.StringQuote, pos + 1, outer, found)
+  } else if c == HASH && byte(src, pos + 1) == L_BRACE {
+    (Kind.InterpStart, pos + 2, [Interp(pos, 0), ..modes], found)
+  } else {
+    (end, more) = scan_string_text(src, pos, found)
+    (Kind.StringText, end, modes, more)
+  }
+}
+
+fn code_step(
+  src: Bytes,
+  ensures: Bool,
+  pos: Int,
+  modes: List[Mode],
+  found: List[Diagnostic],
+) -> (Kind, Int, List[Mode], List[Diagnostic]) {
+  (kind, end) = scan_code(src, pos)
+  kind match {
+    Kind.StringQuote             -> (kind, end, [Str(pos), ..modes], found)
+    Kind.TripleQuote -> {
+      next = byte(src, end)
+      more = if next == LF || next == CR {
+        found
+      } else {
+        message = "expected a newline after the opening `\"\"\"`"
+        [problem("E1009", pos, end, message), ..found]
+      }
+      (kind, end, [MultiStr(pos, []), ..modes], more)
+    }
+    Kind.LBrace -> {
+      inside = modes match {
+        [Interp(open, depth), ..rest] -> [Interp(open, depth + 1), ..rest]
+        _                             -> modes
+      }
+      (kind, end, inside, found)
+    }
+    Kind.RBrace -> modes match {
+      [Interp(_, 0), ..rest]        -> (Kind.InterpEnd, end, rest, found)
+      [Interp(open, depth), ..rest] -> (kind, end, [Interp(open, depth - 1), ..rest], found)
+      _                             -> (kind, end, modes, found)
+    }
+    Kind.ErrorToken              -> (kind, end, modes, [error_token(src, pos, end), ..found])
+    Kind.LowerName where ensures -> (ensure_word(src, pos, end), end, modes, found)
+    _                            -> (kind, end, modes, found)
   }
 }
 
 ## Reports what is still open at the end of the input, innermost first.
-fn unclosed(end: Int, modes: List[Mode], diagnostics: List[Diagnostic]) -> List[Diagnostic] {
+fn unclosed(end: Int, modes: List[Mode], found: List[Diagnostic]) -> List[Diagnostic] {
   modes match {
-    [] -> diagnostics
+    [] -> found
     [mode, ..outer] -> {
-      found = mode match {
-        Str(open)         -> [Diagnostic("E0101", open, end, "unterminated string literal")]
-        MultiStr(open, _) -> [Diagnostic("E0101", open, end, "unterminated string literal")]
-        Interp(open, _)   -> [Diagnostic("E0102", open, end, "unterminated interpolation")]
-        Code              -> []
+      more = mode match {
+        Str(open)         -> [problem("E1001", open, end, "unterminated string literal"), ..found]
+        MultiStr(open, _) -> [problem("E1001", open, end, "unterminated string literal"), ..found]
+        Interp(open, _)   -> [problem("E1002", open, end, "unterminated interpolation"), ..found]
+        Code              -> found
       }
-      unclosed(end, outer, found.append(diagnostics))
+      unclosed(end, outer, more)
     }
   }
 }
 
-## The code point at `i`, or -1 past the end.
-fn at(src: Array[Int], i: Int) -> Int {
-  src.get(i) match {
-    Some(c) -> c
-    None    -> -1
-  }
-}
-
-## The first position from `i` whose code point does not satisfy `f`.
-fn skip_while(src: Array[Int], i: Int, f: fn(Int) -> Bool) -> Int {
-  c = at(src, i)
+## The first position from `i` whose byte does not satisfy `f`.
+fn skip_while(src: Bytes, i: Int, f: fn(Int) -> Bool) -> Int {
+  c = byte(src, i)
   if c >= 0 && f(c) { skip_while(src, i + 1, f) } else { i }
 }
 
-fn one(kind: Kind, start: Int, end: Int, modes: List[Mode]) -> Step {
-  Step([Token(kind, start, end)], end, modes, [])
-}
-
-fn with_diagnostics(step: Step, diagnostics: List[Diagnostic]) -> Step {
-  Step(diagnostics: step.diagnostics.append(diagnostics), ..step)
-}
-
-fn pop(modes: List[Mode]) -> List[Mode] {
-  modes.tail()
+## The end of the character that starts at `i`.
+fn char_end(src: Bytes, i: Int) -> Int {
+  skip_while(src, i + 1, |c| c >= 0x80 && c < 0xC0)
 }
 
 # Code
 
-fn code_step(src: Array[Int], pos: Int, modes: List[Mode]) -> Step {
-  (kind, end) = scan_code(src, pos)
-  step = kind match {
-    StringQuote -> one(StringQuote, pos, end, [Str(pos), ..modes])
-    TripleQuote -> one(TripleQuote, pos, end, [MultiStr(pos, []), ..modes])
-    LBrace -> modes match {
-      [Interp(open, depth), ..rest] -> one(LBrace, pos, end, [Interp(open, depth + 1), ..rest])
-      _                             -> one(LBrace, pos, end, modes)
-    }
-    RBrace -> modes match {
-      [Interp(_, 0), ..rest]        -> one(InterpEnd, pos, end, rest)
-      [Interp(open, depth), ..rest] -> one(RBrace, pos, end, [Interp(open, depth - 1), ..rest])
-      _                             -> one(RBrace, pos, end, modes)
-    }
-    _           -> one(kind, pos, end, modes)
-  }
-  bad = if kind == ErrorToken { [error_token(src, pos, end)] } else { [] }
-  next = at(src, end)
-  opening = if kind == TripleQuote && next != LF && next != CR {
-    [Diagnostic("E0109", pos, end, "expected a newline after the opening `\"\"\"`")]
-  } else {
-    []
-  }
-  with_diagnostics(step, bad.append(opening))
-}
-
 ## What an ErrorToken is: a word that is no name, a malformed number, or a character the lexer
 ## does not know.
-fn error_token(src: Array[Int], start: Int, end: Int) -> Diagnostic {
-  c = at(src, start)
+fn error_token(src: Bytes, start: Int, end: Int) -> Diagnostic {
+  c = byte(src, start)
   text = slice(src, start, end)
   if is_word_start(c) {
-    Diagnostic("E0103", start, end, "invalid name `#{text}`: not a lower, type, or upper name")
+    problem("E1003", start, end, "invalid name `#{text}`: not a lower, type, or upper name")
   } else if is_digit(c) {
-    Diagnostic("E0104", start, end, "invalid number literal `#{text}`")
+    problem("E1004", start, end, "invalid number literal `#{text}`")
   } else {
-    Diagnostic("E0105", start, end, "unrecognized character `#{text}`")
+    problem("E1005", start, end, "unrecognized character `#{shown(text)}`")
   }
 }
 
-fn scan_code(src: Array[Int], pos: Int) -> (Kind, Int) {
-  c = at(src, pos)
-  next = at(src, pos + 1)
+## A character as diagnostics show it: escaped if it would not be seen.
+fn shown(text: String) -> String {
+  text match {
+    "\\"    -> "\\\\"
+    "\""    -> "\\\""
+    "'"     -> "\\'"
+    "\r"    -> "\\r"
+    "\t"    -> "\\t"
+    "\u{0}" -> "\\0"
+    _       -> text
+  }
+}
+
+fn scan_code(src: Bytes, pos: Int) -> (Kind, Int) {
+  c = byte(src, pos)
+  next = byte(src, pos + 1)
   if is_blank(c) {
-    (Whitespace, skip_while(src, pos + 1, is_blank))
+    (Kind.Whitespace, skip_while(src, pos + 1, is_blank))
   } else if c == LF {
-    (Newline, pos + 1)
+    (Kind.Newline, pos + 1)
   } else if c == CR {
-    if next == LF { (Newline, pos + 2) } else { (ErrorToken, pos + 1) }
+    if next == LF { (Kind.Newline, pos + 2) } else { (Kind.ErrorToken, pos + 1) }
   } else if c == HASH {
-    kind = if next == HASH { DocComment } else { Comment }
+    kind = if next == HASH { Kind.DocComment } else { Kind.Comment }
     (kind, skip_while(src, pos + 1, |d| d != LF && d != CR))
   } else if is_word_start(c) {
     end = skip_while(src, pos + 1, is_word)
-    (classify_word(slice(src, pos, end)), end)
+    (classify_word(src, pos, end), end)
   } else if is_digit(c) {
     scan_number(src, pos)
   } else if c == QUOTE {
-    if next == QUOTE && at(src, pos + 2) == QUOTE {
-      (TripleQuote, pos + 3)
+    if next == QUOTE && byte(src, pos + 2) == QUOTE {
+      (Kind.TripleQuote, pos + 3)
     } else {
-      (StringQuote, pos + 1)
+      (Kind.StringQuote, pos + 1)
     }
   } else {
     scan_punct(src, pos, c, next)
   }
 }
 
-fn scan_punct(src: Array[Int], pos: Int, c: Int, next: Int) -> (Kind, Int) {
+fn scan_punct(src: Bytes, pos: Int, c: Int, next: Int) -> (Kind, Int) {
   single = |kind| (kind, pos + 1)
   double = |kind| (kind, pos + 2)
   c match {
-    L_PAREN -> single(LParen)
-    R_PAREN -> single(RParen)
-    L_BRACK -> single(LBrack)
-    R_BRACK -> single(RBrack)
-    L_BRACE -> single(LBrace)
-    R_BRACE -> single(RBrace)
-    COMMA   -> single(Comma)
-    COLON   -> single(Colon)
-    PLUS    -> single(Plus)
-    STAR    -> single(Star)
-    SLASH   -> single(Slash)
-    PERCENT -> single(Percent)
-    AT      -> single(At)
-    DOT     -> if next == DOT { double(Dot2) } else { single(Dot) }
-    EQ      -> if next == EQ { double(Eq2) } else { single(Eq) }
-    MINUS   -> if next == GT { double(ThinArrow) } else { single(Minus) }
-    BANG    -> if next == EQ { double(Neq) } else { single(Bang) }
-    GT      -> if next == EQ { double(GtEq) } else { single(Gt) }
-    LT      -> if next == EQ { double(LtEq) } else { single(Lt) }
-    PIPE -> next match {
-      GT   -> double(PipeGt)
-      PIPE -> double(Pipe2)
-      _    -> single(Pipe)
+    L_PAREN  -> single(Kind.LParen)
+    R_PAREN  -> single(Kind.RParen)
+    L_BRACK  -> single(Kind.LBrack)
+    R_BRACK  -> single(Kind.RBrack)
+    L_BRACE  -> single(Kind.LBrace)
+    R_BRACE  -> single(Kind.RBrace)
+    COMMA    -> single(Kind.Comma)
+    COLON    -> single(Kind.Colon)
+    PLUS     -> single(Kind.Plus)
+    STAR     -> single(Kind.Star)
+    SLASH    -> single(Kind.Slash)
+    PERCENT  -> single(Kind.Percent)
+    AT       -> single(Kind.At)
+    QUESTION -> single(Kind.Question)
+    DOT      -> if next == DOT { double(Kind.Dot2) } else { single(Kind.Dot) }
+    EQ       -> if next == EQ { double(Kind.Eq2) } else { single(Kind.Eq) }
+    MINUS    -> if next == GT { double(Kind.ThinArrow) } else { single(Kind.Minus) }
+    BANG     -> if next == EQ { double(Kind.Neq) } else { single(Kind.Bang) }
+    GT       -> if next == EQ { double(Kind.GtEq) } else { single(Kind.Gt) }
+    LT -> if next == EQ {
+      double(Kind.LtEq)
+    } else if next == MINUS {
+      double(Kind.LeftArrow)
+    } else {
+      single(Kind.Lt)
     }
-    AMP     -> if next == AMP { double(Amp2) } else { single(ErrorToken) }
-    _       -> single(ErrorToken)
+    PIPE -> next match {
+      GT   -> double(Kind.PipeGt)
+      PIPE -> double(Kind.Pipe2)
+      _    -> single(Kind.Pipe)
+    }
+    AMP      -> if next == AMP { double(Kind.Amp2) } else { single(Kind.ErrorToken) }
+    _        -> (Kind.ErrorToken, char_end(src, pos))
   }
 }
 
@@ -326,32 +337,32 @@ fn scan_punct(src: Array[Int], pos: Int, c: Int, next: Int) -> (Kind, Int) {
 ## - a float `[0-9][0-9_]*.[0-9][0-9_]*`, with an optional exponent
 ## - a malformed chunk: a number followed directly by letters (`1e9` `3px` `0XFF`), or a hex or
 ##   binary fraction (`0x1.5`)
-fn scan_number(src: Array[Int], pos: Int) -> (Kind, Int) {
+fn scan_number(src: Bytes, pos: Int) -> (Kind, Int) {
   int_end = skip_while(src, pos + 1, is_digit_)
-  first = at(src, pos)
-  prefix = at(src, pos + 1)
-  radix_end = if first == 0x30 && prefix == 0x78 && is_hex(at(src, pos + 2)) {
+  first = byte(src, pos)
+  prefix = byte(src, pos + 1)
+  radix_end = if first == 0x30 && prefix == 0x78 && is_hex(byte(src, pos + 2)) {
     skip_while(src, pos + 3, |c| is_hex(c) || c == UNDERSCORE)
-  } else if first == 0x30 && prefix == 0x62 && is_bin(at(src, pos + 2)) {
+  } else if first == 0x30 && prefix == 0x62 && is_bin(byte(src, pos + 2)) {
     skip_while(src, pos + 3, |c| is_bin(c) || c == UNDERSCORE)
   } else {
     -1
   }
-  fraction_end = if at(src, int_end) == DOT && is_digit(at(src, int_end + 1)) {
+  fraction_end = if byte(src, int_end) == DOT && is_digit(byte(src, int_end + 1)) {
     skip_while(src, int_end + 2, is_digit_)
   } else {
     -1
   }
   float_end = if fraction_end < 0 { -1 } else { exponent_end(src, fraction_end) }
   # A number followed by letters, with or without a fraction.
-  letters_after = |i| if i >= 0 && is_letter(at(src, i)) {
+  letters_after = |i| if i >= 0 && is_letter(byte(src, i)) {
     skip_while(src, i + 1, is_word)
   } else {
     -1
   }
   bad_fraction = if first == 0x30 && (prefix == 0x78 || prefix == 0x62) {
     j = skip_while(src, pos + 2, is_word)
-    if at(src, j) == DOT && is_digit(at(src, j + 1)) {
+    if byte(src, j) == DOT && is_digit(byte(src, j + 1)) {
       skip_while(src, j + 2, is_word)
     } else {
       -1
@@ -362,172 +373,248 @@ fn scan_number(src: Array[Int], pos: Int) -> (Kind, Int) {
   good = Int.max(int_end, radix_end)
   bad = Int.max(Int.max(letters_after(int_end), letters_after(fraction_end)), bad_fraction)
   if bad > Int.max(good, float_end) {
-    (ErrorToken, bad)
+    (Kind.ErrorToken, bad)
   } else if float_end > good {
-    (FloatLit, float_end)
+    (Kind.FloatLit, float_end)
   } else {
-    (IntLit, good)
+    (Kind.IntLit, good)
   }
 }
 
 ## The end of a float that may have an exponent after `end`. An exponent without digits is not
 ## part of it.
-fn exponent_end(src: Array[Int], end: Int) -> Int {
-  e = at(src, end)
+fn exponent_end(src: Bytes, end: Int) -> Int {
+  e = byte(src, end)
   if e == 0x65 || e == 0x45 {
-    sign = at(src, end + 1)
+    sign = byte(src, end + 1)
     digits = if sign == PLUS || sign == MINUS { end + 2 } else { end + 1 }
-    if is_digit(at(src, digits)) { skip_while(src, digits + 1, is_digit_) } else { end }
+    if is_digit(byte(src, digits)) { skip_while(src, digits + 1, is_digit_) } else { end }
   } else {
     end
   }
 }
 
-## Classifies a word cut as `[A-Za-z_][A-Za-z0-9_]*` (`[lex.name]`, `[kw]`).
-fn classify_word(word: String) -> Kind {
-  word match {
-    "fn"      -> FnKw
-    "type"    -> TypeKw
-    "enum"    -> EnumKw
-    "error"   -> ErrorKw
-    "const"   -> ConstKw
-    "trait"   -> TraitKw
-    "impl"    -> ImplKw
-    "effect"  -> EffectKw
-    "handler" -> HandlerKw
-    "layer"   -> LayerKw
-    "import"  -> ImportKw
-    "pub"     -> PubKw
-    "opaque"  -> OpaqueKw
-    "suspend" -> SuspendKw
-    "if"      -> IfKw
-    "else"    -> ElseKw
-    "match"   -> MatchKw
-    "fail"    -> FailKw
-    "escape"  -> EscapeKw
-    "use"     -> UseKw
-    "with"    -> WithKw
-    "assert"  -> AssertKw
-    "self"    -> SelfKw
-    "Self"    -> SelfTypeKw
-    "as"      -> AsKw
-    "var"     -> ReservedKw
-    "return"  -> ReservedKw
-    "while"   -> ReservedKw
-    "loop"    -> ReservedKw
-    "let"     -> ReservedKw
-    "mut"     -> ReservedKw
-    "in"      -> ReservedKw
-    "where"   -> ReservedKw
-    "do"      -> ReservedKw
-    "try"     -> ReservedKw
-    "catch"   -> ReservedKw
-    "throw"   -> ReservedKw
-    "async"   -> ReservedKw
-    "yield"   -> ReservedKw
-    "defer"   -> ReservedKw
-    "macro"   -> ReservedKw
-    "mod"     -> ReservedKw
-    "_"       -> Underscore
-    _         -> classify_name(word.code_points())
+## Classifies the word at `start` (`[lex.name]`, `[kw]`). Only a word of the shape of a reserved word
+## (2 to 7 lower case letters) is compared with them.
+fn classify_word(src: Bytes, start: Int, end: Int) -> Kind {
+  c = byte(src, start)
+  if is_lower(c) {
+    size = end - start
+    if size >= 2 && size <= 7 && skip_while(src, start, is_lower) == end {
+      classify_lower(src, start, end)
+    } else {
+      Kind.LowerName
+    }
+  } else if c == UNDERSCORE {
+    if end == start + 1 { Kind.Underscore } else { Kind.LowerName }
+  } else if skip_while(src, start, |d| is_upper(d) || is_digit(d) || d == UNDERSCORE) == end {
+    Kind.UpperName
+  } else if skip_while(src, start, |d| is_letter(d) || is_digit(d)) == end {
+    if slice(src, start, end) == "Self" { Kind.SelfTypeKw } else { Kind.TypeName }
+  } else {
+    Kind.ErrorToken
   }
 }
 
-fn classify_name(cs: List[Int]) -> Kind {
-  cs match {
-    [c, ..] if is_lower(c) || c == UNDERSCORE -> LowerName
-    [c, ..] if is_upper(c) -> {
-      if cs.all(|d| is_upper(d) || is_digit(d) || d == UNDERSCORE) {
-        UpperName
-      } else if cs.all(|d| is_letter(d) || is_digit(d)) {
-        TypeName
-      } else {
-        ErrorToken
-      }
+## The reserved words by their first letter, so that a name is compared with few of them.
+fn classify_lower(src: Bytes, start: Int, end: Int) -> Kind {
+  is = |word: String| is_text(src, start, end, word)
+  byte(src, start) match {
+    # a
+    0x61 -> if is("assert") {
+      Kind.AssertKw
+    } else if is("as") {
+      Kind.AsKw
+    } else if is("async") {
+      Kind.ReservedKw
+    } else {
+      Kind.LowerName
     }
-    _                                         -> ErrorToken
+    # b
+    0x62 -> if is("break") { Kind.BreakKw } else { Kind.LowerName }
+    # c
+    0x63 -> if is("const") {
+      Kind.ConstKw
+    } else if is("catch") {
+      Kind.ReservedKw
+    } else {
+      Kind.LowerName
+    }
+    # d
+    0x64 -> if is("do") {
+      Kind.ReservedKw
+    } else if is("defer") {
+      Kind.ReservedKw
+    } else {
+      Kind.LowerName
+    }
+    # e
+    0x65 -> if is("enum") {
+      Kind.EnumKw
+    } else if is("error") {
+      Kind.ErrorKw
+    } else if is("effect") {
+      Kind.EffectKw
+    } else if is("else") {
+      Kind.ElseKw
+    } else if is("escape") {
+      Kind.EscapeKw
+    } else {
+      Kind.LowerName
+    }
+    # f
+    0x66 -> if is("fn") {
+      Kind.FnKw
+    } else if is("fail") {
+      Kind.FailKw
+    } else if is("for") {
+      Kind.ForKw
+    } else {
+      Kind.LowerName
+    }
+    # h
+    0x68 -> if is("handler") { Kind.HandlerKw } else { Kind.LowerName }
+    # i
+    0x69 -> if is("impl") {
+      Kind.ImplKw
+    } else if is("import") {
+      Kind.ImportKw
+    } else if is("if") {
+      Kind.IfKw
+    } else if is("in") {
+      Kind.ReservedKw
+    } else {
+      Kind.LowerName
+    }
+    # l
+    0x6C -> if is("layer") {
+      Kind.LayerKw
+    } else if is("loop") {
+      Kind.LoopKw
+    } else if is("let") {
+      Kind.ReservedKw
+    } else {
+      Kind.LowerName
+    }
+    # m
+    0x6D -> if is("match") {
+      Kind.MatchKw
+    } else if is("mut") {
+      Kind.ReservedKw
+    } else if is("macro") {
+      Kind.ReservedKw
+    } else if is("mod") {
+      Kind.ReservedKw
+    } else {
+      Kind.LowerName
+    }
+    # o
+    0x6F -> if is("opaque") { Kind.OpaqueKw } else { Kind.LowerName }
+    # p
+    0x70 -> if is("pub") { Kind.PubKw } else { Kind.LowerName }
+    # r
+    0x72 -> if is("return") { Kind.ReservedKw } else { Kind.LowerName }
+    # s
+    0x73 -> if is("suspend") {
+      Kind.SuspendKw
+    } else if is("self") {
+      Kind.SelfKw
+    } else {
+      Kind.LowerName
+    }
+    # t
+    0x74 -> if is("type") {
+      Kind.TypeKw
+    } else if is("trait") {
+      Kind.TraitKw
+    } else if is("try") {
+      Kind.ReservedKw
+    } else if is("throw") {
+      Kind.ReservedKw
+    } else {
+      Kind.LowerName
+    }
+    # u
+    0x75 -> if is("use") { Kind.UseKw } else { Kind.LowerName }
+    # v
+    0x76 -> if is("var") { Kind.ReservedKw } else { Kind.LowerName }
+    # w
+    0x77 -> if is("where") {
+      Kind.WhereKw
+    } else if is("with") {
+      Kind.WithKw
+    } else if is("while") {
+      Kind.ReservedKw
+    } else {
+      Kind.LowerName
+    }
+    _    -> Kind.LowerName
   }
 }
 
 # Strings
 
-fn string_step(src: Array[Int], pos: Int, open: Int, modes: List[Mode]) -> Step {
-  c = at(src, pos)
-  if c == QUOTE {
-    one(StringQuote, pos, pos + 1, pop(modes))
-  } else if c == HASH && at(src, pos + 1) == L_BRACE {
-    one(InterpStart, pos, pos + 2, [Interp(pos, 0), ..modes])
-  } else if c == LF || c == CR {
-    # An unterminated string. The newline is read again as code.
-    Step([], pos, pop(modes), [Diagnostic("E0101", open, pos, "unterminated string literal")])
-  } else {
-    (end, diagnostics) = scan_string_text(src, pos, [])
-    with_diagnostics(one(StringText, pos, end, modes), diagnostics)
-  }
-}
-
 ## Stops before the closing `"`, an interpolation `#{`, a newline, or the end of the input. Also
-## returns the diagnostics of the escapes.
-fn scan_string_text(src: Array[Int], i: Int, found: List[Diagnostic]) -> (Int, List[Diagnostic]) {
-  c = at(src, i)
+## adds the diagnostics of the escapes to `found`.
+fn scan_string_text(src: Bytes, i: Int, found: List[Diagnostic]) -> (Int, List[Diagnostic]) {
+  c = byte(src, i)
   if c < 0 || c == QUOTE || c == LF || c == CR {
     (i, found)
-  } else if c == HASH && at(src, i + 1) == L_BRACE {
+  } else if c == HASH && byte(src, i + 1) == L_BRACE {
     (i, found)
   } else if c == BACKSLASH {
     (next, diagnostics) = read_escape(src, i)
     next match {
-      Some(n) -> scan_string_text(src, n, found.append(diagnostics))
-      None    -> (i + 1, found.append(diagnostics))
+      Some(n) -> scan_string_text(src, n, diagnostics.append(found))
+      None    -> (i + 1, diagnostics.append(found))
     }
   } else {
     scan_string_text(src, i + 1, found)
   }
 }
 
-fn multi_string_step(src: Array[Int], pos: Int, modes: List[Mode]) -> Step {
-  lines = modes match {
-    [MultiStr(_, ls), ..] -> ls
-    _                     -> []
-  }
-  closing = if at(src, pos - 1) == LF { closing_indent(src, pos) } else { None }
+## `string_step` inside a multiline string.
+fn multi_string_step(
+  src: Bytes,
+  pos: Int,
+  open: Int,
+  lines: List[Int],
+  outer: List[Mode],
+  found: List[Diagnostic],
+) -> (Kind, Int, List[Mode], List[Diagnostic]) {
+  closing = if byte(src, pos - 1) == LF { closing_indent(src, pos) } else { None }
   closing match {
     Some(indent) -> {
-      step = one(TripleQuote, pos, pos + indent + 3, pop(modes))
-      with_diagnostics(step, under_indented(src, lines.reverse(), pos, indent))
+      end = pos + indent + 3
+      more = under_indented(src, lines, pos, indent).append(found)
+      (Kind.TripleQuote, end, outer, more)
     }
-    None -> {
-      if is_triple_quote(src, pos) {
-        step = one(TripleQuote, pos, pos + 3, pop(modes))
-        message = "the closing `\"\"\"` must be on its own line"
-        with_diagnostics(step, [Diagnostic("E0109", pos, pos + 3, message)])
-      } else if at(src, pos) == HASH && at(src, pos + 1) == L_BRACE {
-        one(InterpStart, pos, pos + 2, [Interp(pos, 0), ..modes])
-      } else {
-        (end, new_lines, diagnostics) = scan_multiline_text(src, pos, [], [])
-        more = modes match {
-          [MultiStr(open, ls), ..rest] -> [MultiStr(open, new_lines.append(ls)), ..rest]
-          _                            -> modes
-        }
-        with_diagnostics(one(StringText, pos, end, more), diagnostics)
-      }
+    None -> if is_triple_quote(src, pos) {
+      report = problem("E1009", pos, pos + 3, "the closing `\"\"\"` must be on its own line")
+      (Kind.TripleQuote, pos + 3, outer, [report, ..found])
+    } else if byte(src, pos) == HASH && byte(src, pos + 1) == L_BRACE {
+      modes = [Interp(pos, 0), MultiStr(open, lines), ..outer]
+      (Kind.InterpStart, pos + 2, modes, found)
+    } else {
+      (end, all_lines, more) = scan_multiline_text(src, pos, lines, found)
+      (Kind.StringText, end, [MultiStr(open, all_lines), ..outer], more)
     }
   }
 }
 
 ## The lines of a multiline string indented less than its closing line, whose indentation is the
-## `indent` code points from `close`. Lines of only whitespace are not counted.
-fn under_indented(src: Array[Int], lines: List[Int], close: Int, indent: Int) -> List[Diagnostic] {
-  prefix = src.slice(close, close + indent)
+## `indent` bytes from `close`. Lines of only whitespace are not counted.
+fn under_indented(src: Bytes, lines: List[Int], close: Int, indent: Int) -> List[Diagnostic] {
+  prefix = slice(src, close, close + indent)
   lines.filter_map(|start| {
     line_end = skip_while(src, start, |c| c != LF)
-    ws = skip_while(src, start, is_blank) - start
+    ws = skip_while(src, start, is_blank)
     blank = skip_while(src, start, |c| is_blank(c) || c == CR) == line_end
-    if start == close || blank || src.slice(start, start + indent) == prefix {
+    if start == close || blank || is_text(src, start, start + indent, prefix) {
       None
     } else {
       message = "this line is indented less than the closing `\"\"\"`"
-      Some(Diagnostic("E0109", start, start + ws + 1, message))
+      Some(problem("E1009", start, char_end(src, ws), message))
     }
   })
 }
@@ -536,15 +623,15 @@ fn under_indented(src: Array[Int], lines: List[Int], close: Int, indent: Int) ->
 ## returns the start of each line begun inside the body (newest first) and the diagnostics of the
 ## escapes.
 fn scan_multiline_text(
-  src: Array[Int],
+  src: Bytes,
   i: Int,
   lines: List[Int],
   found: List[Diagnostic],
 ) -> (Int, List[Int], List[Diagnostic]) {
-  c = at(src, i)
+  c = byte(src, i)
   if c < 0 || is_triple_quote(src, i) {
     (i, lines, found)
-  } else if c == HASH && at(src, i + 1) == L_BRACE {
+  } else if c == HASH && byte(src, i + 1) == L_BRACE {
     (i, lines, found)
   } else if c == LF {
     closing_indent(src, i + 1) match {
@@ -554,60 +641,62 @@ fn scan_multiline_text(
   } else if c == BACKSLASH {
     # A `\` before a newline does not end the body.
     (next, diagnostics) = read_escape(src, i)
-    scan_multiline_text(src, next.or(i + 1), lines, found.append(diagnostics))
+    scan_multiline_text(src, next.or(i + 1), lines, diagnostics.append(found))
   } else {
     scan_multiline_text(src, i + 1, lines, found)
   }
 }
 
 ## If the line from `i` holds only whitespace and `"""`, the width of the whitespace.
-fn closing_indent(src: Array[Int], i: Int) -> Option[Int] {
+fn closing_indent(src: Bytes, i: Int) -> Option[Int] {
   j = skip_while(src, i, is_blank)
   if is_triple_quote(src, j) { Some(j - i) } else { None }
 }
 
-fn is_triple_quote(src: Array[Int], i: Int) -> Bool {
-  at(src, i) == QUOTE && at(src, i + 1) == QUOTE && at(src, i + 2) == QUOTE
+fn is_triple_quote(src: Bytes, i: Int) -> Bool {
+  byte(src, i) == QUOTE && byte(src, i + 1) == QUOTE && byte(src, i + 2) == QUOTE
 }
 
 ## The end of the escape whose `\` is at `i`, and its diagnostics. The end is None if nothing
 ## follows the `\` on its line (the `\` stays in the body). Accepts `\" \\ \n \t \r \#` and
 ## `\u{...}`; any other escape gets a diagnostic over `\` and the next character.
-fn read_escape(src: Array[Int], i: Int) -> (Option[Int], List[Diagnostic]) {
-  c = at(src, i + 1)
+fn read_escape(src: Bytes, i: Int) -> (Option[Int], List[Diagnostic]) {
+  c = byte(src, i + 1)
   if c < 0 || c == LF || c == CR {
-    (None, [Diagnostic("E0106", i, i + 1, "missing character after `\\`")])
+    (None, [problem("E1006", i, i + 1, "missing character after `\\`")])
   } else if c == QUOTE || c == BACKSLASH || c == 0x6E || c == 0x74 || c == 0x72 || c == HASH {
     (Some(i + 2), [])
   } else if c == 0x75 {
     (end, diagnostics) = unicode_escape(src, i)
     (Some(end), diagnostics)
   } else {
-    message = "unknown escape sequence `\\#{slice(src, i + 1, i + 2)}`"
-    (Some(i + 2), [Diagnostic("E0107", i, i + 2, message)])
+    end = char_end(src, i + 1)
+    message = "unknown escape sequence `\\#{shown(slice(src, i + 1, end))}`"
+    (Some(end), [problem("E1007", i, end, message)])
   }
 }
 
-## A `\u{...}` ends after `}`; a malformed one at the last character read. Reports E0108 if it is
+## A `\u{...}` ends after `}`; a malformed one at the last character read. Reports E1008 if it is
 ## malformed or its value is a surrogate or above 10FFFF.
-fn unicode_escape(src: Array[Int], i: Int) -> (Int, List[Diagnostic]) {
+fn unicode_escape(src: Bytes, i: Int) -> (Int, List[Diagnostic]) {
   after_u = i + 2
-  report = |end, message| (end, [Diagnostic("E0108", i, end, message)])
-  if at(src, after_u) != L_BRACE {
+  report = |end, message| (end, [problem("E1008", i, end, message)])
+  if byte(src, after_u) != L_BRACE {
     report(after_u, "expected `{` after `\\u`")
   } else {
     digits_end = skip_while(src, after_u + 1, is_hex)
     count = digits_end - after_u - 1
-    if at(src, digits_end) != R_BRACE {
+    if byte(src, digits_end) != R_BRACE {
       report(digits_end, "unterminated unicode escape: expected `}`")
     } else if count < 1 || count > 6 {
       report(digits_end + 1, "a unicode escape needs 1 to 6 hex digits")
     } else {
-      value = src.slice(after_u + 1, digits_end).fold(0, |v, d| v * 16 + hex_value(d))
+      value = List.range(after_u + 1, digits_end).fold(0, |v, k| v * 16 + hex_value(byte(src, k)))
+      digits = slice(src, after_u + 1, digits_end)
       if value >= 0xD800 && value <= 0xDFFF {
-        report(digits_end + 1, "a surrogate is not a Unicode scalar value")
+        report(digits_end + 1, "`\\u{#{digits}}` is a surrogate, not a Unicode scalar value")
       } else if value > 0x10FFFF {
-        report(digits_end + 1, "out of range: the maximum is `\\u{10FFFF}`")
+        report(digits_end + 1, "`\\u{#{digits}}` is out of range: the maximum is `\\u{10FFFF}`")
       } else {
         (digits_end + 1, [])
       }

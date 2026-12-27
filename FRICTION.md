@@ -11,6 +11,8 @@ Graft を書いていて、言語・std・ツール・Brix が邪魔をした箇
 
 本体へ出すのは、Graft 以外のプログラムでも困ると言えるものだけ．
 
+L1 から P3 までは emela 0.28 で書いた記録．診断の番号も当時のもの．0.29 以降で解決したものには、その旨を書き足してある．
+
 ## 言語
 
 ### L1. enum のバリアントをまとめて import できない
@@ -34,6 +36,8 @@ import Token.{
 本来の形: `Kind.Whitespace` と型名で修飾して書く．または `import Token.Kind.{..}` でバリアントだけまとめて入れる．
 
 行き先: proposal．構文木のノード種別や診断コードのように、バリアントの多い enum を複数のモジュールで使うプログラムなら同じ問題が起きる．
+
+その後: 解決．`Kind.Whitespace` と書けるようになり、列挙はなくなった．
 
 ### L2. 文字のリテラルがない
 
@@ -223,6 +227,20 @@ M4 の Core IR でも同じことが続いた: `EnumDef(error: Bool)` → `is_er
 
 行き先: 診断は本体 issue．文脈依存のキーワードは proposal．
 
+### L13. 記録の中の表を更新すると、表がコピーされる
+
+やりたかったこと: `State` に置いた記録の中の `Array` を 1 要素だけ書き換える．
+
+```emel
+state.set(Program(exprs: p.exprs.set(id, e), ..p))
+```
+
+起きたこと: `p` が表をまだ持っているので、native の参照カウントが 2 になり、書き換えのたびに配列がコピーされる．記録を分解するか、先に空の値を `state.set` で置いてから更新すると、その場で書き換わる（`Infer.upd_vars`、`Names.update_program`）．
+
+本来の形: `..p` が `p` の最後の使用なら、置き換えるフィールドを先に取り出したものとして扱う．
+
+行き先: 本体 issue（native の最適化）を検討．大きな状態を `State` で持つプログラムなら同じ遅さに当たる．
+
 ## std
 
 ### S1. String を位置で読めない
@@ -247,6 +265,8 @@ pub fn slice(src: Array[Int], start: Int, end: Int) -> String {
 本来の形: `String.from_code_points(List[Int]) -> String`．または位置をバイトかコードポイントで指定する `String.slice`．
 
 行き先: 本体 issue（std への追加）．パーサーやテンプレート処理など、文字列を走査するプログラム全般で必要になる．
+
+その後: 解決．`Bytes.encode_utf8` で `Bytes` にして、位置で読む．字句解析と構文木の位置はすべてバイトになった．
 
 ### S2. Option に filter がない
 
@@ -364,6 +384,14 @@ error: internal error: cannot format this file: the output has a syntax error: e
 
 行き先: proposal を検討．
 
+### T6. `dbg` に Task を渡すと、JS で `undefined`、native と wasm で内部エラーになる
+
+起きたこと: b002db8 で `dbg(tasks.start(|| 1))` を動かすと、JS は `undefined` を出す．native と wasm は `fn show$Rootstock.Scheduler.Owner: a value of type cell Bool cannot be shown` でビルドが止まる．自分で書いた `@external type` の値も JS では `undefined` になる．
+
+本来の形: `<external Task>`（`[trait.builtin]`）．仕様の変更履歴には直すと書いてある．本体の `run.rs` の `dbg_hides_the_values_of_the_runtime` は `undefined` を期待値にしている．
+
+行き先: 本体 issue（未提出）．Graft は仕様に合わせ、`scripts/known-differences.txt` に載せた．
+
 ## Brix
 
 ### B1. 文字列の生成器と「候補から選ぶ」生成器がない
@@ -424,3 +452,9 @@ lexer にも `<-` を1トークンにする処理が残っていた．corpus に
 本体への材料: 仕様 6 章の冒頭は「呼び出しの形は `name(arguments)` の1つだけ」と書いている．メソッド呼び出しは 4.6 と 5.3 の箇条書きと `[type.rules]` にしか出てこない．6 章（関数と式）の冒頭に `x.f(...)` の形も書いてあれば、最初に読む章で気づけた．
 
 行き先: 本体 issue（仕様の記述）を検討．
+
+### P4. 比較スクリプトが、比べていないのに「一致」と数えていた
+
+起きたこと: 本体のテストと Markdown から取り出したコードを `target/compare/` に書いて検査していた．そこは Graft 自身のプロジェクトの中なので、両方が E2006（`src` の外のファイル）だけを返し、中身を見ないまま一致になった．乱数で壊した入力の比較がほぼ全件ずれて気づいた（`graft diag` はプロジェクトを見ないので、片方だけ E2006 になった）．
+
+対応: 入力を一時ディレクトリに書き、その上に `Pome.toml` があれば止まるようにした．比べ直すと 3,097 件中 4 件に本物の差があり、直した．

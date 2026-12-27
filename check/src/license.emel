@@ -1,0 +1,98 @@
+## `[pome].license`: the syntax of an SPDX license expression (`[pome.manifest]`, SPDX specification 2.3
+## annex D). Identifiers are not looked up in the SPDX License List.
+##
+## ```text
+## expression = and { "OR" and }
+## and        = term { "AND" term }
+## term       = "(" expression ")" | simple [ "WITH" idstring ]
+## simple     = idstring [ "+" ] | [ "DocumentRef-" idstring ":" ] "LicenseRef-" idstring
+## ```
+
+const OPERATORS = ["AND", "OR", "WITH"]
+
+## Whether `text` is an SPDX license expression.
+pub fn is_expression(text: String) -> Bool {
+  spaced = String.join(String.join(text.split("("), " ( ").split(")"), " ) ")
+  words = String.join(String.join(spaced.split("\t"), " ").split("\n"), " ").split(" ").filter(
+    |w| w != "",
+  )
+  expression(words) == Some([])
+}
+
+# Each reads a part from the start of `words` and gives the rest, or None if it is not there.
+
+fn expression(words: List[String]) -> Option[List[String]] {
+  and_list(words).and_then(
+    |rest| rest match {
+      ["OR", ..more] -> expression(more)
+      _              -> Some(rest)
+    },
+  )
+}
+
+fn and_list(words: List[String]) -> Option[List[String]] {
+  term(words).and_then(
+    |rest| rest match {
+      ["AND", ..more] -> and_list(more)
+      _               -> Some(rest)
+    },
+  )
+}
+
+fn term(words: List[String]) -> Option[List[String]] {
+  words match {
+    ["(", ..rest] -> expression(rest).and_then(
+      |after| after match {
+        [")", ..more] -> Some(more)
+        _             -> None
+      },
+    )
+    [word, "WITH", exception, ..rest] where is_simple(word) && is_id(exception) -> Some(rest)
+    [_, "WITH", ..]                                                             -> None
+    [word, ..rest] where is_simple(word)                                        -> Some(rest)
+    _                                                                           -> None
+  }
+}
+
+fn is_simple(word: String) -> Bool {
+  if ["LicenseRef-", "DocumentRef-"].any(|p| word.starts_with(p)) {
+    is_reference(word)
+  } else {
+    is_id(if word.ends_with("+") { without_last(word) } else { word })
+  }
+}
+
+fn is_reference(word: String) -> Bool {
+  word.split(":") match {
+    [license] -> has_id_after("LicenseRef-", license)
+    [document, license] -> has_id_after("DocumentRef-", document)
+      && has_id_after("LicenseRef-", license)
+    _         -> False
+  }
+}
+
+fn has_id_after(prefix: String, word: String) -> Bool {
+  word.starts_with(prefix) && is_id_text(String.join(word.split(prefix).drop(1), prefix))
+}
+
+fn is_id(word: String) -> Bool {
+  !OPERATORS.any(|o| o == word) && is_id_text(word)
+}
+
+fn is_id_text(word: String) -> Bool {
+  word != ""
+    && word.code_points().all(|c| {
+      (
+        (c >= 0x61 && c <= 0x7A)
+          || (c >= 0x41 && c <= 0x5A)
+          || (c >= 0x30 && c <= 0x39)
+          || c == 0x2D
+          || c == 0x2E
+      )
+    })
+}
+
+fn without_last(word: String) -> String {
+  cs = word.code_points()
+  String.concat(cs.take(cs.length() - 1).filter_map(String.from_code_point))
+}

@@ -1,485 +1,396 @@
-## Inference of fn and const bodies: assigns types to expressions and patterns. Follows `body.rs`
-## and `body/methods.rs` of the reference type checker.
+## Inferring the types of expressions. Follows `body.rs` and
+## `body/{args,calls,handlers,lambdas,members,operators,with}.rs` of the reference type checker.
 ##
-## A group of mutually referring definitions (`Groups`) is inferred together, bottom-up per
-## expression. On a type mismatch a diagnostic is reported at the expression and inference goes on.
-## Definitions without a declared type (fns without a return type or `uses` clause, consts without
-## a type) are monomorphic within the group and generalized once it is inferred.
-##
-## Once the group is inferred, the error and effect sets of its bodies are computed and solved
-## (`Sets`). Where something unported would decide a type, the type is `TyError`, which unifies
-## with anything, so no diagnostic is made up.
-import Std.Map.{Map}
+## Everything that infers an expression is in this module, since those functions call each other. The
+## E and R of expressions are found afterwards (`Rows`), once the types are known.
+import IntMap
+import IntMap.{IntMap}
 import Std.State.{State}
+import BodyState.{
+  BindingSite,
+  Body,
+  CoverageSite,
+  Env,
+  EscapeSite,
+  FnParts,
+  Group,
+  HandlerBody,
+  HandlerPart,
+  Here,
+  ItemInst,
+  Items,
+  Later,
+  LocalFnInfo,
+  MatchSite,
+  Negate,
+  NumConstraint,
+  Numeric,
+  Pending,
+  PendingDivert,
+  PendingHandler,
+  Typed,
+  broken,
+  coerce_at,
+  contra_at,
+  effects_name,
+  entries_of,
+  fn_parts,
+  fresh_row,
+  group,
+  here,
+  impl_fn,
+  insts_of,
+  items,
+  join_at,
+  lower_type,
+  mismatch,
+  pending_of,
+  record,
+  refer_local,
+  set_local,
+  span_of,
+  type_of,
+  typed,
+  upd_group,
+  upd_here,
+  upd_items,
+  upd_later,
+  upd_typed,
+  with_here,
+  written_at,
+  written_here,
+}
+import Builtin
+import Dot.{Method, Value, cap_member_ty, infer_dot, self_as_capability}
+import Facts.{
+  Facts,
+  Findings,
+  con_def,
+  def_of,
+  effect_member,
+  effect_params,
+  expr_of,
+  handler_has_parens,
+  handler_type_params,
+  is_external_effect,
+  is_host_kind,
+  is_intrinsic_effect,
+  is_label,
+  is_provided_by_host,
+  item_of,
+  kind_of,
+  local_of,
+  name_of,
+  pat_of,
+  problem,
+  report,
+  res_def,
+  show,
+  type_ref,
+  warning,
+  with_help,
+  with_note,
+}
 import Hir.{
-  Program,
-  DefData,
-  DefKind,
-  DefModule,
-  FnKind,
-  CtorKind,
-  ErrorKind,
-  MemberKind,
-  HandlerKind,
-  TraitFnKind,
-  ImplFnKind,
-  TypeParamKind,
-  SourceModule,
-  LocalKind,
-  Res,
-  ResDef,
-  ResLocal,
-  ResErr,
-  Span,
-  Label,
-  TPath,
-  Literal,
-  LInt,
-  LFloat,
-  LString,
+  Arg,
+  Arm,
   BinaryOp,
-  OpAdd,
-  OpSub,
-  OpMul,
-  OpDiv,
-  OpRem,
-  OpEq,
-  OpNe,
-  OpLt,
-  OpLe,
-  OpGt,
-  OpGe,
-  OpAnd,
-  OpOr,
-  OpPipe,
-  UnaryOp,
-  OpNot,
-  OpNeg,
-  StrPart,
-  SInterp,
-  ExprKind,
-  EMissing,
-  ELit,
-  EInterpolated,
-  EPath,
-  EField,
-  ECall,
-  EUnary,
+  Block,
+  EAssert,
   EBinary,
-  EUnit,
-  ETuple,
-  EList,
   EBlock,
-  EIf,
-  EMatch,
+  ECall,
+  EDivert,
   EEscape,
   EFail,
-  EAssert,
+  EField,
+  EIf,
+  EInterpolated,
+  ELambda,
+  EList,
+  ELit,
+  EMatch,
+  EMissing,
+  EPath,
+  ERejoin,
+  ETuple,
+  EUnary,
+  EUnit,
   EUpdate,
   EUse,
   EWith,
-  ELambda,
-  PatKind,
-  PWild,
-  PBind,
-  PLit,
-  PConst,
-  PCtor,
-  PUnit,
-  PTuple,
-  PList,
-  PMissing,
-  PatArg,
-  Arg,
-  Arm,
-  Block,
-  SLet,
-  SLocalFn,
-  SExpr,
-  LocalFn,
-  Param,
+  EffectKind,
+  ErrorKind,
+  Expr,
   FnItem,
-  Item,
-  IFn,
-  ITraitFn,
-  IConst,
-  IType,
-  IError,
-  IHandler,
-  ILayer,
-  IOp,
-  ICtor,
-  IImpl,
-  IEffect,
+  ForSourceLocal,
   HandlerItem,
   HandlerOp,
-  WithItem,
+  IConst,
+  IFn,
+  IHandler,
+  IImpl,
+  ILayer,
+  IOp,
+  ITraitFn,
+  ImplFnKind,
+  Label,
+  LayerItem,
+  LayerMember,
+  LocalFn,
+  LoopLocal,
+  MemberKind,
+  OpAnd,
+  OpEq,
+  OpGe,
+  OpGt,
+  OpLe,
+  OpLt,
+  OpNe,
+  OpNeg,
+  OpNot,
+  OpOr,
+  OpPipe,
+  PCtor,
+  PMissing,
+  PWild,
+  Param,
+  Res,
+  ResDef,
+  ResErr,
+  ResLocal,
+  SExpr,
+  SInterp,
+  SLet,
+  SLocalFn,
+  SText,
+  Span,
   SupplyArgs,
+  UnaryOp,
+  WithItem,
+  describe,
+  supplier,
 }
+import Infer
 import Infer.{
-  Infer,
-  Origin,
   Coerce,
+  Infer,
+  Mismatch,
   TypeError,
-  InfiniteType,
-  add_subset,
   add_subset_of,
-  coerce,
-  fresh_args,
-  free_vars,
-  generalize_bounded,
-  join,
-  new_infer,
-  new_int_var,
   new_row_var,
   new_var,
-  resolve,
-  resolve_row,
-  set_error_tags,
-  set_origin,
   shallow_resolve,
-  substitute,
-  substitute_bound,
-  unify,
 }
+import Items.{check_implements, check_overrides, implemented_twice, set_inst, settle_items}
+import Kinds.{has_omitted}
+import Layer.{
+  CapProvider,
+  EffectProvider,
+  LayerInst,
+  LayerMemberOpened,
+  MemberNeeds,
+  OpenedMember,
+  is_member_item,
+  with_entries,
+}
+import Patterns.{assign_args, bind_pat, duplicate_arg, has_missing, literal_ty, require_number}
+import Refs.{
+  arg_caps,
+  check_bound_ctor,
+  check_handler_ctor,
+  fresh_caps,
+  fresh_hidden_caps,
+  freeze,
+  infer_written_caps,
+  instantiate_def,
+  instantiate_item,
+  item_cap,
+  open_fails,
+  open_member,
+  parent_name,
+  record_maker,
+  require_prelude_trait,
+  requantify,
+  set_arg,
+  through_label,
+  unify_with_label,
+  use_caps,
+}
+import Signature.{
+  FnParams,
+  InitParams,
+  all_params,
+  declared_fails,
+  declared_uses,
+  fn_params,
+  handler_effect_of,
+  label_base,
+  lower_params,
+  param_labels,
+  result_scope,
+  sig_of,
+}
+import Traits
 import Ty.{
-  Ty,
-  TyPrim,
-  TyNever,
-  TyVar,
-  TyBound,
-  TyFn,
-  TyTuple,
-  TyList,
-  TyNamed,
-  TySet,
-  TyCap,
-  TyError,
-  Prim,
-  PInt,
-  PInt64,
-  PFloat,
-  FnTy,
-  Row,
-  RowElem,
-  RTag,
-  RBound,
-  RVar,
-  RCap,
-  Tag,
+  BOOL,
   CapElem,
+  Caps,
+  EMPTY_ROW,
   Effects,
   Errors,
-  SetKind,
-  ParamKind,
-  TyParam,
-  Scheme,
-  EMPTY_ROW,
-  BOOL,
-  FLOAT,
-  INT,
+  FnTy,
+  PBool,
+  QuantCap,
+  RBound,
+  RCap,
+  RVar,
+  RigidCap,
+  Row,
   STRING,
+  SelfCap,
+  SetKind,
+  Tag,
+  Ty,
+  TyBound,
+  TyCap,
+  TyError,
+  TyFn,
+  TyList,
+  TyNamed,
+  TyNever,
+  TyPrim,
+  TySet,
+  TyTuple,
+  TyVar,
+  TypeParamKind,
   UNIT,
   cap,
+  child_types,
+  effect_tags,
   func,
-  insert,
-  map_children,
-  map_tys,
-  row_vars,
-  tag_row,
+  map_args,
+  open_quantified,
+  quantified,
+  quantifies,
+  row_of,
+  substitute,
+  substitute_bound,
+  tuple,
   union,
   var_row,
-  widened,
-  widened_row,
 }
 import Tylower.{
-  TyTable,
-  TyLower,
+  OPERATORS_NOTE,
   OmitEmpty,
   OmitFresh,
   OmitLocal,
-  con_def,
-  def_of,
-  effect_params,
+  Reading,
   effect_tag,
-  has_omitted,
-  is_intrinsic_effect,
   lower_effect_set,
   lower_error_set,
-  lower_in,
-  lw,
-  prelude_def,
-  report,
-  scoped,
+  read,
+  read_in,
   self_ty,
   set_kind,
 }
-import Signature.{
-  Signature,
-  Signatures,
-  all_params,
-  base_of,
-  declared_fails,
-  declared_uses,
-  effect_members,
-  effect_ops,
-  fn_params,
-  is_host_effect,
-  lower_params,
-  param_labels,
-}
-import Groups.{defining_module, impl_fn}
-import Traits.{Traits}
-import Numbers
-import Coverage
-import Sets
-import Suspend
-import Bodystate.{
-  BodyState,
-  Pending,
-  DeferredRef,
-  NumConstraint,
-  CoverageSite,
-  MatchSite,
-  BindingSite,
-  EscapeSite,
-  TraitObligation,
-  SelfObligation,
-  LocalFnInfo,
-  HandlerBody,
-  HandlerPart,
-  HandlerFacts,
-  InstanceSet,
-  bs,
-  bupd,
-  prog,
-  new_state,
-  fn_parts,
-  Closed,
-  named_capability,
-  is_fn_param,
-  ImmediateObligation,
-  Fibers,
-}
-
-fn diag(span: Span, code: String, message: String) -> () uses { State[TyLower] } {
-  report(Some(span), code, message)
-}
 
 # ---------------------------------------------------------------------------------------------
-# Groups
+# Definitions
 
-## Infers one group with the signatures known so far. Returns the generalized signatures of the
-## group's definitions without a declared type.
-pub fn infer_group(
-  program: Program,
-  table: TyTable,
-  traits: Traits,
-  sigs: Signatures,
-  facts: HandlerFacts,
-  closed: Map[Int, Closed],
-  fibers: Fibers,
-  group: List[Int],
-) -> (List[(Int, Signature)], Map[(Int, Int), Bool], HandlerFacts, BodyTypes)
-  uses { State[TyLower] } {
-  start = new_state(program, table, traits, sigs, facts, closed, fibers)
-  (((inferred, solved, types), state), _) = State.run(new_infer(), || {
-    set_error_tags(Tylower.error_tags(table))
-    State.run(start, || {
-      group.each(|def| if Signature.get(sigs, def).is_none() { declare(def) })
-      group.each(infer_def)
-      finish()
-    })
-  })
-  (inferred, state.used, solved, types)
-}
-
-## What type checking learns about bodies, with the types settled: for capture sets and lowering.
-pub type BodyTypes(
-  exprs: Map[Int, Ty],
-  pats: Map[Int, Ty],
-  locals: Map[Int, Ty],
-  ## The definition whose body each local belongs to.
-  local_owner: Map[Int, Int],
-  ## Field accesses → the index of the field.
-  fields: Map[Int, Int],
-  ## Calls, method calls and pipes → the arguments by parameter position.
-  calls: Map[Int, List[Option[Int]]],
-  ## References to generic definitions → the instantiated type arguments and sets.
-  type_args: Map[Int, List[Ty]],
-  type_rows: Map[Int, List[Row]],
-  ## Constructor patterns → their patterns by field position.
-  pat_fields: Map[Int, List[Option[Int]]],
-  ## Each expression's E and R.
-  errors: Map[Int, Row],
-  effects: Map[Int, Row],
-  ## References to capability operations → the effect operation.
-  ops: Map[Int, Int],
-  ## Openings of handler members → the member.
-  members: Map[Int, Int],
-  ## Method call callees → the fn called.
-  methods: Map[Int, Int],
-  ## Capability arguments passed to a parameter that wants fewer effects → those effects.
-  narrowings: Map[Int, List[Tag]],
-)
-
-pub fn empty_body_types() -> BodyTypes {
-  BodyTypes(
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-  )
-}
-
-fn add_all[V](a: Map[Int, V], b: Map[Int, V]) -> Map[Int, V] {
-  b.fold(a, |m, k, v| m.insert(k, v))
-}
-
-## `b` added to `a`; the groups' maps have different keys.
-pub fn merge_body_types(a: BodyTypes, b: BodyTypes) -> BodyTypes {
-  BodyTypes(
-    exprs: add_all(a.exprs, b.exprs),
-    pats: add_all(a.pats, b.pats),
-    locals: add_all(a.locals, b.locals),
-    local_owner: add_all(a.local_owner, b.local_owner),
-    fields: add_all(a.fields, b.fields),
-    calls: add_all(a.calls, b.calls),
-    type_args: add_all(a.type_args, b.type_args),
-    type_rows: add_all(a.type_rows, b.type_rows),
-    pat_fields: add_all(a.pat_fields, b.pat_fields),
-    errors: add_all(a.errors, b.errors),
-    effects: add_all(a.effects, b.effects),
-    ops: add_all(a.ops, b.ops),
-    members: add_all(a.members, b.members),
-    methods: add_all(a.methods, b.methods),
-    narrowings: add_all(a.narrowings, b.narrowings),
-  )
-}
-
-## Switches to the definition about to be inferred, taking its module and type parameters.
-fn enter(def: Int) -> () {
-  program = prog()
-  data = def_of(program, def)
-  (defs, kinds, slf) = program.items.get(def) match {
-    Some(IFn(f)) -> {
-      fp = fn_params(f, None)
-      (fp.defs, fp.kinds, None)
-    }
-    Some(ITraitFn(f)) -> {
-      fp = fn_params(f, data.parent)
-      (fp.defs, fp.kinds, fp.self_ty)
-    }
-    # The impl's type parameters can be named in its functions.
-    _ -> impl_fn(program, def) match {
-      Some((owner, _)) -> {
-        defs = program.items.get(owner) match {
-          Some(IImpl(i)) -> i.type_params.map(|tp| tp.def)
-          _              -> []
+## Makes `def` the definition being inferred.
+fn enter(g: Env, def: Int) -> () uses { State[Body], State[Infer] } {
+  x = g.x
+  Infer.reset_scopes()
+  Infer.set_site(None, Some(def))
+  plain = |params: List[Hir.TypeParam]| {
+    defs = params.map(|tp| tp.def)
+    (defs, defs.map(|_| TypeParamKind), None)
+  }
+  of_fn = |fp: FnParams| (fp.scope.params, fp.scope.kinds, fp.scope.self_ty)
+  (params, kinds, own) = item_of(x, def) match {
+    # For an inner handler, those of its outer handler.
+    Some(IHandler(_)) -> plain(handler_type_params(x, def))
+    Some(IFn(f))      -> of_fn(fn_params(x, f, None))
+    Some(ITraitFn(f)) -> of_fn(fn_params(x, f, def_of(x, def).parent))
+    # The type parameters of an impl can be named in its functions; those of the trait's function
+    # cannot.
+    _ -> impl_fn(x, def) match {
+      Some((impl_def, _)) -> {
+        (defs, kinds, _) = item_of(x, impl_def) match {
+          Some(IImpl(i)) -> plain(i.type_params)
+          _              -> plain([])
         }
-        slf = Traits.head_of(bs().traits, owner).map(|h| h.self_ty)
-        (defs, defs.map(|_| Ty.TypeParamKind), slf)
+        (defs, kinds, Traits.head_of(g.traits, impl_def).map(|h| h.self_ty))
       }
-      None -> ([], [], None)
+      None -> plain([])
     }
   }
-  bupd(
-    |b| BodyState(
-      current: Some(def),
-      module: data.module,
-      type_params: defs,
-      param_kinds: kinds,
-      self_ty: slf,
-      ..b,
-    ),
-  )
+  upd_here(|_| Here(def, def_of(x, def).module, params, kinds, own, [], None, [], -1, []))
 }
 
-## Gives a definition without a declared type its monomorphic type within the group: for a fn, the
-## written parameter types, the return type (a type variable if not written), and E and R (set
-## variables if not written); for a const, a type variable.
-fn declare(def: Int) -> () {
-  enter(def)
-  program = prog()
-  program.items.get(def) match {
+## Gives a definition without a declared type the type it has within the group: for a fn, the types
+## of the written parameters, and variables for what is not written; for a const, a variable; for a
+## handler, set variables for its dependencies and the E of its init.
+pub fn declare(g: Env, def: Int) -> () uses { State[Body], State[Infer], State[Findings] } {
+  enter(g, def)
+  item_of(g.x, def) match {
+    # A layer has no type; only the arguments of its items are inferred.
     Some(ILayer(_)) -> ()
     Some(IHandler(_)) -> {
-      uses = new_row_var()
-      fails = new_row_var()
-      bupd(|b| BodyState(pending_handlers: b.pending_handlers.append([(def, uses, fails)]), ..b))
+      own = PendingHandler(def, new_row_var(), new_row_var())
+      upd_group(|s| Group(handlers: [own, ..s.handlers], ..s))
     }
-    Some(IFn(f))    -> declare_fn(def, f)
-    _               -> push_pending(def, new_var(), [])
+    Some(IFn(f))    -> declare_fn(g, def, f)
+    _ -> {
+      ty = new_var()
+      upd_group(|s| Group(pending: [Pending(def, ty, []), ..s.pending], ..s))
+    }
   }
 }
 
-fn push_pending(def: Int, ty: Ty, params: List[TyParam]) -> () {
-  bupd(|b| BodyState(pending: b.pending.append([Pending(def, ty, params)]), ..b))
-}
-
-fn declare_fn(def: Int, f: FnItem) -> () {
-  program = prog()
-  fp = fn_params(f, None)
-  params = lower_params(fp, f.sig.params)
+fn declare_fn(g: Env, def: Int, f: FnItem) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  (params, fp) = lower_params(g.x, fn_params(g.x, f, None), f.sig.params)
   (ret, fails) = f.sig.ret match {
-    Some(r) -> {
-      ret = scoped(fp.defs, fp.kinds, OmitFresh, True, fp.self_ty, || lower_in(r, True))
-      declared = declared_fails(fp, f.sig)
-      if has_omitted(program, r, False) {
-        # E is inferred from the body and contained in the declared E.
-        v = var_row(new_row_var())
-        add_subset(v, declared, Infer.Body(def))
-        (ret, v)
+    None -> (new_var(), fresh_row())
+    Some(written) -> {
+      ret = read(g.x, Reading(omitted: OmitFresh, ..result_scope(fp)), written)
+      declared = declared_fails(g.x, fp, f.sig)
+      if has_omitted(g.x, written, False) {
+        # E is inferred from the body and checked to be in the declared E: if the function returned is
+        # what calls a parameter, this fn itself does not fail.
+        own = fresh_row()
+        Infer.add_subset(own, declared, Infer.Body(def))
+        (ret, own)
       } else {
         (ret, declared)
       }
     }
-    None -> (new_var(), var_row(new_row_var()))
   }
-  # Without a `uses` clause, R is inferred from the body (spec 9.3).
-  uses = f.sig.uses match {
-    Some(_) -> declared_uses(fp, f.sig)
-    None    -> var_row(new_row_var())
-  }
-  push_pending(def, func(params, ret, fails, uses), all_params(fp))
+  uses_ = if f.sig.uses.is_some() { declared_uses(g.x, fp, f.sig) } else { fresh_row() }
+  own = Pending(def, func(params, ret, fails, uses_), all_params(fp))
+  upd_group(|s| Group(pending: [own, ..s.pending], ..s))
 }
 
-fn pending_of(def: Int) -> Option[Pending] {
-  bs().pending.find(|p| p.def == def)
-}
-
-## Places the body at the declared type (or the type given by `declare`).
-fn infer_def(def: Int) -> () {
-  enter(def)
-  bupd(|b| BodyState(defs: b.defs.append([def]), ..b))
-  program = prog()
-  item = program.items.get(def)
-  item match {
-    Some(IHandler(h)) -> infer_handler(def, h)
-    Some(ILayer(l))   -> l.members.each(|m| infer_supply_args(m.res, m.args, m.span))
-    _ -> {
-      declared = Signature.get(bs().sigs, def).map(|s| s.scheme.ty).or(
-        pending_of(def).map(|p| p.ty).or(TyError),
-      )
-      item match {
-        Some(IConst(c)) -> check_expr(c.value, declared)
-        _ -> fn_parts(program, def) match {
-          Some((params, body)) -> infer_fn(
+## Infers the body of a definition against its declared type, or the one `declare` gave it.
+pub fn infer_def(g: Env, def: Int) -> () uses { State[Body], State[Infer], State[Findings] } {
+  enter(g, def)
+  upd_group(|s| Group(defs: [def, ..s.defs], ..s))
+  item_of(g.x, def) match {
+    Some(IHandler(h)) -> infer_handler(g, def, h)
+    Some(ILayer(l))   -> infer_layer(g, def, l)
+    other -> BodyState.def_ty(g, def) match {
+      None -> ()
+      Some(declared) -> other match {
+        Some(IConst(c)) -> check_expr(g, c.value, declared)
+        _ -> fn_parts(g.x, def) match {
+          Some(FnParts(params, body, _)) -> infer_fn(
+            g,
             params,
             body,
             declared,
-            def_of(program, def).kind == ImplFnKind,
+            kind_of(g.x, def) == ImplFnKind,
           )
           None -> ()
         }
@@ -488,25 +399,14 @@ fn infer_def(def: Int) -> () {
   }
 }
 
-## An impl's function (`in_impl`) may write parameter types; they must be the trait's.
-fn infer_fn(params: List[Param], body: Option[Int], declared: Ty, in_impl: Bool) -> () {
-  shallow_resolve(declared) match {
+## A function of an impl may write the types of its parameters, which must be those of the trait.
+fn infer_fn(g: Env, params: List[Param], body: Option[Int], declared: Ty, in_impl: Bool) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  declared match {
     TyFn(f) -> {
-      program = prog()
-      params.enumerate().each(|(i, p)| {
-        ty = f.params.get(i).or(TyError)
-        p.ty match {
-          Some(written) if in_impl -> {
-            written_ty = lower_type(written)
-            span = program.types.get(written).and_then(|r| r.span).or(local_span(p.local))
-            coerce_at(span, ty, written_ty)
-          }
-          _ -> ()
-        }
-        set_local(p.local, ty)
-      })
+      bind_params(g, params, f.params, in_impl)
       body match {
-        Some(b) -> check_expr(b, f.ret)
+        Some(b) -> check_expr(g, b, f.ret)
         None    -> ()
       }
     }
@@ -514,2150 +414,1854 @@ fn infer_fn(params: List[Param], body: Option[Int], declared: Ty, in_impl: Bool)
   }
 }
 
-fn local_span(local: Int) -> Span {
-  prog().locals.get(local).map(|l| l.span).or(Span(0, 0, 0))
-}
-
-## Also records the binder and the definition the local belongs to.
-fn set_local(local: Int, ty: Ty) -> () {
-  bupd(|b| {
-    owner = b.current.map(|d| b.local_owner.insert(local, d)).or(b.local_owner)
-    BodyState(
-      locals: b.locals.insert(local, ty),
-      local_binder: b.local_binder.insert(local, b.binder),
-      local_owner: owner,
-      ..b,
-    )
-  })
-}
-
-fn set_binder(binder: Option[Int]) -> () {
-  bupd(|b| BodyState(binder:, ..b))
-}
-
-## Finishes the group: checks deferred references and numeric types, then generalizes the
-## definitions without declared types.
-fn finish() -> (List[(Int, Signature)], HandlerFacts, BodyTypes) {
-  bs().deferred.reverse().each(|r| {
-    pending_of(r.def) match {
-      Some(p) -> {
-        ty = resolve(p.ty)
-        actual = keep_instance_sets(substitute(ty, r.args, r.rows), r.instance)
-        coerce_at(r.span, r.instance, actual)
+## Gives parameters their declared types; one beyond those has a broken type. With `written`, a type
+## written on a parameter must be the declared one.
+fn bind_params(g: Env, params: List[Param], tys: List[Ty], written: Bool) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  params.enumerate().each(|(i, p)| {
+    ty = tys.get(i).or(TyError)
+    p.ty match {
+      Some(t) where written -> {
+        found = lower_type(g, t)
+        written_at(g, type_ref(g.x, t).span.or(local_of(g.x, p.local).span), ty, found)
       }
-      None -> ()
+      _ -> ()
     }
+    set_local(p.local, ty)
   })
-  check_numbers()
-  check_known_selves()
-  check_traits()
-  # Compute and solve the error and effect sets.
-  Sets.infer_errors()
-  Sets.infer_effects()
-  Sets.solve()
-  Suspend.check_immediates()
-  Suspend.check_fn_op_bodies()
-  Sets.check_handler_cycles()
-  check_coverage()
-  Sets.check_scope_values()
-  program = prog()
-  inferred = bs().pending.map(|p| {
-    labels = program.items.get(p.def) match {
-      Some(IFn(f)) -> param_labels(program, f.sig.params)
-      _            -> []
-    }
-    (scheme, _, _) = generalize_bounded(p.ty, p.params, [], bs().immediate_vars)
-    params = fn_parts(program, p.def).map(|(ps, _)| ps.map(|q| q.local)).or([])
-    (p.def, Signature(Scheme(scheme.params, widened_keeping_params(scheme.ty, params)), labels))
-  })
-  facts = bs().pending_handlers.fold(bs().facts, |acc, (h, uses, fails)| {
-    HandlerFacts(
-      uses: acc.uses.insert(h, resolve_row(var_row(uses))),
-      fails: acc.fails.insert(h, resolve_row(var_row(fails))),
-    )
-  })
-  b = bs()
-  types = BodyTypes(
-    exprs: b.expr_tys.map_values(resolve),
-    pats: b.pat_tys.map_values(resolve),
-    locals: b.locals.map_values(resolve),
-    local_owner: b.local_owner,
-    fields: b.fields,
-    calls: b.calls,
-    type_args: b.type_args.map_values(|tys| tys.map(resolve)),
-    type_rows: b.type_rows.map_values(|rows| rows.map(resolve_row)),
-    pat_fields: b.pat_fields,
-    errors: b.expr_rows.map_values(resolve_row),
-    effects: b.expr_effects.map_values(resolve_row),
-    ops: b.ops,
-    members: b.member_opens,
-    methods: b.methods,
-    narrowings: b.narrowings,
-  )
-  (inferred, facts, types)
-}
-
-## `ty` with capability elements replaced by their effects, except the parameters in its R.
-fn widened_keeping_params(ty: Ty, params: List[Int]) -> Ty {
-  ty match {
-    TyFn(f) -> {
-      uses = Ty.row_of(
-        f.uses.elems.map(|e| {
-          e match {
-            RCap(c) if params.any(|l| l == c.local) -> e
-            RCap(c)                                 -> RTag(c.tag)
-            _                                       -> e
-          }
-        }),
-      )
-      func(
-        f.params.map(widened),
-        widened(f.ret),
-        map_tys(widened_row(f.fails), widened),
-        map_tys(uses, widened),
-      )
-    }
-    _ -> widened(ty)
-  }
-}
-
-## `actual` with the E and R that have set variables taken from `instance`.
-fn keep_instance_sets(actual: Ty, instance: Ty) -> Ty {
-  (actual, instance) match {
-    (TyFn(a), TyFn(i)) -> {
-      pick = |x: Row, y: Row| if row_vars(x).is_empty() { x } else { y }
-      func(a.params, a.ret, pick(a.fails, i.fails), pick(a.uses, i.uses))
-    }
-    _ -> actual
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Placing types
-
-fn report_mismatch(span: Span, e: TypeError) -> () {
-  e.kind match {
-    InfiniteType(_, _) -> diag(span, "E0302", "infinite type")
-    _                  -> diag(span, "E0301", "type mismatch")
-  }
-}
-
-## Places `actual` where `expected` is expected; reports a mismatch at `span`.
-fn coerce_at(span: Span, expected: Ty, actual: Ty) -> () {
-  set_origin(Some(span), bs().current)
-  result = coerce(expected, actual)
-  set_origin(None, bs().current)
-  result match {
-    Some(e) -> report_mismatch(span, e)
-    None    -> ()
-  }
-}
-
-## The common type of two branches. On mismatch, reports at `span` and takes `a`.
-fn join_at(span: Span, a: Ty, b: Ty) -> Ty {
-  set_origin(Some(span), bs().current)
-  result = join(a, b)
-  set_origin(None, bs().current)
-  result match {
-    (t, None) -> t
-    (_, Some(e)) -> {
-      report_mismatch(span, e)
-      a
-    }
-  }
-}
-
-## With an expected type, `()` is placed at it.
-fn unit_at(span: Span, expected: Option[Ty]) -> Ty {
-  expected match {
-    Some(t) -> coerce_at(span, t, UNIT)
-    None    -> ()
-  }
-  UNIT
-}
-
-## Converts a type annotation inside a body. An omitted `fails` or `uses` is a fresh set variable.
-fn lower_type(ty: Int) -> Ty {
-  b = bs()
-  scoped(b.type_params, b.param_kinds, OmitFresh, True, b.self_ty, || lower_in(ty, True))
 }
 
 # ---------------------------------------------------------------------------------------------
 # Expressions
 
-fn expr_span(expr: Int) -> Span {
-  prog().exprs.get(expr).map(|e| e.span).or(Span(0, 0, 0))
-}
-
-fn infer_expr(expr: Int) -> Ty {
-  ty = infer_expr_kind(expr, None)
+pub fn infer_expr(g: Env, expr: Int) -> Ty uses { State[Body], State[Infer], State[Findings] } {
+  e = expr_of(g.x, expr)
+  Infer.push_hint(e.span)
+  ty = infer_kind(g, expr, e, None)
+  Infer.pop_hint()
   record(expr, ty)
   ty
 }
 
-## Records the type of an expression, for computing E and R.
-fn record(expr: Int, ty: Ty) -> () {
-  bupd(|b| BodyState(expr_tys: b.expr_tys.insert(expr, ty), ..b))
-}
-
-## Infers the expression and places it at the expected type. Blocks, if, match, with, lambdas
-## and lists take the expected type inside; other expressions are inferred, then checked.
-fn check_expr(expr: Int, expected: Ty) -> () {
-  prog().exprs.get(expr) match {
-    Some(e) -> e.kind match {
-      EBlock(_)     -> checked(expr, expected)
-      EIf(_, _, _)  -> checked(expr, expected)
-      EMatch(_, _)  -> checked(expr, expected)
-      ELambda(_, _) -> checked(expr, expected)
-      EList(_, _)   -> checked(expr, expected)
-      EWith(_, _)   -> checked(expr, expected)
-      _ -> {
-        actual = infer_expr(expr)
-        coerce_at(e.span, expected, actual)
-        actual
-      }
-    }
-    None -> TyError
-  }
-  ()
-}
-
-fn checked(expr: Int, expected: Ty) -> Ty {
-  ty = infer_expr_kind(expr, Some(expected))
-  record(expr, ty)
-  ty
-}
-
-fn infer_expr_kind(expr: Int, expected: Option[Ty]) -> Ty {
-  program = prog()
-  program.exprs.get(expr) match {
-    None -> TyError
-    Some(e) -> e.kind match {
-      EMissing                    -> TyError
-      ELit(lit)                   -> lit_ty(lit, e.span)
-      EUnit                       -> UNIT
-      ETuple(elems)               -> TyTuple(elems.map(infer_expr))
-      EPath(ResLocal(local))      -> bs().locals.get(local).map(open_fails).or(TyError)
-      EPath(ResDef(def))          -> infer_path(expr, def, e.span)
-      EPath(ResErr)               -> TyError
-      EBlock(block)               -> infer_block(block, e.span, expected)
-      ECall(callee, args)         -> infer_call(expr, callee, args, e.span)
-      EIf(c, t, el)               -> infer_if(c, t, el, e.span, expected)
-      EMatch(s, arms)             -> infer_match(s, arms, expected)
-      EBinary(op, lhs, rhs)       -> infer_binary(expr, op, lhs, rhs, e.span)
-      EUnary(op, operand)         -> infer_unary(op, operand, e.span)
-      ELambda(params, body)       -> infer_lambda(expr, params, body, e.span, expected)
-      EList(elems, rest)          -> infer_list(elems, rest, e.span, expected)
-      EField(base, name) -> {
-        base_ty = infer_expr(base)
-        infer_dot(expr, base, base_ty, name, False) match {
-          DotValue(t)  -> t
-          DotMethod(_) -> TyError
-        }
-      }
-      EInterpolated(parts) -> {
-        parts.each(|p| {
-          p match {
-            SInterp(x) -> {
-              ty = infer_expr(x)
-              require_prelude_trait(ty, "Show", expr_span(x))
-            }
-            _ -> ()
-          }
-        })
-        STRING
-      }
-      EAssert(c) -> {
-        check_expr(c, BOOL)
-        UNIT
-      }
-      EUpdate(ctor, fields, base) -> infer_update(expr, ctor, fields, base)
-      # `fail e` is Never. The tag of e's type goes into E when E is computed (spec 7.2).
-      EFail(inner) -> {
-        infer_expr(inner)
-        TyNever
-      }
-      EEscape(inner, arms)        -> infer_escape(inner, arms)
-      EUse(target, args)          -> infer_use(target, args, e.span)
-      EWith(items, body) -> {
-        infer_with_args(expr, items)
-        expected match {
-          Some(t) -> {
-            check_expr(body, t)
-            t
-          }
-          None -> infer_expr(body)
-        }
-      }
-    }
-  }
-}
-
-## A reference to a definition: its declared type instantiated.
-fn infer_path(expr: Int, def: Int, span: Span) -> Ty {
-  program = prog()
-  check_external(def, span)
-  check_handler_ctor(def, span)
-  if def_of(program, def).kind == MemberKind {
-    check_member_open(expr, def, span)
-  }
-  (ty, args, rows) = instantiate_def(def, span)
-  record_type_args(expr, args, rows)
-  labelled = program.member_labels.get(expr) match {
-    Some(label) -> through_label(ty, label)
-    None        -> ty
-  }
-  open_fails(labelled)
-}
-
-## `use X` is X's capability value (spec 8.2).
-fn infer_use(target: Res, args: List[Int], span: Span) -> Ty {
-  program = prog()
-  target match {
-    ResDef(eff) if is_host_effect(program, eff) -> {
-      diag(span, "E0414", "`use #{def_of(program, eff).name}`: a host effect has no capability")
-      TyError
-    }
-    # A built-in effect's type arguments may be omitted (`use Scope`); they are inferred.
-    ResDef(eff) if args.is_empty() && is_intrinsic_effect(program, eff) -> {
-      n = effect_params(program, eff).length()
-      table = bs().table
-      tys = List.range(0, n).map(|i| {
-        set_kind(table, eff, i) match {
-          Some(kind) -> TySet(kind, var_row(new_row_var()))
-          None       -> new_var()
-        }
-      })
-      cap([Tag(eff, tys)])
-    }
-    ResDef(eff) -> {
-      b = bs()
-      tag = scoped(
-        b.type_params,
-        b.param_kinds,
-        OmitEmpty,
-        True,
-        b.self_ty,
-        || effect_tag(eff, args, Some(span), None),
-      )
-      tag.map(|t| cap([t])).or(TyError)
-    }
-    _ -> TyError
-  }
-}
-
-## A handler value's constructor can only be used in its own init (E0418).
-fn check_handler_ctor(def: Int, span: Span) -> () {
-  program = prog()
-  program.items.get(def) match {
-    Some(ICtor(c)) if def_of(program, c.owner).kind == HandlerKind
-      && bs().in_init != Some(c.owner) -> diag(
-      span,
-      "E0418",
-      "the handler value `#{def_of(program, c.owner).name}` can only be made in its init",
-    )
-    _ -> ()
-  }
-}
-
-fn in_handler() -> Bool {
-  bs().current.map(|d| def_of(prog(), d).kind == HandlerKind).or(False)
-}
-
-## An `@external` fn with `uses` omitted or with host effects in it, and an `@external suspend
-## fn`, can only be used inside handler operation bodies (E0407).
-fn check_external(def: Int, span: Span) -> () {
-  prog().items.get(def) match {
-    Some(IFn(f)) if f.is_external && !in_handler() -> {
-      host = f.sig.uses.map(|u| !u.items.is_empty()).or(True)
-      if f.sig.is_suspend || host {
-        diag(
-          span,
-          "E0407",
-          "`#{def_of(prog(), def).name}` can only be called inside a handler operation",
-        )
-      }
-    }
-    _ -> ()
-  }
-}
-
-## Opening a handler member is written only as an item of `with` and, as a call, inside an init
-## (E0448).
-fn check_member_open(expr: Int, member: Int, span: Span) -> () {
-  bupd(|s| BodyState(member_opens: s.member_opens.insert(expr, member), ..s))
-  b = bs()
-  if b.in_init.is_none() || !b.member_callees.contains(expr) {
-    diag(
-      span,
-      "E0448",
-      "the handler member `#{def_of(b.program, member).name}` can only be opened in `with` or an init",
-    )
-  }
-}
-
-## The type of opening a handler member through the label `label`: it requires the label.
-fn through_label(ty: Ty, label: Int) -> Ty {
-  ty match {
-    TyFn(f) -> func(f.params, f.ret, f.fails, tag_row(label))
-    _       -> ty
-  }
-}
-
-## The type of a reference to a function value, with fresh set variables added to E and R, so
-## functions with different E can meet in branches and lists.
-fn open_fails(ty: Ty) -> Ty {
-  shallow_resolve(ty) match {
-    TyFn(f) -> {
-      fails = insert(f.fails, RVar(new_row_var()))
-      uses = insert(f.uses, RVar(new_row_var()))
-      func(f.params, f.ret, fails, uses)
-    }
-    _ -> ty
-  }
-}
-
-## The declared type with its type parameters replaced by fresh variables, the type arguments
-## and the sets. Pending definitions of the group are monomorphic; a reference from another
-## definition to one with written type parameters is checked once the group is inferred.
-fn instantiate_def(def: Int, span: Span) -> (Ty, List[Ty], List[Row]) {
-  b = bs()
-  Signature.get(b.sigs, def) match {
-    Some(sig) -> {
-      (tys, rows) = fresh_args(sig.scheme.params)
-      require_immediate(def, sig.scheme.params, rows, span)
-      require_traits(sig.scheme.params, tys, span)
-      require_known_self(def, sig.scheme, tys, span)
-      (substitute(sig.scheme.ty, tys, rows), tys, rows)
-    }
-    None -> pending_of(def) match {
-      Some(p) if b.current == Some(def) || p.params.is_empty() -> (p.ty, [], [])
-      Some(p) -> {
-        ty = resolve(p.ty)
-        (args, rows) = fresh_args(p.params)
-        require_immediate(def, p.params, rows, span)
-        require_traits(p.params, args, span)
-        instance = instance_sets(ty, freshen(substitute(ty, args, rows)), args, rows)
-        bupd(
-          |s| BodyState(
-            deferred: [DeferredRef(def, args, rows, instance, span), ..s.deferred],
-            ..s,
-          ),
-        )
-        (instance, args, rows)
-      }
-      None -> {
-        diag(span, "-", "not supported yet: reference to this kind of definition")
-        (TyError, [], [])
-      }
-    }
-  }
-}
-
-## Gives the reference's function type `instance` its own E and R where the referenced
-## definition's are inferred (contain set variables). Their solutions can name that definition's
-## type parameters, so they are placed with the reference's arguments once solved.
-fn instance_sets(ty: Ty, instance: Ty, args: List[Ty], rows: List[Row]) -> Ty {
-  (ty, instance) match {
-    (TyFn(def_fn), TyFn(f)) -> {
-      place = |inferred: Row, kind: SetKind| {
-        if row_vars(inferred).is_empty() {
-          None
-        } else {
-          v = new_row_var()
-          set = InstanceSet(inferred, v, kind, args, rows)
-          bupd(|b| BodyState(instance_sets: b.instance_sets.append([set]), ..b))
-          Some(var_row(v))
-        }
-      }
-      fails = place(def_fn.fails, Errors)
-      uses = place(def_fn.uses, Effects)
-      if fails.is_none() && uses.is_none() {
-        instance
-      } else {
-        func(f.params, f.ret, fails.or(f.fails), uses.or(f.uses))
-      }
-    }
-    _ -> instance
-  }
-}
-
-## Records the sets a reference to `def` instantiates set type parameters bounded by `Immediate`
-## with, to check once sets are solved (E0416).
-fn require_immediate(def: Int, params: List[TyParam], rows: List[Row], span: Span) -> () {
-  owner = bs().current
-  params.zip(rows).each(|(p, row)| {
-    if p.bounds.any(|b| b == "Immediate") {
-      ob = ImmediateObligation(row, span, owner)
-      bupd(|b| BodyState(immediates: b.immediates.append([ob]), ..b))
-    }
-  })
-}
-
-## Records the type arguments and sets a reference instantiated, for lowering.
-fn record_type_args(expr: Int, args: List[Ty], rows: List[Row]) -> () {
-  if !args.is_empty() || !rows.is_empty() {
-    bupd(|b| {
-      BodyState(
-        type_args: if args.is_empty() { b.type_args } else { b.type_args.insert(expr, args) },
-        type_rows: if rows.is_empty() { b.type_rows } else { b.type_rows.insert(expr, rows) },
-        ..b,
-      )
-    })
-  }
-}
-
-## Replaces undetermined type variables with fresh ones, consistently.
-fn freshen(ty: Ty) -> Ty {
-  pairs = free_vars(ty).map(|v| (v, new_var()))
-  replace_tys(resolve(ty), pairs)
-}
-
-fn replace_tys(ty: Ty, pairs: List[(Int, Ty)]) -> Ty {
-  ty match {
-    TyVar(v) -> pairs.find(|(w, _)| w == v).map(|(_, t)| t).or(ty)
-    _        -> map_children(ty, |c| replace_tys(c, pairs))
-  }
-}
-
-## `()` if the block ends with a binding or is empty. An expected type goes to the last
-## expression.
-fn infer_block(block: Block, span: Span, expected: Option[Ty]) -> Ty {
-  block.stmts.each(|stmt| {
-    stmt match {
-      SLet(pat, ty, value) -> {
-        bound = ty match {
-          Some(t) -> {
-            want = lower_type(t)
-            check_expr(value, want)
-            want
-          }
-          None -> infer_expr(value)
-        }
-        bind_pat(pat, bound)
-        add_coverage(BindingSite(pat, bound))
-      }
-      SLocalFn(f) -> infer_local_fn(f)
-      SExpr(x) -> {
-        infer_expr(x)
-        ()
-      }
-    }
-  })
-  (block.tail, expected) match {
-    (Some(x), Some(t)) -> {
-      check_expr(x, t)
-      t
-    }
-    (Some(x), None) -> infer_expr(x)
-    (None, _)       -> unit_at(span, expected)
-  }
-}
-
-## A local fn (`[fn.local]`). Its name is bound to its function type before the body is checked,
-## so a call to itself has the type being inferred.
-fn infer_local_fn(f: LocalFn) -> () {
-  program = prog()
-  b = bs()
-  Tylower.reset_local_sets()
-  outer = b.binder
-  set_binder(Some(f.body))
-  params = f.sig.params.map(|p| {
-    ty = p.ty match {
-      Some(t) -> scoped(
-        b.type_params,
-        b.param_kinds,
-        OmitLocal,
-        True,
-        b.self_ty,
-        || lower_in(t, True),
-      )
-      None -> {
-        name = program.locals.get(p.local).map(|l| l.name).or("")
-        diag(local_span(p.local), "E0316", "parameter `#{name}` needs a type")
-        TyError
-      }
-    }
-    set_local(p.local, ty)
-    ty
-  })
-  hidden_fails = lw().local_fails
-  hidden_uses = lw().local_uses
-  ret = f.sig.ret.map(lower_type).or(new_var())
-  in_scope = |g: fn() -> Row uses { State[TyLower], State[Infer] }| {
-    scoped(b.type_params, b.param_kinds, OmitEmpty, True, b.self_ty, g)
-  }
-  fails = if f.sig.ret.is_some() {
-    written = f.sig.fails.map(|set| in_scope(|| lower_error_set(set))).or(EMPTY_ROW)
-    union(written, hidden_fails)
+## Infers the expression and places it where `expected` is expected.
+##
+## Blocks, `if`, `match` and `with` pass the expected type to their last expression or each branch, so
+## that a mismatch points at the innermost expression that differs. Lambdas and lists pass it to their
+## parameters or elements first. Others are inferred, then checked.
+pub fn check_expr(g: Env, expr: Int, expected: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  e = expr_of(g.x, expr)
+  if takes_expected(e) {
+    record(expr, infer_kind(g, expr, e, Some(expected)))
   } else {
-    var_row(new_row_var())
-  }
-  uses = f.sig.uses match {
-    Some(set) -> union(in_scope(|| lower_effect_set(set)), hidden_uses)
-    None      -> var_row(new_row_var())
-  }
-  # The name belongs to the enclosing body; the parameters and the body to the local fn.
-  set_binder(outer)
-  set_local(f.local, func(params, ret, fails, uses))
-  set_binder(Some(f.body))
-  info = LocalFnInfo(
-    owner: b.current,
-    body: f.body,
-    fails:,
-    uses:,
-    fails_declared: f.sig.ret.is_some(),
-    uses_written: f.sig.uses.is_some(),
-  )
-  bupd(
-    |s| BodyState(
-      local_labels: s.local_labels.insert(f.local, param_labels(program, f.sig.params)),
-      local_fns: s.local_fns.insert(f.local, info),
-      ..s,
-    ),
-  )
-  check_expr(f.body, ret)
-  set_binder(outer)
-}
-
-# ---------------------------------------------------------------------------------------------
-# Calls
-
-## Reorders the arguments by parameter position, then checks types (spec 6.2).
-fn infer_call(expr: Int, callee: Int, args: List[Arg], span: Span) -> Ty {
-  program = prog()
-  sigs = bs().sigs
-  callee_kind = program.exprs.get(callee).map(|c| c.kind)
-  # A local fn called by its name takes named arguments.
-  named = callee_kind match {
-    Some(EPath(ResDef(def))) -> (
-      Some(def_of(program, def).name),
-      Signature.get(sigs, def).map(|s| s.labels),
-    )
-    Some(EPath(ResLocal(local))) -> bs().local_labels.get(local) match {
-      Some(labels) -> (program.locals.get(local).map(|l| l.name), Some(labels))
-      None         -> (None, None)
-    }
-    _ -> (None, None)
-  }
-  bupd(|s| BodyState(member_callees: s.member_callees.insert(callee, True), ..s))
-  # `x.f(a)` may be a method call (`[type.rules]`).
-  found = callee_kind match {
-    Some(EField(base, name)) -> {
-      base_ty = infer_expr(base)
-      infer_dot(callee, base, base_ty, name, True) match {
-        DotMethod(def) -> Some(
-          Right(infer_method_call(expr, callee, base, base_ty, def, name, args, span)),
-        )
-        DotValue(t) -> {
-          record(callee, t)
-          Some(Left(t))
-        }
-      }
-    }
-    _ -> Some(Left(infer_expr(callee)))
-  }
-  found match {
-    Some(Right(t)) -> t
-    Some(Left(callee_ty)) -> {
-      # Capability operations use the declared operation's parameter names as labels.
-      (callee_name, labels) = (named, bs().ops.get(callee)) match {
-        ((None, _), Some(op)) -> (
-          Some(def_of(program, op).name),
-          Signature.get(sigs, op).map(|s| s.labels),
-        )
-        _ -> named
-      }
-      shallow_resolve(callee_ty) match {
-        TyFn(f) -> {
-          record_call(expr, check_args(callee_name, labels, f.params, args, span))
-          f.ret
-        }
-        TyError -> {
-          args.each(|a| {
-            infer_expr(a.value)
-            ()
-          })
-          TyError
-        }
-        _ -> {
-          params = args.map(|_| new_var())
-          ret = new_var()
-          want = func(params, ret, var_row(new_row_var()), var_row(new_row_var()))
-          coerce_at(expr_span(callee), want, callee_ty)
-          record_call(expr, check_args(callee_name, labels, params, args, span))
-          ret
-        }
-      }
-    }
-    None           -> TyError
+    actual = infer_expr(g, expr)
+    coerce_at(g, e.span, expected, actual)
   }
 }
 
-enum Either2[A, B] {
-  Left(value: A)
-  Right(value: B)
-}
-
-## Assigns `args` to the parameters, reports a wrong number of them at `span` (E0305), checks each
-## argument against its parameter's type and infers the extra ones.
-fn check_args(
-  callee_name: Option[String],
-  labels: Option[List[Option[String]]],
-  params: List[Ty],
-  args: List[Arg],
-  span: Span,
-) -> List[Option[Int]] {
-  assigned = assign_args(callee_name, labels, params.length(), args.map(|a| (a.label, a.value)))
-  if !assigned.reported && (assigned.too_many || has_missing(assigned)) {
-    who = callee_name.map(|n| "`#{n}`").or("this function")
-    diag(
-      span,
-      "E0305",
-      "wrong number of arguments: #{who} takes #{params.length()}, found #{args.length()}",
-    )
-  }
-  assigned.slots.zip(params).each(|(slot, param_ty)| {
-    slot match {
-      Some(arg) -> shallow_resolve(param_ty) match {
-        TyCap(wanted) -> check_cap_arg(arg, wanted, param_ty)
-        _             -> check_expr(arg, param_ty)
-      }
-      None -> ()
-    }
-  })
-  assigned.extra.each(|x| {
-    infer_expr(x)
-    ()
-  })
-  assigned.slots
-}
-
-fn record_call(expr: Int, slots: List[Option[Int]]) -> () {
-  bupd(|b| BodyState(calls: b.calls.insert(expr, slots), ..b))
-}
-
-## An argument passed to a parameter of type `use F1 + ... + Fm` (`[effect.use]`). A capability
-## without some Fi is E0452.
-fn check_cap_arg(arg: Int, wanted: List[Tag], param_ty: Ty) -> () {
-  actual = infer_expr(arg)
-  span = expr_span(arg)
-  shallow_resolve(actual) match {
-    TyCap(have) -> {
-      matched = wanted.filter_map(|w| {
-        have.find(|h| h.def == w.def && h.args.length() == w.args.length()).map(|h| (w, h))
-      })
-      if matched.length() < wanted.length() {
-        diag(span, "E0452", "the capability lacks effects the parameter needs")
-      } else {
-        matched.each(|(w, h)| coerce_at(span, cap([w]), cap([h])))
-        if have.length() > wanted.length() {
-          bupd(|b| BodyState(narrowings: b.narrowings.insert(arg, wanted), ..b))
-        }
-      }
-    }
-    _ -> coerce_at(span, param_ty, actual)
+fn takes_expected(e: Expr) -> Bool {
+  e.kind match {
+    EBlock(_)     -> True
+    EIf(_, _, _)  -> True
+    EMatch(_, _)  -> True
+    ELambda(_, _) -> True
+    EList(_, _)   -> True
+    EWith(_, _)   -> True
+    _             -> False
   }
 }
 
-## The result of reordering arguments by parameter position.
-type Assigned(
-  slots: List[Option[Int]],
-  ## Arguments that could not be placed.
-  extra: List[Int],
-  ## Whether a label error was reported; then count errors are not reported on top.
-  reported: Bool,
-  too_many: Bool,
-)
-
-fn has_missing(a: Assigned) -> Bool {
-  a.slots.any(|s| s.is_none())
-}
-
-## Positional arguments from the front, named arguments by label. Label errors are reported
-## here.
-fn assign_args(
-  callee_name: Option[String],
-  labels: Option[List[Option[String]]],
-  n: Int,
-  args: List[(Option[Label], Int)],
-) -> Assigned {
-  start = (Assigned(List.range(0, n).map(|_| None), [], False, False), 0)
-  (assigned, _) = args.fold(start, |(a, next), (label, value)| {
-    label match {
-      None -> if next < n {
-        (Assigned(slots: set_at(a.slots, next, Some(value)), ..a), next + 1)
-      } else {
-        (Assigned(extra: a.extra.append([value]), too_many: True, ..a), next + 1)
-      }
-      Some(l) -> label_slot(callee_name, labels, a.slots, l.name) match {
-        Slot(i) -> (Assigned(slots: set_at(a.slots, i, Some(value)), ..a), next)
-        SlotErr(code, message) -> {
-          diag(l.span, code, message)
-          (Assigned(extra: a.extra.append([value]), reported: True, ..a), next)
-        }
-      }
-    }
-  })
-  assigned
-}
-
-fn set_at[A](xs: List[A], i: Int, x: A) -> List[A] {
-  xs.enumerate().map(|(j, y)| if j == i { x } else { y })
-}
-
-## The position for a named argument, or the code and message of why it cannot be placed.
-fn label_slot(
-  callee_name: Option[String],
-  labels: Option[List[Option[String]]],
-  slots: List[Option[Int]],
-  label: String,
-) -> SlotResult {
-  labels match {
-    None -> SlotErr(
-      "E0306",
-      "no parameter named `#{label}`: a function value has no parameter names",
-    )
-    Some(ls) -> ls.find_index(|l| l == Some(label)) match {
-      None -> SlotErr("E0306", "no parameter named `#{label}` in `#{callee_name.or("")}`")
-      Some(i) -> if slots.get(i).and_then(|s| s).is_some() {
-        SlotErr("E0307", "argument `#{label}` given more than once")
-      } else {
-        Slot(i)
-      }
-    }
-  }
-}
-
-enum SlotResult {
-  Slot(index: Int)
-  SlotErr(code: String, message: String)
-}
-
-## Without else, the body is `()` and the whole is `()` (spec 6.4). With an expected type and an
-## else, both branches get it.
-fn infer_if(c: Int, t: Int, el: Option[Int], span: Span, expected: Option[Ty]) -> Ty {
-  check_expr(c, BOOL)
-  (el, expected) match {
-    (Some(e), Some(want)) -> {
-      check_expr(t, want)
-      check_expr(e, want)
-      want
-    }
-    (Some(e), None) -> {
-      then_ty = infer_expr(t)
-      else_ty = infer_expr(e)
-      join_at(expr_span(e), then_ty, else_ty)
-    }
-    (None, _) -> {
-      check_expr(t, UNIT)
-      unit_at(span, expected)
-    }
-  }
-}
-
-## Binary operators (spec 6.6). Pipes are read as calls (spec 6.7).
-fn infer_binary(expr: Int, op: BinaryOp, lhs: Int, rhs: Int, span: Span) -> Ty {
-  op match {
-    OpPipe -> infer_pipe(expr, lhs, rhs, span)
-    OpAnd  -> logical(lhs, rhs)
-    OpOr   -> logical(lhs, rhs)
-    _ -> if [OpAdd, OpSub, OpMul, OpDiv, OpRem].any(|o| o == op) {
-      ty = infer_expr(lhs)
-      check_expr(rhs, ty)
-      require_numeric(ty, span)
+## With an expected type, checks against it and gives it; otherwise infers.
+fn infer_or_check(g: Env, expr: Int, expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  expected match {
+    Some(ty) -> {
+      check_expr(g, expr, ty)
       ty
-    } else {
-      ty = infer_expr(lhs)
-      check_expr(rhs, ty)
-      require_prelude_trait(ty, if op == OpEq || op == OpNe { "Eq" } else { "Ord" }, span)
+    }
+    None -> infer_expr(g, expr)
+  }
+}
+
+fn infer_kind(g: Env, expr: Int, e: Expr, expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  e.kind match {
+    EMissing                    -> TyError
+    ELit(lit)                   -> literal_ty(lit, e.span)
+    EUnit                       -> UNIT
+    ETuple(elems)               -> tuple(elems.map(|x| infer_expr(g, x)))
+    EPath(ResLocal(local)) -> {
+      refer_local(local)
+      typed().locals.get(local) match {
+        Some(ty) -> fresh_caps(open_fails(ty))
+        None     -> TyError
+      }
+    }
+    EPath(ResDef(def))          -> infer_ref(g, expr, def, e.span)
+    EPath(ResErr)               -> TyError
+    EBlock(block)               -> infer_block(g, block, e.span, expected)
+    ECall(callee, args)         -> infer_call(g, expr, callee, args, e.span)
+    EIf(cond, yes, no)          -> infer_if(g, cond, yes, no, e.span, expected)
+    EMatch(scrutinee, arms)     -> infer_match(g, scrutinee, arms, expected)
+    EBinary(op, lhs, rhs)       -> infer_binary(g, expr, op, lhs, rhs, e.span)
+    EUnary(OpNot, operand) -> {
+      check_expr(g, operand, BOOL)
       BOOL
     }
+    EUnary(OpNeg, operand) -> {
+      ty = infer_expr(g, operand)
+      require_number(NumConstraint(ty, e.span, Negate, None))
+      ty
+    }
+    EDivert(operand)            -> infer_divert(g, expr, operand)
+    ERejoin(operand, tag)       -> infer_rejoin(g, expr, operand, tag)
+    ELambda(params, body)       -> infer_lambda(g, expr, params, body, e.span, expected, [])
+    EList(elems, rest)          -> infer_list(g, elems, rest, e.span, expected)
+    EField(base, name) -> {
+      base_ty = infer_expr(g, base)
+      infer_dot(g, expr, base, base_ty, name, False) match {
+        Value(ty) -> ty
+        # A method is found only for a call.
+        Method(_) -> TyError
+      }
+    }
+    EInterpolated(parts) -> {
+      parts.each(|p| {
+        p match {
+          SText(_) -> ()
+          SInterp(inner) -> {
+            ty = infer_expr(g, inner)
+            require_prelude_trait(g, ty, "Show", span_of(g, inner))
+          }
+        }
+      })
+      STRING
+    }
+    EAssert(cond) -> {
+      check_expr(g, cond, BOOL)
+      UNIT
+    }
+    EUpdate(ctor, fields, base) -> infer_update(g, expr, ctor, fields, base)
+    # The tag of the type of `e` in `fail e` is added to E when E is found.
+    EFail(inner) -> {
+      _ = infer_expr(g, inner)
+      TyNever
+    }
+    EEscape(inner, arms)        -> infer_escape(g, inner, arms)
+    EUse(ResDef(eff), args)     -> infer_use(g, expr, eff, args, e.span)
+    EUse(_, _)                  -> TyError
+    EWith(listed, body)         -> infer_with(g, expr, listed, body, expected)
   }
 }
 
-fn logical(lhs: Int, rhs: Int) -> Ty {
-  check_expr(lhs, BOOL)
-  check_expr(rhs, BOOL)
-  BOOL
+## A path to a definition.
+fn infer_ref(g: Env, expr: Int, def: Int, span: Span) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  check_handler_ctor(g, def, span)
+  made_by = check_bound_ctor(g, def, span)
+  (plain, args, rows) = instantiate_def(g, def, span)
+  made_by match {
+    Some(c) -> record_maker(g, plain, c)
+    None    -> ()
+  }
+  if !args.is_empty() {
+    upd_typed(|t| Typed(type_args: t.type_args.insert(expr, args), ..t))
+  }
+  if !rows.is_empty() {
+    upd_typed(|t| Typed(type_rows: t.type_rows.insert(expr, rows), ..t))
+  }
+  ty = g.x.program.member_labels.get(expr) match {
+    Some(label) -> through_label(plain, label)
+    None        -> plain
+  }
+  open_fails(
+    if kind_of(g.x, def) == MemberKind { open_member(g, expr, def, None, span, ty) } else { ty },
+  )
 }
 
-## Infers `x |> f(a)` as `f(x, a)` and `x |> f` as `f(x)` (spec 6.7).
-fn infer_pipe(expr: Int, lhs: Int, rhs: Int, span: Span) -> Ty {
+## `use X`: the capability of X. X is added to R when R is found.
+fn infer_use(g: Env, expr: Int, eff: Int, args: List[Int], span: Span) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  if is_provided_by_host(x, eff) {
+    # An effect alias is reported where it is declared.
+    if x.program.alias_uses.get(expr).and_then(|a| a).is_none() {
+      report(host_effect_used(x, eff, span))
+    }
+    TyError
+  } else {
+    tag = if args.is_empty() && is_intrinsic_effect(x, eff) {
+      # The type arguments of a built-in effect may be left out; they are inferred.
+      Tag(
+        eff,
+        effect_params(x, eff).enumerate().map(|(i, _)| {
+          set_kind(x, eff, i) match {
+            Some(kind) -> TySet(kind, fresh_row())
+            None       -> new_var()
+          }
+        }),
+      )
+    } else {
+      (tag, _) = State.run(written_here(OmitEmpty), || effect_tag(x, eff, args, Some(span), None))
+      # The capability sets of capability types in the type arguments are inferred.
+      map_args(tag, infer_written_caps)
+    }
+    cap([tag], use_caps(g, expr, tag))
+  }
+}
+
+## E4402: `use` of an effect that only the host provides.
+pub fn host_effect_used(x: Facts, eff: Int, span: Span) -> Facts.TyDiag {
+  name = name_of(x, eff)
+  text = if is_external_effect(x, eff) {
+    "`#{name}` cannot be used with `use`"
+  } else if is_host_kind(x, eff) {
+    "`#{name}` is a host kind and cannot be used with `use`"
+  } else {
+    "`#{name}` is a host effect and cannot be used with `use`"
+  }
+  problem(Some(span), "E4402", text)
+}
+
+## `()` if the block is empty or ends with a binding.
+fn infer_block(g: Env, block: Block, span: Span, expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  (block.stmts, block.tail) match {
+    ([SLocalFn(f)], Some(call)) where local_of(g.x, f.local).kind == LoopLocal -> infer_loop(
+      g,
+      f,
+      call,
+      expected,
+    )
+    (stmts, tail) -> {
+      stmts.each(|s| {
+        s match {
+          SLet(pat, annotation, value) -> {
+            written = annotation.map(|t| lower_type(g, t))
+            ty = infer_or_check(g, value, written)
+            bind_pat(g, pat, ty)
+            to_cover(BindingSite(pat, ty))
+          }
+          SLocalFn(f) -> {
+            ret = local_fn_head(g, f)
+            local_fn_body(g, f, ret)
+          }
+          SExpr(inner) -> {
+            _ = infer_expr(g, inner)
+          }
+        }
+      })
+      tail match {
+        Some(last) -> infer_or_check(g, last, expected)
+        None       -> unit_at(g, span, expected)
+      }
+    }
+  }
+}
+
+fn to_cover(site: CoverageSite) -> () uses { State[Body] } {
+  upd_later(|l| Later(coverage: [site, ..l.coverage], ..l))
+}
+
+## `()`, placed at the expected type if there is one.
+fn unit_at(g: Env, span: Span, expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  expected match {
+    Some(ty) -> coerce_at(g, span, ty, UNIT)
+    None     -> ()
+  }
+  UNIT
+}
+
+fn infer_if(g: Env, cond: Int, yes: Int, no: Option[Int], span: Span, expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  check_expr(g, cond, BOOL)
+  (no, expected) match {
+    (Some(other), Some(ty)) -> {
+      check_expr(g, yes, ty)
+      check_expr(g, other, ty)
+      ty
+    }
+    (Some(other), None) -> {
+      a = infer_expr(g, yes)
+      b = infer_expr(g, other)
+      join_at(g, span_of(g, other), a, b)
+    }
+    (None, _) -> {
+      check_expr(g, yes, UNIT)
+      unit_at(g, span, expected)
+    }
+  }
+}
+
+fn infer_binary(g: Env, expr: Int, op: BinaryOp, lhs: Int, rhs: Int, span: Span) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  same_types = || {
+    ty = infer_expr(g, lhs)
+    check_expr(g, rhs, ty)
+    ty
+  }
+  compared = |needed: String| {
+    ty = same_types()
+    require_prelude_trait(g, ty, needed, span)
+    BOOL
+  }
+  logical = || {
+    check_expr(g, lhs, BOOL)
+    check_expr(g, rhs, BOOL)
+    BOOL
+  }
+  op match {
+    OpEq   -> compared("Eq")
+    OpNe   -> compared("Eq")
+    OpLt   -> compared("Ord")
+    OpLe   -> compared("Ord")
+    OpGt   -> compared("Ord")
+    OpGe   -> compared("Ord")
+    OpAnd  -> logical()
+    OpOr   -> logical()
+    OpPipe -> infer_pipe(g, expr, lhs, rhs, span)
+    # Arithmetic: both sides have the same numeric type.
+    _ -> {
+      ty = same_types()
+      require_number(NumConstraint(ty, span, Numeric, None))
+      ty
+    }
+  }
+}
+
+## `x |> f(a)` is `f(x, a)`, and `x |> f` is `f(x)`. The arguments are recorded on the pipe.
+fn infer_pipe(g: Env, expr: Int, lhs: Int, rhs: Int, span: Span) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
   piped = Arg(None, lhs, False)
-  prog().exprs.get(rhs).map(|e| e.kind) match {
-    Some(ECall(callee, args)) -> {
-      ty = infer_call(expr, callee, [piped, ..args], span)
-      # Also record the rewritten call's type on the right side's call expression.
+  expr_of(g.x, rhs).kind match {
+    ECall(callee, args) -> {
+      ty = infer_call(g, expr, callee, [piped, ..args], span)
+      # The call on the right has the type of the call that it becomes.
       record(rhs, ty)
       ty
     }
-    _ -> infer_call(expr, rhs, [piped], span)
+    _ -> infer_call(g, expr, rhs, [piped], span)
   }
 }
 
-## If the expected type is a function type with the same number of parameters, its parameter
-## types go to the lambda's parameters first. The body's E and R are enclosed in fresh set
-## variables of the function type.
-fn infer_lambda(expr: Int, params: List[Param], body: Int, span: Span, expected: Option[Ty]) -> Ty {
-  expected_fn = expected.map(shallow_resolve) match {
-    Some(TyFn(f)) if f.params.length() == params.length() -> Some(f)
-    _                                                     -> None
-  }
-  outer = bs().binder
-  set_binder(Some(expr))
-  param_tys = params.enumerate().map(|(i, p)| {
-    from_context = expected_fn.and_then(|f| f.params.get(i))
-    ty = (p.ty, from_context) match {
-      (Some(annotation), ctx) -> {
-        t = lower_type(annotation)
-        ctx match {
-          Some(c) -> coerce_at(local_span(p.local), c, t)
-          None    -> ()
-        }
-        t
-      }
-      (None, Some(c)) -> c
-      (None, None)    -> new_var()
-    }
-    set_local(p.local, ty)
-    ty
-  })
-  ret_ty = expected_fn match {
-    Some(f) -> {
-      check_expr(body, f.ret)
-      f.ret
-    }
-    None -> infer_expr(body)
-  }
-  set_binder(outer)
-  row = new_row_var()
-  uses = new_row_var()
-  bupd(|b| BodyState(lambda_rows: b.lambda_rows.insert(expr, (row, uses)), ..b))
-  ty = func(param_tys, ret_ty, var_row(row), var_row(uses))
-  origin = Coerce(Some(span), bs().current)
-  (expected, expected_fn) match {
-    (_, Some(f)) -> {
-      add_subset(var_row(row), f.fails, origin)
-      add_subset_of(Effects, var_row(uses), f.uses, origin)
-    }
-    (Some(want), None) -> coerce_at(span, want, ty)
-    (None, None)       -> ()
-  }
-  ty
-}
-
-## All elements have the same type, and `..rest` is a list of it (spec 2.4).
-fn infer_list(elems: List[Int], rest: Option[Int], span: Span, expected: Option[Ty]) -> Ty {
-  from_context = expected.map(shallow_resolve) match {
+## All elements have the same type. The element type of an expected list is passed to each first.
+fn infer_list(g: Env, elems: List[Int], rest: Option[Int], span: Span, expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  given = expected.map(shallow_resolve) match {
     Some(TyList(elem)) -> Some(elem)
     _                  -> None
   }
-  elem_ty = from_context.or(new_var())
-  elems.each(|e| check_expr(e, elem_ty))
+  elem_ty = given match {
+    Some(t) -> t
+    None    -> new_var()
+  }
+  elems.each(|e| check_expr(g, e, elem_ty))
   ty = TyList(elem_ty)
-  when_some(rest, |r| check_expr(r, ty))
-  (expected, from_context) match {
-    (Some(want), None) -> coerce_at(span, want, ty)
-    _                  -> ()
+  rest match {
+    Some(r) -> check_expr(g, r, ty)
+    None    -> ()
+  }
+  (expected, given) match {
+    (Some(t), None) -> coerce_at(g, span, t, ty)
+    _               -> ()
   }
   ty
 }
 
-# ---------------------------------------------------------------------------------------------
-# Fields and method calls (`body/methods.rs`)
-
-## What `x.f` stands for: a value (a field, an operation, or `TyError` once reported), or the
-## function a method call calls.
-enum Dot {
-  DotValue(ty: Ty)
-  DotMethod(def: Int)
-}
-
-enum Field {
-  FieldFound(index: Int, ty: Ty)
-  ## An opaque type outside its module (E0315).
-  FieldOpaque
-  FieldMissing
-  NotARecord
-}
-
-enum FieldTy {
-  Found(index: Int, ty: Ty)
-  NoSuchField
-  NoFieldsHere
-}
-
-fn field_error(name: Label, code: String, message: String) -> Ty {
-  diag(name.span, code, message)
-  TyError
-}
-
-## Looks up `x.f`: a field, then the fns of the module that defines the type of x, then the
-## functions of traits. More than one candidate is E0335; a function not called is E0312.
-fn infer_dot(expr: Int, base: Int, base_ty0: Ty, name: Label, call: Bool) -> Dot {
-  base_ty = shallow_resolve(base_ty0)
-  base_ty match {
-    TyCap(tags) -> DotValue(infer_op(expr, base, tags, name))
-    TyError     -> DotValue(TyError)
-    TyNever     -> DotValue(TyError)
-    TyVar(_) -> {
-      what = if call { "call `#{name.name}`" } else { "access field `#{name.name}`" }
-      DotValue(field_error(name, "E0314", "the type of this value must be known to #{what}"))
-    }
-    _ -> lookup_field(base_ty, name.name) match {
-      # E0334 keeps the fns of the module apart from the fields, so only traits can also be found.
-      FieldFound(index, ty) -> if call && !trait_methods(base_ty, name.name).is_empty() {
-        DotValue(field_error(name, "E0335", "ambiguous method `#{name.name}`"))
-      } else {
-        bupd(|b| BodyState(fields: b.fields.insert(expr, index), ..b))
-        DotValue(ty)
-      }
-      field -> {
-        found = module_methods(base_ty, name.name).append(trait_methods(base_ty, name.name))
-        (found, field) match {
-          ([def], _) if call -> DotMethod(def)
-          ([_], _) -> DotValue(field_error(name, "E0312", "no field `#{name.name}`"))
-          ([_, _, ..], _) -> DotValue(field_error(name, "E0335", "ambiguous method `#{name.name}`"))
-          ([], FieldOpaque) -> DotValue(
-            field_error(name, "E0315", "cannot access field `#{name.name}` of an opaque type"),
-          )
-          ([], FieldMissing) -> DotValue(
-            field_error(name, "E0312", "no field or function `#{name.name}`"),
-          )
-          _        -> DotValue(field_error(name, "E0313", "no field or function `#{name.name}`"))
-        }
-      }
+## The patterns of the arms get the type of the scrutinee, and the types of the arms are joined,
+## starting from `Never`.
+fn infer_match(g: Env, scrutinee: Int, arms: List[Arm], expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  (ty, covered) = infer_logical(g, scrutinee) match {
+    # The patterns are checked against the right operand, which they were written for, so they do not
+    # repeat the mismatch, and coverage is left out.
+    Some(right) -> (right, TyError)
+    None -> {
+      t = infer_expr(g, scrutinee)
+      (t, t)
     }
   }
-}
-
-## Types the call `x.f(args)` of the function `def` found for `x.f` as `M.f(x, args)`.
-fn infer_method_call(
-  expr: Int,
-  callee: Int,
-  base: Int,
-  base_ty: Ty,
-  def: Int,
-  name: Label,
-  args: List[Arg],
-  span: Span,
-) -> Ty {
-  program = prog()
-  check_external(def, name.span)
-  (ty0, targs, trows) = instantiate_def(def, name.span)
-  record_type_args(callee, targs, trows)
-  ty = open_fails(ty0)
-  record(callee, ty)
-  bupd(|b| BodyState(methods: b.methods.insert(callee, def), ..b))
-  shallow_resolve(ty) match {
-    TyFn(f) if !f.params.is_empty() -> {
-      coerce_at(expr_span(base), f.params.get(0).or(TyError), base_ty)
-      labels = Signature.get(bs().sigs, def) match {
-        Some(sig) -> Some(sig.labels.drop(1))
-        None      -> fn_parts(program, def).map(|(ps, _)| param_labels(program, ps.drop(1)))
-      }
-      slots = check_args(Some(name.name), labels, f.params.drop(1), args, span)
-      record_call(expr, [Some(base), ..slots])
-      f.ret
-    }
-    _ -> {
-      args.each(|a| {
-        infer_expr(a.value)
-        ()
-      })
-      TyError
-    }
-  }
-}
-
-## The field `name` of `ty`, if `ty` is a type with fields that can be accessed here.
-fn lookup_field(ty: Ty, name: String) -> Field {
-  ty match {
-    TyNamed(id, args) -> {
-      b = bs()
-      type_def = con_def(b.table, id)
-      data = def_of(b.program, type_def)
-      hidden = data.is_opaque && data.module != b.module
-      field_ty(type_def, args, name) match {
-        NoFieldsHere -> NotARecord
-        _ if hidden  -> FieldOpaque
-        Found(i, t)  -> FieldFound(i, t)
-        NoSuchField  -> FieldMissing
-      }
-    }
-    _ -> NotARecord
-  }
-}
-
-## The type of field `field` of the type definition applied to `args`, from the constructor's
-## declared type.
-fn field_ty(type_def: Int, args: List[Ty], field: String) -> FieldTy {
-  program = prog()
-  ctor = program.items.get(type_def) match {
-    Some(IType(t))    -> t.ctor
-    # An error is its own constructor.
-    Some(IError(_))   -> Some(type_def)
-    Some(IHandler(h)) -> h.ctor
-    _                 -> None
-  }
-  no_ctor = program.items.get(type_def) match {
-    Some(IHandler(_)) -> NoSuchField
-    _                 -> NoFieldsHere
-  }
-  ctor match {
-    None -> no_ctor
-    Some(c) -> Signature.get(bs().sigs, c) match {
-      None -> NoFieldsHere
-      Some(sig) -> sig.scheme.ty match {
-        TyFn(f) -> sig.labels.find_index(|l| l == Some(field)) match {
-          Some(i) -> Found(i, substitute_bound(f.params.get(i).or(TyError), args))
-          None    -> NoSuchField
-        }
-        # A type or error without fields.
-        _ -> NoSuchField
-      }
-    }
-  }
-}
-
-## The head of a type: the definition of a named type, a primitive's or List's Prelude type.
-fn head_def(ty: Ty) -> Option[Int] {
-  b = bs()
-  ty match {
-    TyNamed(id, _)   -> Some(con_def(b.table, id))
-    TyPrim(Ty.PUnit) -> None
-    TyPrim(p)        -> prelude_def(b.program, Ty.prim_name(p))
-    TyList(_)        -> prelude_def(b.program, "List")
-    _                -> None
-  }
-}
-
-## The fns `name` of the module that defines the head of `ty`, whose first parameter has that
-## head. Outside that module, only pub fns.
-fn module_methods(ty: Ty, name: String) -> List[Int] {
-  program = prog()
-  head_def(ty) match {
-    None -> []
-    Some(head) -> defining_module(program, head) match {
-      None -> []
-      Some(m) -> {
-        here = bs().module == SourceModule(m)
-        program.modules.get(m).map(|items| items.items).or([]).filter(|def| {
-          data = def_of(program, def)
-          data.kind == FnKind
-            && data.name == name
-            && (data.is_pub || here)
-            && first_param_head(def) == Some(head)
-        })
-      }
-    }
-  }
-}
-
-## The head of the type of the first parameter of the fn `def`; for a fn whose type is not known
-## yet, the type written in its declaration.
-fn first_param_head(def: Int) -> Option[Int] {
-  program = prog()
-  known = Signature.get(bs().sigs, def).map(|s| s.scheme.ty) match {
-    Some(t) -> Some(t)
-    None    -> pending_of(def).map(|p| p.ty)
-  }
-  known match {
-    Some(ty) -> shallow_resolve(ty) match {
-      TyFn(f) -> f.params.get(0).map(shallow_resolve).and_then(head_def)
-      _       -> None
-    }
-    None -> written_first_param(program, def)
-  }
-}
-
-fn written_first_param(program: Program, def: Int) -> Option[Int] {
-  program.items.get(def) match {
-    Some(IFn(f)) -> f.sig.params.head().and_then(|p| p.ty).and_then(
-      |t| program.types.get(t),
-    ) match {
-      Some(r) -> r.kind match {
-        TPath(ResDef(d), _) if def_of(program, d).kind != TypeParamKind -> Some(d)
-        _                                                               -> None
-      }
-      None -> None
-    }
-    _ -> None
-  }
-}
-
-## The type of a capability operation `log.info` (spec 8.2): the declared operation type with the
-## effect's type parameters replaced by the capability's type arguments, and the effect in R.
-fn infer_op(expr: Int, base: Int, tags: List[Tag], name: Label) -> Ty {
-  program = prog()
-  sigs = bs().sigs
-  if is_upper(name.name) {
-    infer_cap_member(expr, base, tags, name)
-  } else {
-    found = tags.filter_map(|t| {
-      effect_ops(program, t.def).find(|op| def_of(program, op).name == name.name).map(|op| (t, op))
-    }).head()
-    found match {
-      None -> field_error(name, "E0401", "no operation `#{name.name}`")
-      Some((tag, op)) -> {
-        bupd(|s| BodyState(ops: s.ops.insert(expr, op), ..s))
-        args = base_of(sigs, tag).args
-        Signature.get(sigs, op).map(|sig| {
-          n = if args.length() < sig.scheme.params.length() {
-            args.length()
-          } else {
-            sig.scheme.params.length()
-          }
-          (fresh, fresh_rows) = fresh_args(sig.scheme.params.drop(n))
-          record_type_args(expr, fresh, [])
-          own = args.take(n)
-          rows = own.enumerate().map(|(i, a)| {
-            a match {
-              TySet(_, row) -> row
-              _             -> Ty.row_of([RBound(i)])
-            }
-          })
-          substitute(sig.scheme.ty, own.append(fresh), rows.append(fresh_rows))
-        }) match {
-          Some(TyFn(f)) -> func(f.params, f.ret, f.fails, op_uses(base, tag, op))
-          _             -> TyError
-        }
-      }
-    }
-  }
-}
-
-fn tag_row_of(tag: Tag) -> Row {
-  Ty.row_of([RTag(tag)])
-}
-
-fn cap_elem(local: Int, tag: Tag) -> CapElem {
-  CapElem(local, prog().locals.get(local).map(|l| l.name).or(""), tag)
-}
-
-## The R of calling the operation `op` of `tag` through the capability `base`: the capability of
-## a captured variable or a parameter of the function (`[effect.use]`), the handler's `self` for a
-## capability in one of its fields, or else the effect.
-fn op_uses(base: Int, tag: Tag, op: Int) -> Row {
-  program = prog()
-  named_capability(base) match {
-    Some(local) -> Ty.row_of([RCap(cap_elem(local, tag))])
-    None -> self_field(base) match {
-      Some((self_local, field)) -> {
-        b = bs()
-        in_release = b.current.and_then(|def| {
-          program.items.get(def) match {
-            Some(IHandler(h)) -> h.release.map(|(l, _)| l)
-            _                 -> None
-          }
-        })
-          == Some(self_local)
-        bupd(|s| BodyState(use_bound: s.use_bound.insert(self_local, True), ..s))
-        row = Ty.row_of([RCap(CapElem(self_local, "self.#{field}", tag))])
-        is_suspend = program.items.get(op) match {
-          Some(IOp(o)) -> o.sig.is_suspend
-          _            -> False
-        }
-        async_def = if in_release && is_suspend { prelude_def(program, "Async") } else { None }
-        async_def.map(|a| insert(row, RTag(Tag(a, [])))).or(row)
-      }
-      None -> tag_row_of(tag)
-    }
-  }
-}
-
-## For a field of the implicit `self` of a handler (`self.inner`), `self` and the field.
-fn self_field(expr: Int) -> Option[(Int, String)] {
-  program = prog()
-  program.exprs.get(expr).map(|e| e.kind) match {
-    Some(EField(base, name)) -> program.exprs.get(base).map(|e| e.kind) match {
-      Some(EPath(ResLocal(l))) if program.locals.get(l).map(|d| d.kind == Hir.SelfLocal).or(
-        False,
-      ) -> Some((l, name.name))
-      _ -> None
-    }
-    _ -> None
-  }
-}
-
-fn is_upper(s: String) -> Bool {
-  s.code_points().head().map(|c| c >= 65 && c <= 90).or(False)
-}
-
-## Opening the handler member `name` through a capability (`fs.Open`).
-fn infer_cap_member(expr: Int, base: Int, tags: List[Tag], name: Label) -> Ty {
-  program = prog()
-  sigs = bs().sigs
-  found = tags.filter_map(|t| {
-    effect_members(program, t.def).find(|m| def_of(program, m).name == name.name).map(|m| (t, m))
-  }).head()
-  found match {
-    None -> field_error(name, "E0401", "no operation `#{name.name}`")
-    Some((tag, member)) -> {
-      check_member_open(expr, member, name.span)
-      args = base_of(sigs, tag).args
-      Signature.get(sigs, member).map(|sig| substitute_bound(sig.scheme.ty, args)) match {
-        Some(TyFn(f)) -> {
-          uses = named_capability(base).map(|l| Ty.row_of([RCap(cap_elem(l, tag))])).or(
-            tag_row_of(tag),
-          )
-          func(f.params, f.ret, f.fails, uses)
-        }
-        _ -> TyError
-      }
-    }
-  }
-}
-
-## The type of an update `C(f: e, ..base)` (spec 5.3). The constructor's type is instantiated
-## twice, for the value built and for `base`; unwritten fields are carried over from `base`.
-fn infer_update(expr: Int, ctor: Int, fields: List[Arg], base: Int) -> Ty {
-  program = prog()
-  ctor_ty = infer_expr(ctor)
-  infer_all = || fields.each(|f| {
-    infer_expr(f.value)
-    ()
-  })
-  program.exprs.get(ctor).map(|c| c.kind) match {
-    Some(EPath(ResDef(ctor_def))) -> shallow_resolve(ctor_ty) match {
-      TyFn(made) -> Signature.get(bs().sigs, ctor_def) match {
-        None -> TyError
-        Some(sig) -> Infer.instantiate(sig.scheme) match {
-          TyFn(from) -> {
-            check_expr(base, from.ret)
-            written = fields.fold([], |done, f| {
-              f.label match {
-                None -> {
-                  infer_expr(f.value)
-                  done
-                }
-                Some(l) -> sig.labels.find_index(|x| x == Some(l.name)) match {
-                  Some(i) if done.any(|j| j == i) -> {
-                    diag(l.span, "E0307", "argument `#{l.name}` given more than once")
-                    infer_expr(f.value)
-                    done
-                  }
-                  Some(i) -> {
-                    check_expr(f.value, made.params.get(i).or(TyError))
-                    done.append([i])
-                  }
-                  None -> {
-                    diag(l.span, "E0312", "no field `#{l.name}`")
-                    infer_expr(f.value)
-                    done
-                  }
-                }
-              }
-            })
-            base_span = expr_span(base)
-            made.params.enumerate().each(|(i, p)| {
-              if !written.any(|j| j == i) {
-                coerce_at(base_span, p, from.params.get(i).or(TyError))
-              }
-            })
-            made.ret
-          }
-          _ -> TyError
-        }
-      }
-      # A constructor without fields.
-      _ -> {
-        check_expr(base, ctor_ty)
-        infer_all()
-        ctor_ty
-      }
-    }
-    _ -> {
-      infer_all()
-      infer_expr(base)
-      TyError
-    }
-  }
-}
-
-## `!` takes Bool, `-` a number (spec 6.6).
-fn infer_unary(op: UnaryOp, operand: Int, span: Span) -> Ty {
-  op match {
-    OpNot -> {
-      check_expr(operand, BOOL)
-      BOOL
-    }
-    OpNeg -> {
-      ty = infer_expr(operand)
-      require_numeric(ty, span)
-      ty
-    }
-  }
-}
-
-## Each arm's pattern gets the scrutinee type; the arm bodies' types are joined from Never. An
-## expected type goes to each arm body.
-fn infer_match(scrutinee: Int, arms: List[Arm], expected: Option[Ty]) -> Ty {
-  scrutinee_ty = infer_expr(scrutinee)
-  add_coverage(MatchSite(scrutinee, scrutinee_ty, arms))
+  to_cover(MatchSite(scrutinee, covered, arms))
   arms.fold(TyNever, |result, arm| {
-    bind_pat(arm.pat, scrutinee_ty)
-    when_some(arm.guard, |g| check_expr(g, BOOL))
+    bind_pat(g, arm.pat, ty)
+    check_guard(g, arm)
     expected match {
-      Some(want) -> {
-        check_expr(arm.body, want)
-        want
+      Some(t) -> {
+        check_expr(g, arm.body, t)
+        t
       }
       None -> {
-        body_ty = infer_expr(arm.body)
-        join_at(expr_span(arm.body), result, body_ty)
+        found = infer_expr(g, arm.body)
+        join_at(g, span_of(g, arm.body), result, found)
       }
     }
   })
 }
 
-## The type of `escape` (`[error.escape]`): arm patterns are error constructors or `_`, arm results
-## have the inner expression's type or Never. Arms below an arm `_` without a guard are
-## unreachable (W0301).
-fn infer_escape(inner: Int, arms: List[Arm]) -> Ty {
-  program = prog()
-  inner_ty = infer_expr(inner)
-  (result, _, groups) = arms.fold((inner_ty, False, []), |(result, below, groups), arm| {
-    p = program.pats.get(arm.pat)
-    span = p.map(|q| q.span).or(Span(0, 0, 0))
-    if below {
-      Tylower.report_warning(Some(span), "W0301", "unreachable match arm")
-    }
-    (now_below, next_groups) = p.map(|q| q.kind) match {
-      Some(PCtor(ResDef(def), _, _)) if def_of(program, def).kind == ErrorKind -> {
-        ty = self_ty(bs().table, def).or(TyError)
-        bind_pat(arm.pat, ty)
-        (below, if below { groups } else { add_to_group(groups, def, ty, arm) })
+fn check_guard(g: Env, arm: Arm) -> () uses { State[Body], State[Infer], State[Findings] } {
+  arm.guard match {
+    Some(cond) -> check_expr(g, cond, BOOL)
+    None       -> ()
+  }
+}
+
+## A scrutinee `l && r` or `l || r` whose right operand is not Bool. `match` binds more loosely than
+## the operators, so such a right operand is usually the value that the arms were written for: reports
+## one E3001 there, and gives the type of the right operand for the patterns.
+##
+## None for any other scrutinee, and for a right operand that takes the expected type inside: those are
+## inferred as usual, so that a mismatch points inside them.
+fn infer_logical(g: Env, scrutinee: Int) -> Option[Ty]
+  uses { State[Body], State[Infer], State[Findings] } {
+  e = expr_of(g.x, scrutinee)
+  parts = e.kind match {
+    EBinary(OpAnd, lhs, rhs) -> Some(("&&", lhs, rhs))
+    EBinary(OpOr, lhs, rhs)  -> Some(("||", lhs, rhs))
+    _                        -> None
+  }
+  parts match {
+    Some((op, lhs, rhs)) where !takes_expected(expr_of(g.x, rhs)) -> {
+      Infer.push_hint(e.span)
+      check_expr(g, lhs, BOOL)
+      right = infer_expr(g, rhs)
+      at = span_of(g, rhs)
+      found = Infer.resolve(right)
+      fits = found match {
+        TyPrim(PBool) -> True
+        TyVar(_)      -> True
+        TyNever       -> True
+        TyError       -> True
+        TyBound(_)    -> True
+        _             -> False
       }
-      Some(PWild) -> {
-        bind_pat(arm.pat, TyError)
+      arms_ty = if fits {
+        coerce_at(g, at, BOOL, right)
+        BOOL
+      } else {
+        report(
+          match_on_logical(
+            g,
+            mismatch(g.x, at, TypeError(BOOL, found, Mismatch(BOOL, found))),
+            op,
+            e.span,
+            at,
+          ),
+        )
+        right
+      }
+      Infer.pop_hint()
+      record(scrutinee, BOOL)
+      Some(arms_ty)
+    }
+    _ -> None
+  }
+}
+
+## The note names the whole scrutinee, and the help puts the right operand and the `match` in
+## parentheses. The source is quoted only when it is on one line.
+fn match_on_logical(g: Env, d: Facts.TyDiag, op: String, whole: Span, rhs: Span) -> Facts.TyDiag {
+  text = g.text
+  parts = text(Span(whole.module, whole.start, rhs.start)).trim().split(op)
+  left = String.join(parts.take(parts.length() - 1), op).trim()
+  (scrutinee, right) = (text(whole), text(rhs))
+  if [scrutinee, left, right].any(|s| s.contains("\n")) {
+    with_help(
+      with_note(
+        d,
+        "the scrutinee of this `match` is the whole `#{op}` expression, because `match` binds more loosely than `#{op}`",
+      ),
+      "to match on the right operand of `#{op}` only, enclose it and the `match` in parentheses",
+    )
+  } else {
+    with_help(
+      with_note(
+        d,
+        "the scrutinee of this `match` is `#{scrutinee}`, because `match` binds more loosely than `#{op}`",
+      ),
+      "to match on `#{right}` only, write `#{left} #{op} (#{right} match { ... })`",
+    )
+  }
+}
+
+## `escape`: the patterns of the arms are error constructors, or `_`. The whole has the type of the
+## inner expression. Which errors are caught is found with E.
+##
+## Every arm below a `_` without a guard is unreachable (W3101), reported here and left out of the
+## groups by error, so that it is reported once.
+fn infer_escape(g: Env, inner: Int, arms: List[Arm]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  inner_ty = infer_expr(g, inner)
+  begin: (Ty, List[(Int, Ty, List[Arm])], Bool) = (inner_ty, [], False)
+  not_error = |span: Span, text: String| report(problem(Some(span), "E3203", text))
+  (result, groups, _) = arms.fold(begin, |(result, groups, below), arm| {
+    p = pat_of(x, arm.pat)
+    if below { report(warning(Some(p.span), "W3101", "unreachable match arm")) }
+    (more, now_below) = p.kind match {
+      PCtor(ResDef(def), _, _) where kind_of(x, def) == ErrorKind -> {
+        # The sets of the fields of the error come from the tag in E.
+        ty = fresh_hidden_caps(g, def, self_ty(x, def).or(TyError))
+        bind_pat(g, arm.pat, ty)
+        if below { (groups, below) } else { (add_arm(groups, def, ty, arm), below) }
+      }
+      # `_` binds nothing, so its type is never read.
+      PWild -> {
+        bind_pat(g, arm.pat, TyError)
         arm.guard match {
-          Some(g) -> {
-            diag(expr_span(g), "E0320", "an `escape` arm `_` cannot have a guard")
-            (below, groups)
+          Some(cond) -> {
+            not_error(span_of(g, cond), "a `_` escape arm cannot have a guard")
+            (groups, below)
           }
-          None -> (True, groups)
+          None -> (groups, True)
         }
       }
-      Some(PCtor(_, _, _)) -> {
-        bind_pat(arm.pat, TyError)
-        (below, groups)
+      PCtor(_, _, _) -> {
+        bind_pat(g, arm.pat, TyError)
+        (groups, below)
       }
-      Some(PMissing) -> {
-        bind_pat(arm.pat, TyError)
-        (below, groups)
+      PMissing -> {
+        bind_pat(g, arm.pat, TyError)
+        (groups, below)
       }
       _ -> {
-        diag(span, "E0320", "an `escape` arm must be an error constructor or `_`")
-        bind_pat(arm.pat, TyError)
-        (below, groups)
+        not_error(p.span, "escape arms must match an error constructor or `_`")
+        bind_pat(g, arm.pat, TyError)
+        (groups, below)
       }
     }
-    when_some(arm.guard, |g| check_expr(g, BOOL))
-    body_ty = infer_expr(arm.body)
-    (join_at(expr_span(arm.body), result, body_ty), now_below, next_groups)
+    check_guard(g, arm)
+    found = infer_expr(g, arm.body)
+    (join_at(g, span_of(g, arm.body), result, found), more, now_below)
   })
-  add_coverage(EscapeSite(groups.map(|(_, ty, group)| (ty, group))))
+  to_cover(EscapeSite(groups.map(|(_, ty, own)| (ty, own))))
   result
 }
 
-fn add_to_group(
+fn add_arm(
   groups: List[(Int, Ty, List[Arm])],
   def: Int,
   ty: Ty,
   arm: Arm,
 ) -> List[(Int, Ty, List[Arm])] {
   if groups.any(|(d, _, _)| d == def) {
-    groups.map(|(d, t, g)| if d == def { (d, t, g.append([arm])) } else { (d, t, g) })
+    groups.map(|(d, t, own)| if d == def { (d, t, own.append([arm])) } else { (d, t, own) })
   } else {
     groups.append([(def, ty, [arm])])
   }
 }
 
-fn add_coverage(site: CoverageSite) -> () {
-  bupd(|b| BodyState(coverage: [site, ..b.coverage], ..b))
+# ---------------------------------------------------------------------------------------------
+# Postfix `!` and `?`
+
+## The type of `e!` for an operand of type `ty`, or None when `!` does not apply to it.
+fn divert_result(g: Env, ty: Ty) -> Option[Ty] {
+  ty match {
+    TyNamed(con, args) where (
+      Some(con) == g.known.option || Some(con) == g.known.result
+    ) -> (args.head())
+    TyNever -> Some(TyNever)
+    TyError -> Some(TyError)
+    _       -> None
+  }
 }
 
-## Checks match exhaustiveness, redundant arms, and that binding patterns always succeed (spec
-## 6.3, 6.5). Skipped when the type is broken, since another error has been reported.
-fn check_coverage() -> () {
-  b = bs()
-  shapes = Coverage.Shapes(b.program, b.table, b.sigs)
-  pat_span = |pat: Int| b.program.pats.get(pat).map(|p| p.span).or(Span(0, 0, 0))
-  unreachable = |arms: List[Arm], redundant: List[Int]| {
-    redundant.each(|i| {
-      when_some(arms.get(i), |arm| {
-        Tylower.report_warning(Some(pat_span(arm.pat)), "W0301", "unreachable match arm")
-      })
-    })
+fn cannot_divert(g: Env, span: Span, found: Ty) -> Facts.TyDiag {
+  with_note(
+    problem(Some(span), "E3204", "cannot apply `!` to value of type `#{show(g.x, [], found)}`"),
+    OPERATORS_NOTE,
+  )
+}
+
+fn infer_divert(g: Env, expr: Int, operand: Int) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  ty = shallow_resolve(infer_expr(g, operand))
+  (divert_result(g, ty), ty) match {
+    (Some(result), _) -> result
+    # Decided once the types of the group are inferred.
+    (None, TyVar(_)) -> {
+      result = new_var()
+      upd_later(|l| Later(diverts: [PendingDivert(expr, operand, result), ..l.diverts], ..l))
+      result
+    }
+    _ -> {
+      report(cannot_divert(g, span_of(g, expr), Infer.resolve(ty)))
+      TyError
+    }
   }
-  b.coverage.reverse().each(|site| {
-    site match {
-      MatchSite(scrutinee, ty0, arms) -> {
-        ty = resolve(ty0)
-        if ty != TyError {
-          r = Coverage.check_arms(shapes, ty, arms)
-          if r.missing {
-            diag(expr_span(scrutinee), "E0303", "non-exhaustive match")
-          }
-          unreachable(arms, r.redundant)
-        }
-      }
-      EscapeSite(groups) -> groups.each(|(ty, arms)| {
-        unreachable(arms, Coverage.check_arms(shapes, ty, arms).redundant)
-      })
-      BindingSite(pat, ty0) -> {
-        ty = resolve(ty0)
-        if ty != TyError && Coverage.refutable(shapes, pat, ty) {
-          diag(pat_span(pat), "E0317", "this pattern can fail")
-        }
+}
+
+## Decides the postfix `!` whose operand's type was not known where they were inferred.
+pub fn finish_diverts(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  waiting = BodyState.later().diverts.reverse()
+  upd_later(|l| Later(diverts: [], ..l))
+  waiting.each(|d| {
+    ty = shallow_resolve(type_of(d.operand))
+    span = span_of(g, d.expr)
+    result = divert_result(g, ty) match {
+      Some(r) -> r
+      None -> {
+        report(cannot_divert(g, span, Infer.resolve(ty)))
+        TyError
       }
     }
+    coerce_at(g, span, d.result, result)
   })
 }
 
-# ---------------------------------------------------------------------------------------------
-# Patterns
-
-## Also records the types of the variables the pattern binds. `ty` is the incoming value's type,
-## the expected side.
-fn bind_pat(pat: Int, ty: Ty) -> () {
-  bupd(|b| BodyState(pat_tys: b.pat_tys.insert(pat, ty), ..b))
-  program = prog()
-  program.pats.get(pat) match {
-    None -> ()
-    Some(p) -> p.kind match {
-      PBind(local)                   -> set_local(local, ty)
-      PUnit                          -> coerce_at(p.span, ty, UNIT)
-      PLit(lit)                      -> coerce_at(p.span, ty, lit_ty(lit, p.span))
-      PConst(ResDef(def)) -> {
-        (const_ty, _, _) = instantiate_def(def, p.span)
-        coerce_at(p.span, ty, const_ty)
-      }
-      PTuple(elems) -> {
-        tys = elems.map(|_| new_var())
-        coerce_at(p.span, ty, TyTuple(tys))
-        elems.zip(tys).each(|(e, t)| bind_pat(e, t))
-      }
-      PList(elems, rest) -> {
-        elem_ty = new_var()
-        coerce_at(p.span, ty, TyList(elem_ty))
-        elems.each(|e| bind_pat(e, elem_ty))
-        when_some(rest.and_then(|r| r.binding), |local| set_local(local, TyList(elem_ty)))
-      }
-      PCtor(ResDef(def), args, rest) -> bind_ctor_pat(pat, def, args.or([]), rest, ty, p.span)
-      _                              -> ()
+## `e?T?` is a Result, and `e?` an Option.
+fn infer_rejoin(g: Env, expr: Int, operand: Int, tag: Option[(Res, Span)]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  value = infer_expr(g, operand)
+  made = |con: Option[Int], args: List[Ty]| con.map(|c| TyNamed(c, args)).or(TyError)
+  tag match {
+    Some((ResDef(t), _)) -> made(g.known.result, [value, self_ty(g.x, t).or(TyError)])
+    # Not an error type (E2106).
+    Some(_)              -> TyError
+    None -> {
+      upd_later(|l| Later(rejoins: [(expr, operand), ..l.rejoins], ..l))
+      made(g.known.option, [value])
     }
   }
 }
 
-## Constructor patterns: instantiates the constructor's type, checks the constructed type against
-## `ty`, and passes types to the fields. Omitting fields without `..` is E0308.
-fn bind_ctor_pat(pat: Int, def: Int, args: List[PatArg], rest: Bool, ty: Ty, span: Span) -> () {
-  program = prog()
-  (ctor_ty, _, _) = instantiate_def(def, span)
-  labels = Signature.get(bs().sigs, def).map(|s| s.labels)
-  (field_tys, made_ty) = shallow_resolve(ctor_ty) match {
-    TyFn(f) -> (f.params, f.ret)
-    other   -> ([], other)
+# ---------------------------------------------------------------------------------------------
+# Calls
+
+## The name and labels of a definition that is called.
+type Called(name: Option[String], labels: Option[List[Option[String]]])
+
+fn called(g: Env, def: Int) -> Called {
+  Called(Some(name_of(g.x, def)), sig_of(g.sigs, def).map(|s| s.labels))
+}
+
+## Infers a call. The arguments in the order of the parameters are recorded on `expr`, the call or the
+## pipe.
+fn infer_call(g: Env, expr: Int, callee: Int, args: List[Arg], span: Span) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  # A handler member is opened by calling it (`Files.Open(p)`, `fs.Open(p)`).
+  expr_of(g.x, callee).kind match {
+    # `x.f(a)` may be a method call.
+    EField(base, name) -> {
+      base_ty = infer_expr(g, base)
+      upd_here(|h| Here(callee:, ..h))
+      infer_dot(g, callee, base, base_ty, name, True) match {
+        Method(def) -> infer_method(g, expr, callee, (base, base_ty), def, name, args, span)
+        Value(ty) -> {
+          record(callee, ty)
+          call_value(g, expr, callee, ty, args, span)
+        }
+      }
+    }
+    _ -> {
+      upd_here(|h| Here(callee:, ..h))
+      ty = infer_expr(g, callee)
+      call_value(g, expr, callee, ty, args, span)
+    }
   }
-  name = def_of(program, def).name
-  assigned = assign_args(Some(name), labels, field_tys.length(), args.map(|a| (a.label, a.pat)))
-  count_message = "pattern `#{name}` has #{field_tys.length()} fields, found #{args.length()}"
-  if !assigned.reported {
-    if assigned.too_many {
-      diag(span, "E0309", count_message)
-    } else if has_missing(assigned) && !rest {
-      missing = assigned.slots.zip(labels.or([])).filter_map(|(slot, label)| {
-        if slot.is_none() { label } else { None }
-      })
-      if missing.is_empty() {
-        diag(span, "E0309", count_message)
+}
+
+fn infer_args(g: Env, args: List[Arg]) -> () uses { State[Body], State[Infer], State[Findings] } {
+  args.each(|a| {
+    _ = infer_expr(g, a.value)
+  })
+}
+
+fn record_call(expr: Int, slots: List[Option[Int]]) -> () uses { State[Body] } {
+  upd_typed(|t| Typed(calls: t.calls.insert(expr, slots), ..t))
+}
+
+## Calls the value `callee` of type `ty`.
+fn call_value(g: Env, expr: Int, callee: Int, ty: Ty, args: List[Arg], span: Span) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  if is_not_for_source(g, ty, args) {
+    report_for_source(g, callee, ty, args)
+    TyError
+  } else {
+    shallow_resolve(ty) match {
+      TyError -> {
+        infer_args(g, args)
+        TyError
+      }
+      resolved -> {
+        f = resolved match {
+          # A function of a quantified type takes the sets of its arguments, as a capability
+          # parameter does: each call puts a fresh set variable in their place. The type of the
+          # callee is recorded opened, so that its R names them.
+          TyFn(f) where quantifies(f) -> {
+            opened = open_quantified(f, quantified(f).map(|(i, _)| (i, fresh_row())))
+            record(callee, TyFn(opened))
+            opened
+          }
+          TyFn(f) -> f
+          _ -> {
+            f = FnTy(args.map(|_| new_var()), new_var(), fresh_row(), fresh_row())
+            coerce_at(g, span_of(g, callee), TyFn(f), ty)
+            f
+          }
+        }
+        slots = check_args(g, callee_of(g, callee), f.params, args, span, Some(f.uses))
+        record_call(expr, slots)
+        f.ret
+      }
+    }
+  }
+}
+
+## The name and labels that a callee gives its arguments: those of a definition referred to by name,
+## of a local fn, or of the operation or handler member of a capability.
+fn callee_of(g: Env, callee: Int) -> Called uses { State[Body] } {
+  expr_of(g.x, callee).kind match {
+    EPath(ResDef(def)) -> called(g, def)
+    EPath(ResLocal(l)) -> group().local_fns.get(l) match {
+      Some(info) -> Called(Some(local_of(g.x, l).name), Some(info.labels))
+      None       -> Called(None, None)
+    }
+    _ -> {
+      t = typed()
+      op = t.ops.get(callee) match {
+        Some(d) -> Some(d)
+        None    -> t.opens.get(callee)
+      }
+      op.map(|d| called(g, d)).or(Called(None, None))
+    }
+  }
+}
+
+## Types the call `x.f(args)` of the function `def` found for the callee `x.f` as `M.f(x, args)`. x is
+## checked against the first parameter: only the head of its type was needed to find `def`.
+fn infer_method(
+  g: Env,
+  expr: Int,
+  callee: Int,
+  receiver: (Int, Ty),
+  def: Int,
+  name: Label,
+  args: List[Arg],
+  span: Span,
+) -> Ty uses { State[Body], State[Infer], State[Findings] } {
+  (base, base_ty) = receiver
+  (plain, tys, rows) = instantiate_def(g, def, name.span)
+  ty = open_fails(plain)
+  upd_typed(
+    |t| Typed(
+      type_args: if tys.is_empty() { t.type_args } else { t.type_args.insert(callee, tys) },
+      type_rows: if rows.is_empty() { t.type_rows } else { t.type_rows.insert(callee, rows) },
+      methods: t.methods.insert(callee, def),
+      ..t,
+    ),
+  )
+  record(callee, ty)
+  shallow_resolve(ty) match {
+    TyFn(FnTy([first, ..params], ret, _, used)) -> {
+      coerce_at(g, span_of(g, base), first, base_ty)
+      # A fn of the same group without a declared type has no signature yet.
+      labels = sig_of(g.sigs, def) match {
+        Some(sig) -> Some(sig.labels.drop(1))
+        None      -> fn_parts(g.x, def).map(|p| param_labels(g.x, p.params.drop(1)))
+      }
+      slots = check_args(g, Called(Some(name.name), labels), params, args, span, Some(used))
+      record_call(expr, [Some(base), ..slots])
+      ret
+    }
+    _ -> {
+      infer_args(g, args)
+      TyError
+    }
+  }
+}
+
+## Matches `args` to the parameters, reports a wrong number of them at `span`, and checks each against
+## the type of its parameter. Returns them in the order of the parameters. `own` is the R of the
+## function being called.
+fn check_args(
+  g: Env,
+  callee: Called,
+  params: List[Ty],
+  args: List[Arg],
+  span: Span,
+  own: Option[Row],
+) -> List[Option[Int]] uses { State[Body], State[Infer], State[Findings] } {
+  count = params.length()
+  a = assign_args(callee.name, callee.labels, count, args.map(|arg| (arg.label, arg.value)))
+  if !a.reported && (a.too_many || has_missing(a)) {
+    who = callee.name.map(|n| "`#{n}`").or("this function")
+    report(
+      problem(
+        Some(span),
+        "E3101",
+        "wrong number of arguments: #{who} takes #{count}, found #{args.length()}",
+      ),
+    )
+  }
+  a.slots.zip(params).each(|(slot, ty)| {
+    slot match {
+      Some(arg) -> check_arg(g, arg, ty, own)
+      None      -> ()
+    }
+  })
+  a.extra.each(|e| {
+    _ = infer_expr(g, e)
+  })
+  a.slots
+}
+
+fn check_arg(g: Env, arg: Int, ty: Ty, own: Option[Row]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  e = expr_of(g.x, arg)
+  (e.kind, shallow_resolve(ty)) match {
+    (_, TyCap(wanted, caps)) -> check_cap_arg(g, arg, wanted, caps, ty)
+    # A function whose parameter's R writes out an effect that its own R does not have provides that
+    # effect by name to the argument.
+    (ELambda(params, body), TyFn(f)) -> {
+      have = own.map(effect_tags).or([])
+      provided = if own.is_none() {
+        []
       } else {
-        diag(span, "E0308", "pattern `#{name}` does not mention every field")
+        effect_tags(f.uses).filter(|t| !have.any(|o| o.def == t.def))
+      }
+      record(arg, infer_lambda(g, arg, params, body, e.span, Some(ty), provided))
+    }
+    _                        -> check_expr(g, arg, ty)
+  }
+}
+
+## An argument for a parameter of type `use F1 + ... + Fm`. A capability of more effects can be passed:
+## the argument is recorded as narrowed. One without some Fi is E4403.
+fn check_cap_arg(g: Env, arg: Int, wanted: List[Tag], caps: Row, ty: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  inferred = infer_expr(g, arg)
+  actual = self_as_capability(g, arg, inferred)
+  span = span_of(g, arg)
+  shallow_resolve(actual) match {
+    TyCap(have, have_caps) -> {
+      pairs = wanted.map(
+        |w| (w, have.find(|h| h.def == w.def && h.args.length() == w.args.length())),
+      )
+      missing = pairs.filter(|(_, h)| h.is_none()).map(|(w, _)| "`#{name_of(g.x, w.def)}`")
+      if missing.is_empty() {
+        # The type arguments of each effect kept must match, and the capabilities that the argument may
+        # be go into the set of the parameter.
+        pairs.each(|(w, h)| {
+          h match {
+            Some(t) -> coerce_at(g, span, cap([w], caps), cap([t], have_caps))
+            None    -> ()
+          }
+        })
+        if have.length() > wanted.length() {
+          upd_typed(|t| Typed(narrowings: t.narrowings.insert(arg, wanted), ..t))
+        }
+      } else {
+        expected = show(g.x, [], Infer.resolve(ty))
+        found = show(g.x, [], Infer.resolve(actual))
+        report(
+          with_note(
+            problem(
+              Some(span),
+              "E4403",
+              "expected `#{expected}`, found `#{found}`, which does not have #{String.join(missing, ", ")}",
+            ),
+            "a capability can be passed as fewer of its effects, but not as more",
+          ),
+        )
+      }
+    }
+    _ -> coerce_at(g, span, ty, actual)
+  }
+}
+
+## Whether this is the call that a `for` makes of its right side, of type `ty`, and it is known not to
+## be a function that takes a capability of `Yield`.
+fn is_not_for_source(g: Env, ty: Ty, args: List[Arg]) -> Bool uses { State[Body], State[Infer] } {
+  is_source = args match {
+    [arg] -> expr_of(g.x, arg.value).kind match {
+      EPath(ResLocal(l)) -> local_of(g.x, l).kind == ForSourceLocal
+      _                  -> False
+    }
+    _ -> False
+  }
+  is_source
+    && (shallow_resolve(ty) match {
+      TyVar(v) -> Infer.is_int_var(v)
+      TyNever  -> False
+      TyFn(FnTy([param], _, _, _)) -> shallow_resolve(param) match {
+        TyVar(v)       -> Infer.is_int_var(v)
+        TyError        -> False
+        TyCap(tags, _) -> !tags.any(|t| Some(t.def) == g.known.yields)
+        _              -> True
+      }
+      _        -> True
+    })
+}
+
+## Reports the right side of a `for`. The body is checked with the elements of a List, and else with an
+## unknown type, so that nothing more is reported for the same mistake. A right side with an error of
+## its own is not reported.
+fn report_for_source(g: Env, source: Int, ty: Ty, args: List[Arg]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  found = Infer.resolve_for_report(ty)
+  (value, help) = found match {
+    TyList(a) -> (a, "write `Seq.from_list(...)` for the elements of a List")
+    _ -> (TyError, "write a function that takes the capability, like `|out| items(out, ...)`")
+  }
+  args.each(|arg| {
+    shallow_resolve(infer_expr(g, arg.value)) match {
+      TyCap(tags, _) -> tags.filter_map(|t| t.args.head()).each(|given| {
+        _ = Infer.unify(given, value)
+      })
+      _ -> ()
+    }
+  })
+  if found != TyError {
+    report(
+      with_help(
+        problem(
+          Some(span_of(g, source)),
+          "E3001",
+          "type mismatch: expected `fn(use Yield[Y, ()]) -> A`, found `#{show(g.x, [], found)}`",
+        ),
+        help,
+      ),
+    )
+  }
+}
+
+## An update `C(f: e, ..base)`. The type of the constructor is instantiated twice, for the value made
+## and for `base`, since the type arguments may differ. Fields that are not written are carried over
+## from `base`, so their types in both are unified; they are None in the recorded arguments.
+fn infer_update(g: Env, expr: Int, ctor: Int, fields: List[Arg], base: Int) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  ctor_ty = infer_expr(g, ctor)
+  sig = expr_of(g.x, ctor).kind match {
+    EPath(ResDef(def)) -> Some(sig_of(g.sigs, def))
+    _                  -> None
+  }
+  (sig, shallow_resolve(ctor_ty)) match {
+    # Name resolution has reported what is not a constructor.
+    (None, _) -> {
+      infer_args(g, fields)
+      _ = infer_expr(g, base)
+      TyError
+    }
+    (Some(Some(s)), TyFn(made)) -> Infer.instantiate(s.scheme) match {
+      TyFn(from) -> {
+        check_expr(g, base, from.ret)
+        begin: IntMap[Int] = IntMap.empty()
+        written = fields.fold(begin, |done, f| update_field(g, s.labels, made, done, f))
+        at = span_of(g, base)
+        made.params.zip(from.params).enumerate().each(|(i, (to, old))| {
+          if !written.contains(i) { coerce_at(g, at, to, old) }
+        })
+        record_call(expr, made.params.enumerate().map(|(i, _)| written.get(i)))
+        made.ret
+      }
+      _ -> TyError
+    }
+    # A constructor without fields, or without a declared type.
+    _ -> {
+      check_expr(g, base, ctor_ty)
+      infer_args(g, fields)
+      ctor_ty
+    }
+  }
+}
+
+fn update_field(
+  g: Env,
+  labels: List[Option[String]],
+  made: FnTy,
+  done: IntMap[Int],
+  field: Arg,
+) -> IntMap[Int] uses { State[Body], State[Infer], State[Findings] } {
+  skipped = || {
+    _ = infer_expr(g, field.value)
+    done
+  }
+  field.label match {
+    # Name resolution has reported fields written by position.
+    None -> skipped()
+    Some(label) -> labels.find_index(|l| l == Some(label.name)) match {
+      Some(i) where done.contains(i) -> {
+        duplicate_arg(label)
+        skipped()
+      }
+      Some(i) -> {
+        check_expr(g, field.value, made.params.get(i).or(TyError))
+        done.insert(i, field.value)
+      }
+      None -> {
+        _ = broken(
+          label,
+          "E3106",
+          "no field `#{label.name}` on type `#{show(g.x, [], Infer.resolve(made.ret))}`",
+        )
+        skipped()
       }
     }
   }
-  assigned.slots.zip(field_tys).each(|(slot, field_ty)| when_some(slot, |q| bind_pat(q, field_ty)))
-  assigned.extra.each(|q| bind_pat(q, TyError))
-  bupd(|b| BodyState(pat_fields: b.pat_fields.insert(pat, assigned.slots), ..b))
-  coerce_at(span, ty, made_ty)
 }
 
 # ---------------------------------------------------------------------------------------------
-# Numbers
+# Lambdas and local fns
 
-## Integers get an Int-or-Int64 type variable, decided by context (spec 2.4).
-fn lit_ty(lit: Literal, span: Span) -> Ty {
-  lit match {
-    LInt(text) -> {
-      ty = new_int_var()
-      bupd(|b| BodyState(numbers: [NumConstraint(ty, span, True, Some(text)), ..b.numbers], ..b))
-      ty
+## A loop expression: the block `{ fn go(p, ...) { body }; go(p: e, ...) }`. The parameters take
+## variables in place of written types, and the call, with the initial values, is checked before the
+## body, so that a type they determine is known in the body.
+fn infer_loop(g: Env, f: LocalFn, call: Int, expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  ret = local_fn_head(g, f)
+  ty = infer_or_check(g, call, expected)
+  local_fn_body(g, f, ret)
+  ty
+}
+
+## Binds the name of a local fn to its type and its parameters to theirs, and returns its return type.
+## The name is bound before the body is checked, so a call to itself in the body has the type being
+## inferred and is not generalized. The declaration itself has no E and R.
+fn local_fn_head(g: Env, f: LocalFn) -> Ty uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  # The parameters belong to the local fn, its name to the enclosing body.
+  outer = here().binders
+  upd_here(|h| Here(binders: [f.body, ..outer], ..h))
+  begin: (Reading, List[Ty]) = (written_here(OmitLocal), [])
+  (scope, tys) = f.sig.params.fold(begin, |(r, acc), p| {
+    (ty, next) = local_param(g, f, p, r)
+    set_local(p.local, ty)
+    (next, [ty, ..acc])
+  })
+  ret = f.sig.ret match {
+    Some(t) -> lower_type(g, t)
+    None    -> new_var()
+  }
+  plain = written_here(OmitEmpty)
+  # With a return type, an omitted `fails` means no errors; an omitted `uses` is inferred. The sets of
+  # the function parameters that the body can call are part of what is declared.
+  fails = if f.sig.ret.is_none() {
+    fresh_row()
+  } else {
+    f.sig.fails match {
+      Some(set) -> {
+        (row, _) = State.run(plain, || lower_error_set(x, set))
+        union(row, scope.local_fails)
+      }
+      None -> scope.local_fails
     }
-    LFloat(_)  -> FLOAT
-    LString(_) -> STRING
+  }
+  used = f.sig.uses match {
+    Some(set) -> {
+      (row, _) = State.run(plain, || lower_effect_set(x, set))
+      union(row, scope.local_uses)
+    }
+    None -> fresh_row()
+  }
+  upd_here(|h| Here(binders: outer, ..h))
+  set_local(f.local, func(tys.reverse(), ret, fails, used))
+  info = LocalFnInfo(
+    param_labels(x, f.sig.params),
+    f.body,
+    fails,
+    used,
+    f.sig.ret.is_some(),
+    f.sig.fails.is_some(),
+    f.sig.uses.is_some(),
+  )
+  upd_group(|s| Group(local_fns: s.local_fns.insert(f.local, info), ..s))
+  ret
+}
+
+fn local_param(g: Env, f: LocalFn, p: Param, r: Reading) -> (Ty, Reading)
+  uses { State[Body], State[Infer], State[Findings] } {
+  p.ty match {
+    Some(t)                                             -> read_in(g.x, r, t)
+    # The parameters of a loop have no written types.
+    None where local_of(g.x, f.local).kind == LoopLocal -> (new_var(), r)
+    None -> {
+      local = local_of(g.x, p.local)
+      report(
+        problem(
+          Some(local.span),
+          "E3006",
+          "parameter `#{local.name}` of a local function needs a type",
+        ),
+      )
+      (TyError, r)
+    }
   }
 }
 
-## Requires Int, Int64 or Float (arithmetic operators, unary minus).
-fn require_numeric(ty: Ty, span: Span) -> () {
-  bupd(|b| BodyState(numbers: [NumConstraint(ty, span, False, None), ..b.numbers], ..b))
+fn local_fn_body(g: Env, f: LocalFn, ret: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  inside = |h: Here| Here(binders: [f.body, ..h.binders], providers: [None, ..h.providers], ..h)
+  with_here(inside, || {
+    Infer.enter_scope(f.body)
+    check_expr(g, f.body, ret)
+    Infer.exit_scope()
+  })
 }
 
-## Undetermined numeric variables become Int (spec 2.4). Integer literals must fit the decided
-## type.
-fn check_numbers() -> () {
-  bs().numbers.reverse().each(|c| {
-    ty = shallow_resolve(c.ty) match {
-      TyVar(_) -> {
-        unify(INT, c.ty)
-        INT
+## If the expected type is a function type with as many parameters, its parameter types are given to
+## the parameters of the lambda. The E and R of the body do not escape: they are in the set variables
+## of the function type. `provided` are the effects that the function called with the lambda provides to
+## it by name.
+fn infer_lambda(
+  g: Env,
+  expr: Int,
+  params: List[Param],
+  body: Int,
+  span: Span,
+  expected: Option[Ty],
+  provided: List[Tag],
+) -> Ty uses { State[Body], State[Infer], State[Findings] } {
+  given = expected.map(shallow_resolve) match {
+    Some(TyFn(f)) where f.params.length() == params.length() -> Some(f)
+    _                                                        -> None
+  }
+  # Checked against a function type that quantifies capability sets, the closure receives an unknown set
+  # for each: a capability of its own scope.
+  is_quantified = given.map(quantifies).or(False)
+  expected_fn = given match {
+    Some(f) where is_quantified -> {
+      rigid = quantified(f).map(|(i, c)| (i, rigid_cap(g, expr, f, params, i, c)))
+      upd_group(|s| Group(rigid: s.rigid.insert(expr, rigid.map(|(_, c)| c)), ..s))
+      Some(open_quantified(f, rigid.map(|(i, c)| (i, Row([RCap(c)])))))
+    }
+    _ -> given
+  }
+  around = |h: Here| {
+    outside = [None, ..h.providers]
+    providers = if provided.is_empty() { outside } else { [Some((expr, provided)), ..outside] }
+    Here(binders: [expr, ..h.binders], providers:, ..h)
+  }
+  (tys, ret) = with_here(around, || {
+    Infer.enter_scope(expr)
+    tys = params.enumerate().map(|(i, p)| {
+      from_context = expected_fn.and_then(|f| f.params.get(i))
+      ty = lambda_param(g, p, from_context)
+      set_local(p.local, ty)
+      ty
+    })
+    ret = infer_or_check(g, body, expected_fn.map(|f| f.ret))
+    Infer.exit_scope()
+    (tys, ret)
+  })
+  (fails, used) = (new_row_var(), new_row_var())
+  upd_group(|s| Group(lambdas: s.lambdas.insert(expr, (fails, used)), ..s))
+  plain = func(tys, ret, var_row(fails), var_row(used))
+  ty = if is_quantified { requantify(plain, expr) } else { plain }
+  (expected, expected_fn) match {
+    (_, Some(f)) -> {
+      origin = Coerce(Some(span), Some(here().def), False)
+      add_subset_of(Errors, var_row(fails), f.fails, origin)
+      add_subset_of(Effects, var_row(used), f.uses, origin)
+    }
+    # Not a function type, or with another number of parameters.
+    (Some(t), None) -> coerce_at(g, span, t, ty)
+    _               -> ()
+  }
+  ty
+}
+
+fn lambda_param(g: Env, p: Param, from_context: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  (p.ty, from_context) match {
+    (None, Some(given)) -> given
+    (None, None)        -> new_var()
+    (Some(t), None)     -> lower_type(g, t)
+    (Some(t), Some(given)) -> {
+      written = lower_type(g, t)
+      contra_at(g, local_of(g.x, p.local).span, given, written)
+      # An annotation `use E` cannot say which capabilities it holds: they are those of the function
+      # type that the closure is checked against.
+      (shallow_resolve(written), shallow_resolve(given)) match {
+        (TyCap(_, _), TyCap(_, _)) -> given
+        _                          -> written
       }
-      t -> t
     }
-    ok = ty match {
-      TyError        -> None
-      TyNever        -> None
-      TyPrim(PInt)   -> Some(True)
-      TyPrim(PInt64) -> Some(True)
-      TyPrim(PFloat) -> Some(!c.integer)
-      _              -> Some(False)
+  }
+}
+
+## The unknown set that a closure receives for the `index`-th set `c` of the function type `f`, named
+## after the parameter whose type has it (`s` of `|s|`).
+fn rigid_cap(g: Env, binder: Int, f: FnTy, params: List[Param], index: Int, c: CapElem) -> CapElem {
+  owner = f.params.zip(params).find(|(ty, _)| has_quantified(ty, index)).map(
+    |(_, p)| local_of(g.x, p.local).name,
+  )
+  name = owner match {
+    Some(n) where n != "_" -> n
+    _                      -> c.name
+  }
+  CapElem(RigidCap(binder, index), name, c.tag)
+}
+
+fn has_quantified(ty: Ty, index: Int) -> Bool {
+  here = |row: Row| row.elems.any(|e| {
+    e match {
+      RCap(CapElem(QuantCap(i), _, _)) -> i == index
+      _                                -> False
     }
-    ok match {
-      None -> ()
-      Some(False) -> diag(
-        c.span,
-        "E0310",
-        if c.integer { "expected an integer" } else { "expected a number" },
+  })
+  own = ty match {
+    TyCap(_, row)    -> here(row)
+    TySet(Caps, row) -> here(row)
+    _                -> False
+  }
+  own || child_types(ty).any(|t| has_quantified(t, index))
+}
+
+# ---------------------------------------------------------------------------------------------
+# `with`
+
+fn infer_with(g: Env, expr: Int, listed: List[WithItem], body: Int, expected: Option[Ty]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  infer_items(g, expr, listed)
+  provides = entries_of(g, expr).filter(|e| e.named).map(|e| e.eff)
+  around = |h: Here| Here(
+    providers: [Some((expr, provides)), ..h.providers],
+    init_withs: if h.in_init.is_some() { [expr, ..h.init_withs] } else { h.init_withs },
+    ..h,
+  )
+  with_here(around, || {
+    Infer.enter_scope(expr)
+    ty = infer_or_check(g, body, expected)
+    Infer.exit_scope()
+    ty
+  })
+}
+
+## Checks the items of a `with`, whose arguments are all checked, including those of a handler that a
+## later item overrides.
+##
+## The handler with type parameters of each item is instantiated first, so that the effects that the
+## item provides, the type of a name bound to it and the parameters of its init share the variables.
+fn infer_items(g: Env, expr: Int, listed: List[WithItem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  insts = listed.map(|item| instantiate_listed(g, item))
+  upd_items(
+    |s| Items(
+      insts: s.insts.insert(expr, insts),
+      set_vars: insts.enumerate().fold(s.set_vars, |acc, (i, inst)| {
+        inst.args.fold(acc, |m, a| {
+          a match {
+            TySet(_, Row([RVar(v)])) -> m.insert(v, (expr, i))
+            _                        -> m
+          }
+        })
+      }),
+      ..s,
+    ),
+  )
+  entries = with_entries(g.x, g.sigs, listed, insts_of(expr))
+  done = listed.enumerate().zip(insts).map(|((i, item), inst)| {
+    infer_opened(g, item) match {
+      Some((f, member)) -> {
+        args = opened_args(g, item, f, member)
+        bind_opened(g, expr, i, item, f)
+        record_member(g, expr, i, item, member, f)
+        (args, [], Some((i, f)))
+      }
+      None -> {
+        tags = entries.filter(|e| e.origin == i && !e.from_layer).map(|e| e.eff)
+        bind_item(g, expr, i, item, tags)
+        (args, rows) = item.by match {
+          # The label left of `by` takes no arguments.
+          Some((by, by_span)) -> {
+            _ = infer_supply(g, item.res, item.args, item.span, [])
+            infer_supply(g, by, item.by_init_args, by_span, inst.args)
+          }
+          None -> infer_supply(g, item.res, item.args, item.span, inst.args)
+        }
+        (args, rows, None)
+      }
+    }
+  })
+  upd_typed(|t| Typed(with_args: t.with_args.insert(expr, done.map(|(args, _, _)| args)), ..t))
+  opened = done.filter_map(|(_, _, o)| o)
+  upd_items(
+    |s| Items(
+      cap_rows: s.cap_rows.insert(expr, done.map(|(_, rows, _)| rows)),
+      # What was found without the sets of the arguments.
+      entries: s.entries.remove(expr),
+      members: if opened.is_empty() { s.members } else { s.members.insert(expr, opened) },
+      ..s,
+    ),
+  )
+  settle_items(expr)
+  check_overrides(g, expr, entries_of(g, expr))
+}
+
+fn instantiate_listed(g: Env, item: WithItem) -> ItemInst
+  uses { State[Body], State[Infer], State[Findings] } {
+  # A label left of `by` takes no type arguments (E3101).
+  if item.by.is_some() && !item.ty_args.is_empty() {
+    _ = instantiate_item(g, item.res, item.ty_args, item.span, False)
+  }
+  if is_member_item(g.x, item) {
+    instantiate_item(g, ResErr, [], item.span, False)
+  } else {
+    s = supplier(item)
+    written = (item.by, s.res) match {
+      # The type arguments of an effect right of `by` are read with its tag.
+      (Some(_), ResDef(d)) where kind_of(g.x, d) == EffectKind -> []
+      _                                                        -> s.ty_args
+    }
+    inst = instantiate_item(g, s.res, written, s.span, False)
+    if item.by.is_some() { unify_with_label(g, item.res, inst) }
+    ItemInst(of_for: item.of_for, ..freeze(inst))
+  }
+}
+
+## Binds the name of an item to the capability of every effect that the item provides.
+fn bind_item(g: Env, expr: Int, i: Int, item: WithItem, tags: List[Tag]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  item.bind match {
+    None -> ()
+    Some(local) -> {
+      res_def(item.res).and_then(|d| item_of(g.x, d).map(|it| (d, it))) match {
+        Some((d, ILayer(_))) -> report(
+          problem(
+            Some(item.span),
+            "E4105",
+            "layer `#{name_of(g.x, d)}` cannot be bound to a name: it provides more than one effect",
+          ),
+        )
+        _ -> ()
+      }
+      set_local(
+        local,
+        tags match {
+          []          -> TyError
+          [first, ..] -> cap(tags, item_cap(expr, i, local_of(g.x, local).name, first))
+        },
       )
-      Some(True) -> c.literal match {
-        Some(text) if !int_literal_fits(text, ty) -> diag(
-          c.span,
-          "E0311",
-          "integer literal `#{text}` is out of range",
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Items that open a handler member
+
+## For what opens a handler member (`Files.Open(p)`, or `fs.Open(p)` with the capability `through`),
+## the type of opening it: the parameters of the init, the capability opened, its E, and the R that
+## names the effect, the label or the capability.
+fn infer_opening(
+  g: Env,
+  res: Res,
+  span: Span,
+  label: Option[Int],
+  through: Option[(Int, Label)],
+) -> Option[(FnTy, Int)] uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  found = (res, through) match {
+    (ResDef(member), _) where kind_of(x, member) == MemberKind -> {
+      (plain, _, _) = instantiate_def(g, member, span)
+      Some((label.map(|l| through_label(plain, l)).or(plain), member))
+    }
+    (_, Some((base, name))) -> shallow_resolve(infer_expr(g, base)) match {
+      TyError -> None
+      TyCap(tags, _) -> {
+        opened = tags.filter_map(|t| effect_member(x, t.def, name.name).map(|m| (t, m))).head()
+        opened match {
+          Some((tag, member)) -> {
+            upd_typed(|t| Typed(opens: t.opens.insert(base, member), ..t))
+            Some((cap_member_ty(g, base, tag, member), member))
+          }
+          None -> {
+            _ = broken(
+              name,
+              "E4401",
+              "effect `#{effects_name(x, tags)}` has no operation `#{name.name}`",
+            )
+            None
+          }
+        }
+      }
+      ty -> {
+        _ = broken(
+          name,
+          "E3106",
+          "no field or function `#{name.name}` for type `#{show(x, [], Infer.resolve(ty))}`",
+        )
+        None
+      }
+    }
+    _ -> None
+  }
+  found match {
+    Some((TyFn(f), member)) -> Some((f, member))
+    _                       -> None
+  }
+}
+
+fn infer_opened(g: Env, item: WithItem) -> Option[(FnTy, Int)]
+  uses { State[Body], State[Infer], State[Findings] } {
+  s = supplier(item)
+  infer_opening(g, s.res, s.span, s.label, s.cap)
+}
+
+fn opened_args(g: Env, item: WithItem, f: FnTy, member: Int) -> List[Option[Int]]
+  uses { State[Body], State[Infer], State[Findings] } {
+  # The label left of `by` takes no arguments.
+  if item.by.is_some() {
+    _ = infer_supply(g, item.res, item.args, item.span, [])
+  }
+  s = supplier(item)
+  member_args(g, member, f, s.args, s.span, s.label, s.cap.is_some())
+}
+
+## The arguments of the init of a handler member. One whose init takes parameters needs them (E4104),
+## and one named through its effect has parentheses also without them (E4108).
+fn member_args(
+  g: Env,
+  member: Int,
+  f: FnTy,
+  args: Option[SupplyArgs],
+  span: Span,
+  label: Option[Int],
+  through_cap: Bool,
+) -> List[Option[Int]] uses { State[Body], State[Infer], State[Findings] } {
+  target = called(g, member)
+  name = name_of(g.x, member)
+  eff = label.map(|l| name_of(g.x, l)).or(parent_name(g.x, member))
+  args match {
+    Some(a) -> check_args(g, target, f.params, a.args, a.span, None)
+    None -> {
+      if !f.params.is_empty() {
+        report(
+          with_help(
+            problem(Some(span), "E4104", "handler member `#{name}` needs arguments"),
+            "write `#{eff}.#{name}(#{holes(target.labels.or([]))})`",
+          ),
+        )
+      } else if !through_cap {
+        without_parens(span, "#{eff}.#{name}", "handler member")
+      }
+      []
+    }
+  }
+}
+
+fn holes(labels: List[Option[String]]) -> String {
+  String.join(labels.filter_map(|l| l).map(|n| "#{n}: ..."), ", ")
+}
+
+## E4108: what `name` names is opened without the parentheses it has to have.
+fn without_parens(span: Span, name: String, kind: String) -> () uses { State[Findings] } {
+  report(
+    with_help(
+      problem(Some(span), "E4108", "#{kind} `#{name}` is opened without parentheses"),
+      "write `#{name}()`",
+    ),
+  )
+}
+
+## Binds the name of an item that opens a member to the capability of the item itself: of the label
+## left of `by` for `x = L by F.M(a)`.
+fn bind_opened(g: Env, expr: Int, i: Int, item: WithItem, f: FnTy) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  item.bind match {
+    None -> ()
+    Some(local) -> {
+      made = (item.by, item.res) match {
+        (Some(_), ResDef(label)) -> cap([Tag(label, [])], EMPTY_ROW)
+        _                        -> Infer.resolve(f.ret)
+      }
+      set_local(
+        local,
+        made match {
+          TyCap([first, ..more], _) -> TyCap(
+            [first, ..more],
+            item_cap(expr, i, local_of(g.x, local).name, first),
+          )
+          ty -> ty
+        },
+      )
+    }
+  }
+}
+
+fn resolve_tags(tags: List[Tag]) -> List[Tag] uses { State[Infer] } {
+  tags.map(|t| map_args(t, Infer.resolve))
+}
+
+## What a member is opened through: the capability written, or the effect that its R names.
+fn provider_of(f: FnTy, through: Option[(Int, Label)]) -> Option[Layer.MemberProvider]
+  uses { State[Infer] } {
+  through match {
+    Some((base, _)) -> Some(CapProvider(base))
+    None            -> effect_tags(Infer.resolve_row(f.uses)).head().map(EffectProvider)
+  }
+}
+
+## Records the member that the `i`-th item opens, with its effects as they resolve once the arguments
+## of the item are checked. From here on the item provides them as the other items do.
+fn record_member(g: Env, expr: Int, i: Int, item: WithItem, member: Int, f: FnTy) -> ()
+  uses { State[Body], State[Infer] } {
+  Infer.resolve(f.ret) match {
+    TyCap(effects, _) -> {
+      # On the right of `by`, the effect that serves the label fits its base in one way only.
+      (item.by, res_def(item.res).and_then(|l| label_base(g.sigs, l))) match {
+        (Some(_), Some(base)) -> {
+          _ = effects.find(|t| t.def == base.def).map(|t| Infer.same_tag(t, base))
+        }
+        _ -> ()
+      }
+      found = resolve_tags(effects)
+      (provider_of(f, supplier(item).cap), items().insts.get(expr).or([]).get(i)) match {
+        (Some(p), Some(inst)) -> set_inst(
+          expr,
+          i,
+          ItemInst(member: Some(OpenedMember(member, p, found)), ..inst),
         )
         _ -> ()
       }
     }
-  })
+    _ -> ()
+  }
 }
 
-## Whether an integer literal fits Int (32 bits) or Int64. Only a pattern's literal can be
-## negative. Not reinterpreted as two's complement.
-fn int_literal_fits(text: String, ty: Ty) -> Bool {
-  bits = ty match {
-    TyPrim(PInt)   -> 32
-    TyPrim(PInt64) -> 64
-    _              -> 0
+# ---------------------------------------------------------------------------------------------
+# The arguments of handlers and layers
+
+## Checks the arguments written after `target` (`WorkerKv(binding: "KV")`, `AppLive(db_url: url)`)
+## against the parameters of its init or of the layer. Returns them in the order of the parameters, with
+## the capability sets that the item gives the parameters.
+##
+## A handler whose init takes parameters and a layer with parameters need them (E4104), and anything else
+## takes none (E4104). A layer, and a handler that something is made or run for, have parentheses also
+## without arguments (E4108). `ty_args` are the type arguments of the item.
+fn infer_supply(
+  g: Env,
+  target: Res,
+  args: Option[SupplyArgs],
+  span: Span,
+  ty_args: List[Ty],
+) -> (List[Option[Int]], List[Row]) uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  # The name, what it is called, whether it has parentheses, and its parameters.
+  (name, kind, has_parens, params) = res_def(target) match {
+    None -> (None, "", False, None)
+    Some(def) -> {
+      name = Some(name_of(x, def))
+      item_of(x, def) match {
+        Some(IHandler(_)) -> (
+          name,
+          "handler",
+          handler_has_parens(x, def),
+          g.sigs.init_params.get(def),
+        )
+        Some(ILayer(_)) -> (name, "layer", True, g.sigs.layer_params.get(def))
+        _ -> {
+          kind = if is_label(x, def) { "label" } else { describe(kind_of(x, def)) }
+          (name, kind, False, None)
+        }
+      }
+    }
   }
-  if bits == 0 {
-    True
+  (params, args) match {
+    (None, None) -> {
+      name match {
+        Some(n) where has_parens -> without_parens(span, n, kind)
+        _                        -> ()
+      }
+      ([], [])
+    }
+    (None, Some(a)) -> {
+      if !(has_parens && a.args.is_empty()) {
+        name match {
+          Some(n) -> report(
+            with_help(
+              problem(Some(a.span), "E4104", "#{kind} `#{n}` takes no arguments"),
+              if has_parens { "write `#{n}()`" } else { "write `#{n}` without parentheses" },
+            ),
+          )
+          None -> ()
+        }
+        infer_args(g, a.args)
+      }
+      ([], [])
+    }
+    (Some(p), None) -> {
+      n = name.or("")
+      needs = if kind == "layer" { "arguments" } else { "arguments for its `init`" }
+      report(
+        with_help(
+          problem(Some(span), "E4104", "#{kind} `#{n}` needs #{needs}"),
+          "write `#{n}(#{holes(p.labels)})`",
+        ),
+      )
+      # No argument gives a capability, so the sets of the parameters are empty.
+      ([], p.cap_effects.map(|_| EMPTY_ROW))
+    }
+    (Some(p), Some(a)) -> {
+      # The item decides the capability sets of the parameters.
+      rows = p.cap_effects.map(|_| fresh_row())
+      tys = p.tys.map(|t| substitute(substitute_bound(t, ty_args), [], rows))
+      (check_args(g, Called(name, Some(p.labels)), tys, a.args, a.span, None), rows)
+    }
+  }
+}
+
+## The arguments of the items of a layer.
+fn infer_layer(g: Env, def: Int, l: LayerItem) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  tys = g.sigs.layer_params.get(def).map(|p| p.tys).or([])
+  bind_params(g, l.params, tys, False)
+  done = l.members.map(|m| infer_layer_item(g, m))
+  upd_typed(|t| Typed(layer_args: t.layer_args.insert(def, done.map(|(args, _, _, _)| args)), ..t))
+  own = LayerInst(
+    done.map(|(_, inst, _, _)| inst.args),
+    done.map(|(_, _, opened, _)| opened),
+    done.map(|(_, _, _, rows)| rows),
+  )
+  upd_items(
+    |s| Items(
+      layer_insts: s.layer_insts.insert(def, done.map(|(_, inst, _, _)| inst)),
+      layers: s.layers.insert(def, own),
+      entries: IntMap.empty(),
+      ..s,
+    ),
+  )
+}
+
+fn infer_layer_item(
+  g: Env,
+  m: LayerMember,
+) -> (List[Option[Int]], ItemInst, Option[LayerMemberOpened], List[Row])
+  uses { State[Body], State[Infer], State[Findings] } {
+  is_member = (m.cap.is_some() || res_def(m.res).map(|d| kind_of(g.x, d) == MemberKind).or(False))
+  if is_member {
+    none = instantiate_item(g, ResErr, [], m.span, True)
+    infer_opening(g, m.res, m.span, None, m.cap) match {
+      None -> {
+        infer_args(g, m.args.map(|a| a.args).or([]))
+        ([], none, None, [])
+      }
+      Some((f, member)) -> {
+        args = member_args(g, member, f, m.args, m.span, None, m.cap.is_some())
+        needs = MemberNeeds(f.uses, arg_caps(f.params), f.fails)
+        opened = Infer.resolve(f.ret) match {
+          TyCap(effects, _) -> provider_of(f, m.cap).map(
+            |p| LayerMemberOpened(member, p, resolve_tags(effects), needs),
+          )
+          _ -> None
+        }
+        (args, none, opened, [])
+      }
+    }
   } else {
-    cps = text.code_points()
-    (negative, digits0) = cps match {
-      [45, ..rest] -> (True, rest)
-      _            -> (False, cps)
-    }
-    (radix, digits) = digits0 match {
-      [48, 120, ..rest] -> (16, rest)
-      [48, 98, ..rest]  -> (2, rest)
-      _                 -> (10, digits0)
-    }
-    values = digits.map(Numbers.digit_value)
-    if digits.is_empty() || values.any(|v| v < 0 || v >= radix) {
-      False
-    } else {
-      # The magnitude in decimal digits, compared with 2^(bits-1) (- 1 if positive).
-      decimal = Numbers.to_decimal(values, radix)
-      limit = if bits == 32 { "2147483648" } else { "9223372036854775808" }
-      cmp = compare_decimal(decimal, limit)
-      if negative { cmp != Greater } else { cmp == Less }
-    }
-  }
-}
-
-fn compare_decimal(a: String, b: String) -> Ordering {
-  la = a.code_points().length()
-  lb = b.code_points().length()
-  if la != lb { Ord.compare(la, lb) } else { Ord.compare(a, b) }
-}
-
-fn when_some[A](o: Option[A], f: fn(A) -> ()) -> () {
-  o match {
-    Some(x) -> f(x)
-    None    -> ()
+    inst = instantiate_item(g, m.res, m.ty_args, m.span, True)
+    (args, rows) = infer_supply(g, m.res, m.args, m.span, inst.args)
+    (args, freeze(inst), None, rows)
   }
 }
 
 # ---------------------------------------------------------------------------------------------
 # Handlers
 
-## The effect tag `handler` implements for the effect that declares `op`.
-fn handler_effect_of(handler_def: Int, op: Int) -> Option[Tag] {
-  b = bs()
-  def_of(b.program, op).parent.and_then(|eff| {
-    Signature.effects_of_handler(b.sigs, handler_def).find(|t| t.def == eff)
-  })
-}
-
-## Infers a handler's init, release and operation bodies (spec 8.4).
-fn infer_handler(def: Int, item: HandlerItem) -> () {
-  program = prog()
-  data = def_of(program, def)
-  span = data.span.or(Span(0, 0, 0))
-  # The effects listed after `:`. One that did not resolve leaves the handler unchecked.
-  listed = item.effects.fold(Some([]), |acc, e| {
-    acc.and_then(|effs| {
-      e.res match {
-        ResDef(eff) -> Some(effs.append([eff]))
-        _           -> None
-      }
-    })
-  })
-  checked = listed.and_then(|effs| {
-    effs.fold(Some([]), |acc, eff| {
-      acc.and_then(|kept| {
-        if is_host_effect(program, eff) {
-          diag(span, "E0413", "a handler cannot be written for a host effect")
-          None
-        } else if is_intrinsic_effect(program, eff) {
-          diag(span, "E0413", "a handler cannot be written for a built-in effect")
-          None
-        } else if Signature.is_label(program, eff) {
-          None
-        } else if kept.any(|k| k == eff) {
-          Some(kept)
-        } else {
-          Some(kept.append([eff]))
+## Infers the init, the release and the operation bodies of a handler. The value of init is the handler
+## value, and `self` elsewhere is that value.
+fn infer_handler(g: Env, def: Int, item: HandlerItem) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  # The runtime implements a built-in handler. One of an effect that did not resolve or that no handler
+  # can implement is left unchecked, as reported with the signatures.
+  if !item.is_intrinsic {
+    implementable(g, def, item) match {
+      Some([]) -> ()
+      None     -> ()
+      Some(effects) -> {
+        own = self_ty(g.x, def).or(TyError)
+        infer_init(g, def, item, own)
+        item.release match {
+          Some((self_local, body)) -> {
+            set_local(self_local, own)
+            _ = infer_expr(g, body)
+            add_part(HandlerPart(def, body, True))
+          }
+          None -> ()
         }
-      })
-    })
-  })
-  checked match {
-    Some(effs) if !effs.is_empty() -> infer_handler_parts(def, item, effs, span)
-    _                              -> ()
+        check_implements(g, def, item, effects)
+        item.ops.enumerate().each(|(i, op)| infer_op_body(g, def, item, own, i, op))
+      }
+    }
   }
 }
 
-fn infer_handler_parts(def: Int, item: HandlerItem, effs: List[Int], span: Span) -> () {
-  program = prog()
-  sigs = bs().sigs
-  handler_ty = self_ty(bs().table, def).or(TyError)
+fn add_part(part: HandlerPart) -> () uses { State[Body] } {
+  upd_group(|s| Group(parts: [part, ..s.parts], ..s))
+}
+
+## The effects listed after `:`, each once. None when one of them did not resolve, only the host or a
+## built-in handler provides it (E4003), or it is a label.
+fn implementable(g: Env, def: Int, item: HandlerItem) -> Option[List[Int]]
+  uses { State[Body], State[Findings] } {
+  begin: Option[List[Int]] = Some([])
+  item.effects.fold(begin, |acc, e| {
+    acc match {
+      None -> None
+      Some(done) -> res_def(e.res) match {
+        None -> None
+        Some(eff) -> {
+          only = |who: String| {
+            report(
+              problem(
+                def_of(g.x, def).span,
+                "E4003",
+                "handler `#{name_of(g.x, def)}` cannot implement `#{name_of(g.x, eff)}`: only #{who} provides it",
+              ),
+            )
+            None
+          }
+          if is_provided_by_host(g.x, eff) {
+            only("the host")
+          } else if is_intrinsic_effect(g.x, eff) {
+            only("`#{Builtin.provider(g.builtins, eff).or(name_of(g.x, eff))}`")
+          } else if is_label(g.x, eff) {
+            None
+          } else if done.any(|d| d == eff) {
+            acc
+          } else {
+            Some(done.append([eff]))
+          }
+        }
+      }
+    }
+  })
+}
+
+fn infer_init(g: Env, def: Int, item: HandlerItem, own: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
   item.init match {
     Some(init) -> {
-      params = sigs.init_params.get(def).map(|p| p.tys)
-      item.init_params.enumerate().each(|(i, p)| {
-        set_local(p.local, params.and_then(|tys| tys.get(i)).or(TyError))
-      })
-      bupd(|b| BodyState(in_init: Some(def), ..b))
-      check_expr(init, handler_ty)
-      bupd(|b| BodyState(in_init: None, ..b))
+      tys = g.sigs.init_params.get(def).map(|p| p.tys).or([])
+      bind_params(g, item.init_params, tys, False)
+      # The sets of the fields are decided by what the init gives them.
+      made = fresh_hidden_caps(g, def, own)
+      with_here(|h| Here(in_init: Some(def), ..h), || check_expr(g, init, made))
       add_part(HandlerPart(def, init, False))
     }
-    None -> if !item.fields.is_empty() {
-      diag(span, "E0419", "handler `#{def_of(program, def).name}` has fields but no init")
-    }
+    None where !item.fields.is_empty() -> report(
+      with_help(
+        problem(
+          def_of(g.x, def).span,
+          "E4006",
+          "handler `#{name_of(g.x, def)}` has fields but no `init`",
+        ),
+        "add `init { ... }` that returns `Self(...)`",
+      ),
+    )
+    None -> ()
   }
-  when_some(item.release, |(self_local, body)| {
-    set_local(self_local, handler_ty)
-    infer_expr(body)
-    add_part(HandlerPart(def, body, True))
-  })
-  inner_member = |inner: Int| {
-    program.items.get(inner) match {
-      Some(IHandler(h)) -> h.member
-      _                 -> None
-    }
-  }
-  declared = |members: Bool| {
-    effs.flat_map(|eff| {
-      program.items.get(eff) match {
-        Some(IEffect(e)) -> if members { e.members } else { e.ops }
-        _                -> []
-      }
-    })
-  }
-  ops = declared(False)
-  members = declared(True)
-  name_of = |d: Int| def_of(program, d).name
-  # An operation whose name another listed effect has too is E0450, not missing.
-  missing = ops.filter(|op| !item.ops.any(|h| h.op == ResDef(op))).map(name_of).filter(
-    |n| ops.filter(|o| name_of(o) == n).length() == 1,
-  )
-  missing_members = members.filter(|m| !item.inner.any(|i| inner_member(i) == Some(ResDef(m))))
-  item.inner.enumerate().each(|(k, inner)| {
-    inner_member(inner) match {
-      Some(ResDef(m)) if item.inner.take(k).any(|i| inner_member(i) == Some(ResDef(m))) -> diag(
-        def_of(program, inner).span.or(span),
-        "E0405",
-        "`#{name_of(m)}` is implemented more than once",
-      )
-      _ -> ()
-    }
-  })
-  if !missing.is_empty() || !missing_members.is_empty() {
-    diag(span, "E0404", "handler `#{name_of(def)}` does not implement every operation")
-  }
-  item.ops.enumerate().each(|(index, hop)| infer_handler_op(def, item, index, hop, handler_ty))
 }
 
-fn add_part(part: HandlerPart) -> () {
-  bupd(|b| BodyState(handler_parts: b.handler_parts.append([part]), ..b))
-}
-
-fn infer_handler_op(def: Int, item: HandlerItem, index: Int, hop: HandlerOp, handler_ty: Ty) -> () {
-  program = prog()
-  sigs = bs().sigs
-  set_local(hop.self_local, handler_ty)
-  op = hop.op match {
-    ResDef(o) if item.ops.take(index).any(|h| h.op == hop.op) -> {
-      diag(hop.name.span, "E0405", "`#{def_of(program, o).name}` is implemented more than once")
+## Infers the body of an operation. Its parameters and result have the types that the effect declares,
+## and the value of the body is the result, also of a `suspend fn`.
+fn infer_op_body(g: Env, def: Int, item: HandlerItem, own: Ty, index: Int, hop: HandlerOp) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  set_local(hop.self_local, own)
+  op = res_def(hop.op) match {
+    Some(d) where item.ops.take(index).any(|h| h.op == hop.op) -> {
+      report(implemented_twice(Some(hop.name.span), name_of(x, d)))
       None
     }
-    ResDef(o) -> Some(o)
-    _         -> None
+    other -> other
   }
-  # A `suspend` differing from the effect's declaration is E0415.
-  when_some(op, |o| {
-    program.items.get(o) match {
-      Some(IOp(decl)) if decl.sig.is_suspend != hop.is_suspend
-        && def_of(program, o).parent.is_some() -> diag(
-        hop.name.span,
-        "E0415",
-        "`#{hop.name.name}` differs from its declaration in `suspend`",
-      )
-      _ -> ()
-    }
-  })
-  effect_args = op.and_then(|o| handler_effect_of(def, o)).map(|t| t.args).or([])
-  f = op.and_then(|o| Signature.get(sigs, o)).map(
-    |s| substitute_bound(s.scheme.ty, effect_args),
-  ) match {
-    Some(TyFn(g)) -> Some(g)
-    _             -> None
+  declared = op.and_then(|d| item_of(x, d)) match {
+    Some(IOp(o)) -> Some(o.sig)
+    _            -> None
   }
-  f match {
+  found = hop.params.length()
+  # The form before 0.30, `suspend fn` with `resume` as the last parameter, is E4017, and its body is not
+  # checked against the result.
+  takes_resume = hop.is_suspend && declared.map(|s| found == s.params.length() + 1).or(False)
+  if hop.is_suspend { report(suspend_impl(hop.name, takes_resume)) }
+  op.and_then(|d| op_ty(g, def, d, hop.body)) match {
+    # An operation whose type cannot be determined still has its expressions inferred.
     None -> {
       hop.params.each(|p| set_local(p.local, TyError))
-      when_some(hop.body, |body| {
-        infer_expr(body)
-        ()
-      })
-    }
-    Some(g) -> {
-      # A suspend fn implementation's parameters are the operation's plus `resume`.
-      params = if hop.is_suspend {
-        g.params.append([func([g.ret], UNIT, EMPTY_ROW, EMPTY_ROW)])
-      } else {
-        g.params
+      hop.body match {
+        Some(b) -> {
+          _ = infer_expr(g, b)
+        }
+        None -> ()
       }
-      if hop.params.length() != params.length() {
-        diag(
-          hop.name.span,
-          "E0406",
-          "`#{hop.name.name}` takes #{params.length()} parameters, found #{hop.params.length()}",
+    }
+    Some((f, rigid)) -> {
+      count = f.params.length()
+      if found != count && !takes_resume && !hop.is_delegated {
+        report(
+          problem(
+            Some(hop.name.span),
+            "E3101",
+            "wrong number of parameters: operation `#{hop.name.name}` takes #{count}, found #{found}",
+          ),
         )
       }
-      hop.params.enumerate().each(|(i, p)| set_local(p.local, params.get(i).or(TyError)))
-      when_some(hop.body, |body| {
-        check_expr(body, if hop.is_suspend { UNIT } else { g.ret })
-        resume_later = hop.is_suspend
-          && hop.params.length() == params.length()
-          && hop.params.last().map(
-            |resume| Suspend.resume_escapes(prog(), bs().table, bs().sigs, body, resume.local),
-          ).or(False)
-        hb = HandlerBody(def, index, body, g.fails, resume_later, hop.is_suspend)
-        bupd(|b| BodyState(handler_bodies: b.handler_bodies.append([hb]), ..b))
-      })
-    }
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# `with` items and the arguments of init
-
-## The arguments of init written on the items of a `with` (`[effect.with]`). An item that opens
-## a handler member binds its name to the capability of the member's effect; another bound item
-## to the capability of the effects it provides.
-fn infer_with_args(expr: Int, items: List[WithItem]) -> () {
-  program = prog()
-  sigs = bs().sigs
-  items.enumerate().each(|(index, item)| {
-    infer_member_item(item) match {
-      Some((f, member)) -> {
-        bupd(|b| {
-          opened = b.with_members.get(expr).or([]).append([(index, f)])
-          BodyState(with_members: b.with_members.insert(expr, opened), ..b)
-        })
-        labels = Signature.get(sigs, member).map(|s| s.labels)
-        item.args match {
-          Some(args) -> {
-            check_args(Some(def_of(program, member).name), labels, f.params, args.args, args.span)
-            ()
+      hop.body match {
+        None -> bind_params(g, hop.params, f.params, True)
+        Some(body) -> {
+          # The capability parameters belong to the scope of the body, so a written parameter type, whose
+          # omitted sets are variables, is read inside it.
+          Infer.enter_scope(body)
+          bind_params(g, hop.params, f.params, True)
+          if !rigid.is_empty() {
+            upd_group(|s| Group(rigid: s.rigid.insert(body, rigid), ..s))
           }
-          None -> if !f.params.is_empty() {
-            diag(
-              item.span,
-              "E0434",
-              "`#{def_of(program, member).name}` needs the arguments of its init",
-            )
+          if takes_resume {
+            _ = infer_expr(g, body)
+          } else {
+            check_expr(g, body, f.ret)
           }
-        }
-        when_some(item.bind, |local| {
-          set_local(local, f.ret)
-          bupd(|b| BodyState(member_bound: b.member_bound.insert(local, True), ..b))
-        })
-      }
-      None -> {
-        item.res match {
-          ResDef(d) if item.bind.is_some() && is_layer(d) -> diag(
-            item.span,
-            "E0447",
-            "a layer cannot be bound to a name",
-          )
-          _ -> ()
-        }
-        when_some(item.bind, |local| set_local(local, bound_item_ty(item)))
-        item.by match {
-          Some((by, by_span)) -> {
-            infer_supply_args(item.res, item.args, item.span)
-            infer_supply_args(by, item.by_init_args, by_span)
-          }
-          None -> infer_supply_args(item.res, item.args, item.span)
+          Infer.exit_scope()
+          done = HandlerBody(def, index, body, f.fails, declared.map(|s| s.is_suspend).or(False))
+          upd_group(|s| Group(bodies: [done, ..s.bodies], ..s))
         }
       }
     }
-  })
-}
-
-fn is_layer(d: Int) -> Bool {
-  prog().items.get(d) match {
-    Some(ILayer(_)) -> True
-    _               -> False
   }
 }
 
-## The capability of the effects a bound item provides: those of a handler, the base of a label,
-## or the label plugged with `by`.
-fn bound_item_ty(item: WithItem) -> Ty {
-  b = bs()
-  tags = item.res match {
-    ResDef(d) -> b.program.items.get(d) match {
-      Some(IHandler(_)) if item.by.is_none() -> Signature.effects_of_handler(b.sigs, d)
-      Some(IEffect(_)) -> Signature.label_base(b.sigs, d).map(|base| {
-        if item.by.is_some() { [Tag(d, [])] } else { [base] }
-      }).or([])
-      _                                      -> []
-    }
-    _ -> []
-  }
-  if tags.is_empty() { TyError } else { cap(tags) }
-}
-
-## For an item of `with` that opens a handler member, the type of opening it and the member. An
-## item without `x =` is E0447.
-fn infer_member_item(item: WithItem) -> Option[(FnTy, Int)] {
-  program = prog()
-  found = (item.res, item.cap) match {
-    (ResDef(member), _) if def_of(program, member).kind == MemberKind -> {
-      (ty, _, _) = instantiate_def(member, item.span)
-      labelled = item.label.map(|l| through_label(ty, l)).or(ty)
-      Some((labelled, member))
-    }
-    (_, Some((capability, name))) -> {
-      cap_ty = infer_expr(capability)
-      shallow_resolve(cap_ty) match {
-        TyCap(tags) -> {
-          hit = tags.filter_map(|t| {
-            effect_members(program, t.def).find(|m| def_of(program, m).name == name.name).map(
-              |m| (t, m),
-            )
-          }).head()
-          hit match {
-            Some((tag, member)) -> {
-              args = base_of(bs().sigs, tag).args
-              ty = Signature.get(bs().sigs, member).map(
-                |s| substitute_bound(s.scheme.ty, args),
-              ) match {
-                Some(TyFn(g)) -> func(g.params, g.ret, g.fails, Ty.row_of([RTag(tag)]))
-                _             -> TyError
-              }
-              Some((ty, member))
-            }
-            None -> {
-              diag(name.span, "E0401", "no operation `#{name.name}`")
-              None
-            }
-          }
-        }
-        TyError -> None
-        _ -> {
-          diag(name.span, "E0312", "no field or function `#{name.name}`")
-          None
-        }
-      }
-    }
-    _ -> None
-  }
-  found.and_then(|(ty, member)| {
-    if item.bind.is_none() {
-      diag(item.span, "E0447", "opening `#{def_of(program, member).name}` needs a name (`x = ...`)")
-    }
-    ty match {
-      TyFn(f) -> Some((f, member))
-      _       -> None
-    }
-  })
-}
-
-## Checks the arguments written after a handler (`WorkerKv(binding: "KV")`) against the
-## parameters of its init. A handler whose init takes parameters needs them (E0434); anything
-## else takes none (E0435).
-fn infer_supply_args(target: Res, args: Option[SupplyArgs], span: Span) -> () {
-  program = prog()
-  sigs = bs().sigs
-  params = target match {
-    ResDef(d) -> program.items.get(d) match {
-      Some(IHandler(_)) -> sigs.init_params.get(d).map(|p| (d, p))
-      _                 -> None
-    }
-    _ -> None
-  }
-  (params, args) match {
-    (None, None) -> ()
-    (Some((h, _)), None) -> diag(
-      span,
-      "E0434",
-      "`#{def_of(program, h).name}` needs the arguments of its init",
+fn suspend_impl(op: Label, takes_resume: Bool) -> Facts.TyDiag {
+  if takes_resume {
+    with_help(
+      problem(Some(op.span), "E4017", "the implementation of `#{op.name}` cannot take `resume`"),
+      "write `fn #{op.name}` without `resume`, and make what is passed to `resume` the value of the body",
     )
-    (None, Some(a)) -> {
-      when_some(
-        target match {
-          ResDef(d) -> Some(d)
-          _         -> None
-        },
-        |d| diag(a.span, "E0435", "`#{def_of(program, d).name}` takes no arguments"),
-      )
-      a.args.each(|arg| {
-        infer_expr(arg.value)
-        ()
-      })
-    }
-    (Some((h, p)), Some(a)) -> {
-      check_args(Some(def_of(program, h).name), Some(p.labels), p.tys, a.args, a.span)
-      ()
-    }
+  } else {
+    with_help(
+      problem(
+        Some(op.span),
+        "E4017",
+        "the implementation of `#{op.name}` cannot be written `suspend fn`",
+      ),
+      "write `fn #{op.name}`",
+    )
   }
 }
 
-# ---------------------------------------------------------------------------------------------
-# Traits
-
-## The type parameters of a definition, with their constraints.
-fn def_params(def: Int) -> List[TyParam] {
-  Signature.get(bs().sigs, def).map(|s| s.scheme.params) match {
-    Some(ps) -> ps
-    None     -> pending_of(def).map(|p| p.params).or([])
-  }
-}
-
-## The functions `name` that take `self` of the traits that `ty` implements, among those visible
-## by name in the calling module and the bounds of a type parameter.
-fn trait_methods(ty: Ty, name: String) -> List[Int] {
-  b = bs()
-  b.module match {
-    SourceModule(m) -> {
-      env = b.current.map(def_params).or([])
-      head = Traits.erase_args(ty)
-      Traits.candidate_traits(b.program, b.traits, m, ty, env).filter_map(|t| {
-        Traits.trait_fns(b.program, t).find(|f| def_of(b.program, f).name == name).and_then(|f| {
-          if Traits.takes_self(b.sigs, f) { Some((t, f)) } else { None }
-        })
-      }).filter(|(t, _)| {
-        r = Traits.satisfies(b.program, b.table, b.traits, head, t, env, None)
-        note_used(r.used)
-        r.err.is_none()
-      }).map(|(_, f)| f)
-    }
-    _ -> []
-  }
-}
-
-fn note_used(used: List[(Int, Int)]) -> () {
-  if !used.is_empty() {
-    bupd(|s| BodyState(used: used.fold(s.used, |m, k| m.insert(k, True)), ..s))
-  }
-}
-
-## Remembers the trait constraints of the type parameters `params` instantiated with `tys`.
-fn require_traits(params: List[TyParam], tys: List[Ty], span: Span) -> () {
-  current = bs().current
-  obligations = params.zip(tys).flat_map(|(p, ty)| {
-    p.traits.map(|t| TraitObligation(ty, t, span, current, False))
-  })
-  if !obligations.is_empty() {
-    bupd(|s| BodyState(trait_obligations: obligations.reverse().append(s.trait_obligations), ..s))
-  }
-}
-
-## Remembers that `ty` must satisfy the Prelude's trait `name` (spec 10.3).
-fn require_prelude_trait(ty: Ty, name: String, span: Span) -> () {
-  when_some(prelude_def(prog(), name), |t| {
-    o = TraitObligation(ty, t, span, bs().current, name == "Ord")
-    bupd(|s| BodyState(trait_obligations: [o, ..s.trait_obligations], ..s))
-  })
-}
-
-## Remembers the `Self` of a trait function whose parameters do not mention `Self`: only the
-## result type picks the impl, so it must be known once the group is inferred (E0333).
-fn require_known_self(def: Int, scheme: Scheme, tys: List[Ty], span: Span) -> () {
-  if def_of(prog(), def).kind == TraitFnKind {
-    (tys.head(), scheme.params.head(), scheme.ty) match {
-      (Some(self_ty), Some(param), TyFn(f)) -> when_some(param.traits.head(), |t| {
-        if !f.params.any(|q| mentions_bound(q, 0)) {
-          o = SelfObligation(self_ty, t, span)
-          bupd(|s| BodyState(self_obligations: [o, ..s.self_obligations], ..s))
+## The type of the operation `op` as the handler `def` implements it, and the unknown sets that its body
+## receives. The type parameters of the effect are those written in the head of the handler. A
+## capability parameter is an unknown set, which ends with the body, and a capability-bound type of the
+## effect in the result records the `self` of the handler.
+fn op_ty(g: Env, def: Int, op: Int, body: Option[Int]) -> Option[(FnTy, List[CapElem])] {
+  sig_of(g.sigs, op).and_then(|sig| {
+    args = handler_effect_of(g.x, g.sigs, def, op).map(|t| t.args).or([])
+    sets = sig.scheme.params.enumerate().map(|(i, p)| {
+      tag = p.caps.and_then(|t| t.head()).or(Tag(def, []))
+      (p.caps, body) match {
+        _ where p.name == "C(self)" -> (Row([RCap(CapElem(SelfCap(def), "self", tag))]), None)
+        (Some(_), Some(b)) -> {
+          name = p.name.split("(").last().or("").split(")").head().or("")
+          c = CapElem(RigidCap(b, i), name, tag)
+          (Row([RCap(c)]), Some(c))
         }
-      })
-      _ -> ()
-    }
-  }
-}
-
-fn mentions_bound(ty: Ty, index: Int) -> Bool {
-  ty match {
-    TyBound(i) -> i == index
-    _          -> Ty.child_types(ty).any(|c| mentions_bound(c, index))
-  }
-}
-
-## Reports the `Self` of trait functions left undetermined (E0333).
-fn check_known_selves() -> () {
-  program = prog()
-  bs().self_obligations.reverse().each(|o| {
-    resolve(o.ty) match {
-      TyVar(_) -> diag(
-        o.span,
-        "E0333",
-        "the type implementing `#{def_of(program, o.trait_def).name}` cannot be determined",
-      )
-      _ -> ()
-    }
-  })
-}
-
-## Checks the trait constraints remembered at references (E0326, spec 10.3).
-fn check_traits() -> () {
-  b = bs()
-  b.trait_obligations.reverse().each(|o| {
-    ty = resolve(o.ty)
-    if !(o.float_ok && ty == FLOAT) {
-      env = o.owner.map(def_params).or([])
-      r = Traits.satisfies(b.program, b.table, b.traits, ty, o.trait_def, env, None)
-      note_used(r.used)
-      when_some(r.err, |e| diag(o.span, "E0326", Traits.not_implemented(b.program, e)))
+        _                           -> (Row([RBound(i)]), None)
+      }
+    })
+    substitute(substitute_bound(sig.scheme.ty, args), [], sets.map(|(r, _)| r)) match {
+      TyFn(f) -> Some((f, sets.filter_map(|(_, c)| c)))
+      _       -> None
     }
   })
 }

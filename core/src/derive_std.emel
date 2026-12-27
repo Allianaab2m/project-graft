@@ -1,0 +1,288 @@
+## The functions that `derive` writes for the traits of the bundled sources: Encode, Decode and ObjectKey of
+## `Std.Dynamic`, and Shaped of `Std.Shape`. They are made of calls of the `derived_…` functions there. Follows
+## `lower/derive_std.rs` of emela-core.
+import Std.State.{State}
+import Check.Facts.{def_of, item_of, name_of, trait_fns}
+import Check.Hir.{IEnum, NamedFields, NoFields, PositionalFields}
+import Cx.{Build, Cx, call_made, ctor, ctors_of, fields_of, fresh, instance, known, Whole}
+import Derive.{field_types, target}
+import Ir.{
+  Arm,
+  Ctor,
+  Expr,
+  OpString,
+  QBind,
+  QCtor,
+  UNIT,
+  VInt,
+  XBinary,
+  XCtor,
+  XIf,
+  XLet,
+  XList,
+  XLit,
+  XMatch,
+  XTuple,
+  XVar,
+  lets,
+  text,
+}
+import Mono.{MNamed, MUNIT, Type}
+
+## A constructor of the type: its tag, and its fields by key.
+type Case(made: Ctor, tag: String, fields: List[(String, Type)], is_named: Bool)
+
+type Deriving(ty: Type, name: String, args: List[Type], is_enum: Bool, cases: List[Case])
+
+fn deriving(c: Cx, ty: Type) -> Deriving uses { State[Build] } {
+  (def, args) = ty match {
+    MNamed(d, a) -> (d, a)
+    _            -> (-1, [])
+  }
+  (is_enum, tags) = item_of(c.x, def) match {
+    Some(IEnum(e)) -> (True, e.tags)
+    _              -> (False, [])
+  }
+  cases = ctors_of(c, def).enumerate().map(|(i, k)| {
+    (is_named, keys) = fields_of(c, k) match {
+      NoFields             -> (True, [])
+      NamedFields(fs)      -> (True, fs.map(|f| f.key.or(f.name)))
+      PositionalFields(ts) -> (!is_enum, ts.enumerate().map(|(j, _)| "#{j}"))
+    }
+    tag = tags.get(i).and_then(|t| t).or(name_of(c.x, k))
+    Case(ctor(c, k), tag, keys.zip(field_types(c, k, ty)), is_named)
+  })
+  Deriving(ty, name_of(c.x, def), args, is_enum, cases)
+}
+
+## The parameters and the body of the function `trait_fn` derived for the first of `args`.
+pub fn derived(c: Cx, trait_fn: Int, args: List[Type]) -> (List[String], Expr)
+  uses { State[Build] } {
+  d = deriving(c, args.head().or(MUNIT))
+  x = fresh("x")
+  name_of(c.x, trait_fn) match {
+    "to_dynamic"       -> ([x], encode(c, trait_fn, d, x))
+    "from_dynamic"     -> ([x], decode(c, d, XVar(x)))
+    "from_dynamic_all" -> ([x], decode_all(c, d, XVar(x)))
+    "to_key"           -> ([x], to_key(c, trait_fn, d, x))
+    "from_key"         -> ([x], from_key(c, trait_fn, d, XVar(x)))
+    _ -> {
+      visiting = fresh("visiting")
+      ([x, visiting], shape(c, trait_fn, d, XVar(visiting)))
+    }
+  }
+}
+
+fn trait_call(c: Cx, trait_fn: Int, ty: Type, args: List[Expr]) -> Expr uses { State[Build] } {
+  call_made(target(c, trait_fn, [ty]), args, UNIT)
+}
+
+fn dynamic(c: Cx, name: String, tys: List[Type], args: List[Expr]) -> Expr uses { State[Build] } {
+  call_made(instance(c, known(c, "Std.Dynamic.#{name}"), tys, Whole), args, UNIT)
+}
+
+fn of_shape(c: Cx, name: String, tys: List[Type], args: List[Expr]) -> Expr uses { State[Build] } {
+  call_made(instance(c, known(c, "Std.Shape.#{name}"), tys, Whole), args, UNIT)
+}
+
+fn list(elems: List[Expr]) -> Expr {
+  XList(elems, None)
+}
+
+fn int(n: Int) -> Expr {
+  XLit(VInt("#{n}"))
+}
+
+## `first`, for whether it fails, then `next`.
+fn then(first: Expr, next: Expr) -> Expr uses { State[Build] } {
+  XLet(fresh("_"), first, next)
+}
+
+## One arm for each constructor, with its fields bound.
+fn by_case(
+  d: Deriving,
+  x: String,
+  f: fn(Case, List[Expr]) -> Expr fails {} uses { State[Build] },
+) -> Expr
+  uses { State[Build] } {
+  XMatch(
+    XVar(x),
+    d.cases.map(|k| {
+      xs = k.fields.map(|_| fresh("x"))
+      Arm(QCtor(k.made, xs.map(QBind)), None, f(k, xs.map(XVar)))
+    }),
+  )
+}
+
+## What `f` gives for the constructor whose tag is `tag`, or the call of `unknown`.
+fn by_tag(
+  c: Cx,
+  d: Deriving,
+  tag: Expr,
+  unknown: String,
+  f: fn(Case) -> Expr fails {} uses { State[Build] },
+) -> Expr uses { State[Build] } {
+  t = fresh("tag")
+  expected = "one of #{String.join(d.cases.map(|k| k.tag), ", ")}"
+  last = dynamic(c, unknown, [d.ty], [text(expected), XVar(t)])
+  body = d.cases.reverse().fold(last, |rest, k| {
+    XIf(XBinary(Ir.BEq, OpString, XVar(t), text(k.tag)), f(k), rest)
+  })
+  XLet(t, tag, body)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Encode
+
+fn encode(c: Cx, to_dynamic: Int, d: Deriving, x: String) -> Expr uses { State[Build] } {
+  parent = def_of(c.x, to_dynamic).parent.or(-1)
+  to_field = trait_fns(c.x, parent).find(|f| name_of(c.x, f) == "to_field").or(-1)
+  by_case(d, x, |k, xs| {
+    contents = || {
+      if k.is_named {
+        pairs = k.fields.zip(xs).map(|((name, t), v)| {
+          XTuple([text(name), trait_call(c, to_field, t, [v])])
+        })
+        dynamic(c, "derived_object", [], [list(pairs)])
+      } else {
+        items = k.fields.zip(xs).map(|((_, t), v)| trait_call(c, to_dynamic, t, [v]))
+        dynamic(c, "derived_items", [], [list(items)])
+      }
+    }
+    if !d.is_enum {
+      contents()
+    } else if k.fields.is_empty() {
+      dynamic(c, "derived_unit_variant", [], [text(k.tag)])
+    } else {
+      dynamic(c, "derived_variant", [], [text(k.tag), contents()])
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Decode
+
+fn one(d: Deriving, f: fn(Case) -> Expr fails {} uses { State[Build] }) -> Expr
+  uses { State[Build] } {
+  d.cases.head().map(f).or(UNIT)
+}
+
+fn decode(c: Cx, d: Deriving, v: Expr) -> Expr uses { State[Build] } {
+  fields = |k: Case, read: String| {
+    XCtor(k.made, k.fields.map(|(name, t)| dynamic(c, read, [t], [v, text(name)])))
+  }
+  if !d.is_enum {
+    one(d, |k| fields(k, "derived_field"))
+  } else {
+    by_tag(c, d, dynamic(c, "tag", [], [v]), "derived_unknown_tag", |k| {
+      if k.is_named {
+        fields(k, "derived_contents_field")
+      } else {
+        items = k.fields.enumerate().map(|(i, (_, t))| {
+          dynamic(c, "derived_contents_index", [t], [v, int(i)])
+        })
+        count = int(k.fields.length())
+        then(dynamic(c, "derived_contents_items", [], [v, count]), XCtor(k.made, items))
+      }
+    })
+  }
+}
+
+## Like `decode`, but with every error.
+fn decode_all(c: Cx, d: Deriving, v: Expr) -> Expr uses { State[Build] } {
+  fields = |k: Case, read: String, check: String| {
+    parts = k.fields.map(|(name, t)| (t, dynamic(c, read, [t], [v, text(name)])))
+    made = all_or_fail(c, k, parts)
+    if parts.is_empty() { made } else { then(dynamic(c, check, [], [v]), made) }
+  }
+  if !d.is_enum {
+    one(d, |k| fields(k, "derived_field_all", "derived_fields_all"))
+  } else {
+    by_tag(c, d, dynamic(c, "derived_tag_all", [], [v]), "derived_unknown_tag_all", |k| {
+      if k.is_named {
+        fields(k, "derived_contents_field_all", "derived_contents_fields_all")
+      } else {
+        parts = k.fields.enumerate().map(|(i, (_, t))| {
+          (t, dynamic(c, "derived_contents_index_all", [t], [v, int(i)]))
+        })
+        count = int(k.fields.length())
+        then(dynamic(c, "derived_contents_items_all", [], [v, count]), all_or_fail(c, k, parts))
+      }
+    })
+  }
+}
+
+## The constructor of what the attempts `parts` read, or a failure with all their errors.
+fn all_or_fail(c: Cx, k: Case, parts: List[(Type, Expr)]) -> Expr uses { State[Build] } {
+  if parts.is_empty() {
+    XCtor(k.made, [])
+  } else {
+    binds = parts.map(|(t, read)| (fresh("a"), t, read))
+    errors = binds.map(|(a, t, _)| dynamic(c, "errors_of", [t], [XVar(a)]))
+    values = binds.map(|(a, t, _)| dynamic(c, "derived_decoded", [t], [XVar(a)]))
+    checked = then(dynamic(c, "derived_check", [], [list(errors)]), XCtor(k.made, values))
+    lets(binds.map(|(a, _, read)| (a, read)), checked)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# ObjectKey
+
+fn to_key(c: Cx, own: Int, d: Deriving, x: String) -> Expr uses { State[Build] } {
+  by_case(d, x, |k, xs| {
+    (k.fields, xs) match {
+      ([(_, t), ..], [v, ..]) where !d.is_enum -> trait_call(c, own, t, [v])
+      _                                        -> text(k.tag)
+    }
+  })
+}
+
+fn from_key(c: Cx, own: Int, d: Deriving, key: Expr) -> Expr uses { State[Build] } {
+  if d.is_enum {
+    by_tag(c, d, key, "derived_unknown_key", |k| XCtor(k.made, []))
+  } else {
+    one(d, |k| XCtor(k.made, k.fields.map(|(_, t)| trait_call(c, own, t, [key]))))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Shaped
+
+fn shape(c: Cx, shape_in: Int, d: Deriving, visiting: Expr) -> Expr uses { State[Build] } {
+  shape_of = |t: Type, inside: Expr| {
+    trait_call(c, shape_in, t, [of_shape(c, "derived_proxy", [t], []), inside])
+  }
+  (n, inner) = (fresh("name"), fresh("visiting"))
+  name = if d.args.is_empty() {
+    text(d.name)
+  } else {
+    args = d.args.map(|t| shape_of(t, visiting))
+    of_shape(c, "generic_name", [], [text(d.name), list(args)])
+  }
+  fields = |k: Case| {
+    list(
+      k.fields.map(|(key, t)| {
+        of_shape(c, "derived_field", [], [text(key), shape_of(t, XVar(inner))])
+      }),
+    )
+  }
+  built = if d.is_enum {
+    variants = d.cases.map(|k| {
+      if k.fields.is_empty() {
+        of_shape(c, "derived_no_fields", [], [text(k.tag)])
+      } else if k.is_named {
+        of_shape(c, "derived_named_fields", [], [text(k.tag), fields(k)])
+      } else {
+        shapes = list(k.fields.map(|(_, t)| shape_of(t, XVar(inner))))
+        of_shape(c, "derived_positional_fields", [], [text(k.tag), shapes])
+      }
+    })
+    of_shape(c, "derived_variants", [], [XVar(n), list(variants)])
+  } else {
+    one(d, |k| of_shape(c, "derived_record", [], [XVar(n), fields(k)]))
+  }
+  visited = of_shape(c, "derived_visited", [], [XVar(n), visiting])
+  enter = of_shape(c, "derived_enter", [], [XVar(n), visiting])
+  again = of_shape(c, "derived_ref", [], [XVar(n)])
+  XLet(n, name, XIf(visited, again, XLet(inner, enter, built)))
+}

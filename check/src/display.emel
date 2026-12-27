@@ -1,0 +1,179 @@
+## How types and sets are shown in messages, the way the spec writes them (`List[Int]`,
+## `fn(Int) -> Bool fails NotFound`). Follows the displays of `ty.rs` of the reference type checker.
+##
+## Type variables are shown as `?0` without following bindings, so resolve the type first.
+import Ty.{
+  Ty,
+  TyPrim,
+  TyNever,
+  TyVar,
+  TyBound,
+  TyFn,
+  TyTuple,
+  TyList,
+  TyNamed,
+  TySet,
+  TyCap,
+  TyError,
+  FnTy,
+  Row,
+  RowElem,
+  RTag,
+  RBound,
+  ROf,
+  RVar,
+  RCap,
+  CapElem,
+  NamedCap,
+  QuantCap,
+  Tag,
+  Effects,
+  Caps,
+  TyCons,
+  TyParam,
+  con_of,
+  prim_name,
+  tags,
+}
+
+## The names of the type parameters, and whether the type is inside a parameter of a function type,
+## where an empty set is shown as `fails {}`.
+type Shown(cons: TyCons, bound: List[TyParam], in_param: Bool)
+
+pub fn show_ty(cons: TyCons, bound: List[TyParam], ty: Ty) -> String {
+  shown(Shown(cons, bound, False), ty)
+}
+
+## The `NotFound | E` form of an error set; `{}` if empty.
+pub fn show_errors(cons: TyCons, bound: List[TyParam], row: Row) -> String {
+  shown_row(Shown(cons, bound, False), row, False, False)
+}
+
+## The form of an effect set as a type argument: `Logger`, `{ Logger, Clock }` or `{}`. Also names
+## one effect alone.
+pub fn show_effects(cons: TyCons, bound: List[TyParam], row: Row) -> String {
+  shown_row(Shown(cons, bound, False), row, True, False)
+}
+
+## The set of a uses clause, always in braces. The caller writes `uses` before it.
+pub fn show_uses(cons: TyCons, bound: List[TyParam], row: Row) -> String {
+  shown_row(Shown(cons, bound, False), row, True, True)
+}
+
+pub fn show_tag(cons: TyCons, bound: List[TyParam], tag: Tag) -> String {
+  shown_tag(Shown(cons, bound, False), tag)
+}
+
+fn shown_all(s: Shown, tys: List[Ty]) -> String {
+  String.join(tys.map(|t| shown(s, t)), ", ")
+}
+
+fn shown_tag(s: Shown, tag: Tag) -> String {
+  name = s.cons.tag_names.get(tag.def).or("##{tag.def}")
+  # The capability sets an error records are not written (`[type.rules]`).
+  args = tag.args.filter(|a| {
+    a match {
+      TySet(Caps, _) -> False
+      _              -> True
+    }
+  })
+  if args.is_empty() { name } else { "#{name}[#{shown_all(s, args)}]" }
+}
+
+fn shown(s: Shown, ty: Ty) -> String {
+  ty match {
+    TyPrim(p)        -> prim_name(p)
+    TyNever          -> "Never"
+    TyError          -> "{unknown}"
+    TyVar(v)         -> "?#{v}"
+    TyBound(i)       -> s.bound.get(i).map(|p| p.name).or("'#{i}")
+    TyCap(all, _)    -> "use #{String.join(all.map(|t| shown_tag(s, t)), " + ")}"
+    TyFn(f)          -> shown_fn(s, f)
+    TySet(kind, row) -> shown_row(s, row, kind == Effects, False)
+    TyTuple([only])  -> "(#{shown(s, only)},)"
+    TyTuple(elems)   -> "(#{shown_all(s, elems)})"
+    TyList(elem)     -> "List[#{shown(s, elem)}]"
+    TyNamed(id, args) -> {
+      con = con_of(s.cons, id)
+      # The hidden capability sets of a declaration are not written.
+      visible = args.enumerate().filter(
+        |(i, _)| con.params.get(i).and_then(|p| p.caps).is_none(),
+      ).map(|(_, a)| a)
+      if visible.is_empty() { con.name } else { "#{con.name}[#{shown_all(s, visible)}]" }
+    }
+  }
+}
+
+fn shown_fn(s: Shown, f: FnTy) -> String {
+  params = shown_all(Shown(in_param: True, ..s), f.params)
+  # The quantified sets are in the R of their function type without being written.
+  uses = Row(f.uses.elems.filter(|e| !is_quant(e)))
+  show_fails = !f.fails.elems.is_empty() || s.in_param
+  show_uses = !uses.elems.is_empty() || s.in_param
+  ret = f.ret match {
+    TyFn(_) where show_fails || show_uses -> "(#{shown(s, f.ret)})"
+    _                                     -> shown(s, f.ret)
+  }
+  fails_text = if show_fails { " fails #{shown_row(s, f.fails, False, False)}" } else { "" }
+  uses_text = if show_uses { " uses #{shown_row(s, uses, True, True)}" } else { "" }
+  "fn(#{params}) -> #{ret}#{fails_text}#{uses_text}"
+}
+
+fn is_quant(e: RowElem) -> Bool {
+  e match {
+    RCap(CapElem(QuantCap(_), _, _)) -> True
+    _                                -> False
+  }
+}
+
+## Error sets separate elements with ` | `. Effect sets with two or more elements are wrapped in
+## braces and separated with `, `; the set of a uses clause (`clause`) always is.
+fn shown_row(s: Shown, row: Row, effects: Bool, clause: Bool) -> String {
+  if row.elems.is_empty() {
+    "{}"
+  } else {
+    written = tags(row)
+    implied = s.cons.async_io.and_then(
+      |(waits, io)| if written.any(|t| t.def == waits) { Some(io) } else { None },
+    )
+    visible = row.elems.filter(|e| {
+      e match {
+        RTag(t) -> Some(t.def) != implied
+        _       -> True
+      }
+    })
+    # The name of an effect inside its provider is the effect: shown once.
+    once = visible.filter(|e| {
+      e match {
+        RCap(CapElem(NamedCap(_, _), _, tag)) -> !written.any(|t| t.def == tag.def)
+        _                                     -> True
+      }
+    })
+    texts = once.map(|e| {
+      e match {
+        RTag(t) -> shown_tag(s, t)
+        RBound(i) -> s.bound.get(i) match {
+          Some(p) where p.caps.is_some() -> cap_param_name(p.name)
+          Some(p)                        -> p.name
+          None                           -> "'#{i}"
+        }
+        ROf(ty) -> shown(s, ty)
+        RVar(v) -> "?e#{v}"
+        RCap(c) -> c.name
+      }
+    })
+    joined = String.join(texts, if effects { ", " } else { " | " })
+    if effects && (clause || visible.length() > 1) { "{ #{joined} }" } else { joined }
+  }
+}
+
+## The parameter that the set type parameter of a capability parameter belongs to: `db` for `C(db)`
+## (`[lsp.hover]`).
+pub fn cap_param_name(name: String) -> String {
+  if name.starts_with("C(") && name.ends_with(")") {
+    inside = name.code_points().drop(2).take(name.code_points().length() - 3)
+    String.concat(inside.filter_map(String.from_code_point)).split(",").head().or(name)
+  } else {
+    name
+  }
+}

@@ -1,0 +1,37 @@
+## "Did you mean" suggestions for undefined names. Follows `suggest.rs` of the reference
+## implementation.
+
+## The candidate nearest to `name` with at most a third of its length in edits (at least one). Of
+## equally near ones, the first.
+pub fn best_match(name: String, candidates: List[String]) -> Option[String] {
+  wanted = name.code_points()
+  length = wanted.length()
+  limit = Int.max(length / 3, 1)
+  (_, best) = candidates.fold((limit + 1, None), |(least, best), c| {
+    cs = c.code_points()
+    if Int.abs(cs.length() - length) >= least || c == name {
+      (least, best)
+    } else {
+      d = distance(wanted, cs)
+      if d < least { (d, Some(c)) } else { (least, best) }
+    }
+  })
+  best
+}
+
+## The Levenshtein distance.
+fn distance(a: List[Int], b: List[Int]) -> Int {
+  first = List.range(0, b.length() + 1)
+  last = a.fold(first, |row, x| {
+    corner = row.head().or(0)
+    (next, _, _) = b.zip(row.tail()).fold(
+      ([corner + 1], corner + 1, corner),
+      |(out, left, diagonal), (y, up)| {
+        n = Int.min(Int.min(up, left) + 1, if x == y { diagonal } else { diagonal + 1 })
+        ([n, ..out], n, up)
+      },
+    )
+    next.reverse()
+  })
+  last.last().or(0)
+}

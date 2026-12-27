@@ -1,39 +1,48 @@
 ## The command line of Graft.
 ##
-## - `graft roundtrip <file>...` lexes each file and checks that its tokens concatenate back to
-##   the file without gaps.
-## - `graft tokens <file>` prints the tokens of a file as `Kind@start..end`, one per line, in the
-##   format of `tools/oracle`.
-## - `graft fmt <file> [width]` prints the file formatted (at `width`, 100 by default), `error`
-##   if it has syntax errors, or `internal error`, in the format of `tools/oracle`.
-## - `graft check <path> <core lib>` prints the diagnostics of checking a file or a project, up to
-##   the import graph, in the format of `tools/oracle check`. `core lib` is the `lib` directory of
-##   emela-core, with the bundled core and std sources.
-## - `graft parse <file>...` parses each file and prints the number of diagnostics, to time the
-##   parser.
-## - `graft tree <file>` prints the syntax tree of a file and the diagnostics of the parser, in the
-##   format of `tools/oracle`.
-import Std.Array.{Array}
+## - `graft check <path> <core lib>` prints the diagnostics of checking a file or a project, one per
+##   line. `core lib` is the `lib` directory of emela-core, with the bundled core and std sources.
+## - `graft build <path> <core lib> <runtime> <out dir>` builds a project for JS.
+## - `graft fmt <file> [width]` prints the file formatted (at `width`, 100 by default), `error` if it
+##   has syntax errors, or `internal error`.
+##
+## For the scripts that compare Graft with `emela`, `<list>` being a file with a path on each line:
+##
+## - `graft diag <list>` prints the syntax diagnostics of each file: the path, the code, the start and
+##   end bytes, the message and the help, separated by tabs.
+## - `graft diagnostics <list> <core lib>` checks each file or project: a line `## <path>`, and for each
+##   diagnostic the severity, the code, the file, the start and end bytes (-1 without a place), the
+##   message, the help and the note, separated by tabs, with line breaks written `\n`.
+## - `graft format <list> <out dir>` writes each file formatted to `<out dir>/f<n>.emel`.
+## - `graft parse <list>` parses each file and prints the number of errors, to time the parser.
+## - `graft tree <file>` prints the syntax tree of a file.
 import Std.Console.{Console}
-import Std.FileSystem.{FileSystem}
+import Std.Env.{Env}
+import Std.FileSystem.{
+  FileAccessDenied,
+  FileNotFound,
+  FileSystem,
+  FileSystemFailure,
+  InvalidText,
+  IsADirectory,
+  NotADirectory,
+}
 import Std.Process.{Process, Args, Stdout, ExitCode, EXIT_SUCCESS, EXIT_FAILURE}
+import Check.Load.{Checked, Error, Places, UsedToRun}
 import Check.Pipeline
 import Core.Lower
-import Core.Lower.{LoweredModule, LowerErrors}
 import Js.Emit
-import Fmt.Format.{DEFAULT_WIDTH, Done, SyntaxErrors, Internal}
-import Syntax.Lexer
+import Fmt.Format
+import Fmt.Format.{DEFAULT_WIDTH, Formatted}
+import HostFiles
+import HostFiles.{Copy}
+import Syntax.Cst
 import Syntax.Parse
-import Syntax.Sink
-import Syntax.Tree
 
 fn main() -> ExitCode {
-  with Process {
-    args = use Args
-    console = use Console
+  with Process() {
+    args <- Args
     args.list() match {
-      ["roundtrip", ..files]              -> roundtrip(files)
-      ["tokens", path]                    -> tokens(path)
       ["check", path, core]               -> check(path, core)
       ["build", path, core, runtime, out] -> build_js(path, core, runtime, out)
       ["fmt", path]                       -> fmt(path, DEFAULT_WIDTH)
@@ -41,7 +50,10 @@ fn main() -> ExitCode {
         Some(w) -> fmt(path, w)
         None    -> usage()
       }
-      ["parse", ..files]                  -> parse(files)
+      ["diag", list]                      -> diag(list)
+      ["diagnostics", list, core]         -> diagnostics(list, core)
+      ["format", list, out]               -> format(list, out)
+      ["parse", list]                     -> parse(list)
       ["tree", path]                      -> tree(path)
       _                                   -> usage()
     }
@@ -49,153 +61,185 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode uses { Console } {
-  (use Console).print_error_line(
-    "usage: graft roundtrip <file>... | graft parse <file>... | graft tokens <file> | graft tree <file> | graft fmt <file> [width] | graft check <path> <emela-core lib>",
+  console <- Console
+  console.print_error_line(
+    "usage: graft check <path> <emela-core lib> | graft build <path> <emela-core lib> <runtime> <out dir> | graft fmt <file> [width]",
   )
   Process.exit_code(2)
 }
 
-fn roundtrip(files: List[String]) -> ExitCode uses { Console, FileSystem } {
-  console = use Console
-  failed = files.filter(|path| !roundtrips(path))
-  failed.each(|path| console.print_line("FAILED #{path}"))
-  console.print_line("#{files.length() - failed.length()}/#{files.length()} files round-trip")
-  if failed.is_empty() { EXIT_SUCCESS } else { EXIT_FAILURE }
-}
-
-fn roundtrips(path: String) -> Bool uses { FileSystem } {
-  fs = use FileSystem
-  Some(fs.read_text(path)) escape { _ -> None } match {
-    None -> False
-    Some(text) -> {
-      src = Array.from_list(text.code_points())
-      tokens = Lexer.tokens(src)
-      end = tokens.fold(0, |pos, t| if t.start == pos && t.end > pos { t.end } else { -1 })
-      end == src.size()
-    }
-  }
-}
-
-fn tokens(path: String) -> ExitCode uses { Console, FileSystem, Stdout } {
-  console = use Console
-  fs = use FileSystem
+## Runs `f` on the text of the file, or reports that it cannot be read.
+fn with_text(path: String, f: fn(String) -> ()) -> ExitCode uses { Console, FileSystem } {
+  fs <- FileSystem
   Some(fs.read_text(path)) escape { _ -> None } match {
     None -> {
+      console <- Console
       console.print_error_line("cannot read #{path}")
       EXIT_FAILURE
     }
     Some(text) -> {
-      lines = Lexer.lex(text).map(|t| "#{t.kind}@#{t.start}..#{t.end}\n")
-      (use Stdout).print(String.concat(lines))
+      f(text)
       EXIT_SUCCESS
     }
   }
 }
 
-fn parse(files: List[String]) -> ExitCode uses { Console, FileSystem } {
-  console = use Console
-  fs = use FileSystem
-  counts = files.map(|path| {
-    Some(fs.read_text(path)) escape { _ -> None } match {
-      None       -> -1
-      Some(text) -> build(text).diagnostics.length()
-    }
+## Runs `f` on the text of each file listed in `list`, with its place in the list.
+fn each_listed(list: String, f: fn(Int, String, String) -> ()) -> ExitCode
+  uses { Console, FileSystem } {
+  with_text(list, |paths| {
+    paths.split("\n").filter(|p| p != "").enumerate().each(|(i, path)| {
+      with_text(path, |text| f(i, path, text))
+      ()
+    })
   })
-  unread = counts.filter(|n| n < 0).length()
-  diagnostics = counts.fold(0, |sum, n| if n > 0 { sum + n } else { sum })
-  console.print_line(
-    "#{files.length() - unread} files parsed, #{diagnostics} diagnostics, #{unread} unreadable",
-  )
-  if unread == 0 { EXIT_SUCCESS } else { EXIT_FAILURE }
 }
 
-fn build(text: String) -> Sink.Built {
-  Parse.parse_text(text)
+fn parse(list: String) -> ExitCode uses { Console, FileSystem } {
+  console <- Console
+  each_listed(list, |_, path, text| {
+    count = Parse.parse_text(text).errors.length()
+    if count > 0 { console.print_line("#{path}: #{count} errors") }
+  })
+}
+
+fn diag(list: String) -> ExitCode uses { Console, FileSystem, Stdout } {
+  stdout <- Stdout
+  each_listed(list, |_, path, text| {
+    parsed = Parse.parse_text(text)
+    lines = parsed.errors.append(parsed.warnings).map(|d| {
+      "#{path}\t#{d.code}\t#{d.start}\t#{d.end}\t#{d.message}\t#{d.help.or("")}\n"
+    })
+    stdout.print(String.concat(lines))
+  })
+}
+
+fn diagnostics(list: String, core: String) -> ExitCode uses { Console, Env, FileSystem, Stdout } {
+  stdout <- Stdout
+  one_line = |text: String| String.join(text.split("\n"), "\\n")
+  with_text(list, |paths| {
+    paths.split("\n").filter(|p| p != "").each(|path| {
+      lines = Pipeline.check(path, places(core)).map(|d| {
+        severity = if d.severity == Error { "error" } else { "warning" }
+        (start, end) = d.range.or((-1, -1))
+        texts = [d.message, d.help, d.note].map(one_line)
+        String.join([severity, d.code, d.file, "#{start}", "#{end}", ..texts], "\t")
+      })
+      stdout.print("## #{path}\n#{String.join(lines, "\n")}\n")
+    })
+  })
 }
 
 fn tree(path: String) -> ExitCode uses { Console, FileSystem, Stdout } {
-  console = use Console
-  fs = use FileSystem
-  Some(fs.read_text(path)) escape { _ -> None } match {
-    None -> {
-      console.print_error_line("cannot read #{path}")
-      EXIT_FAILURE
-    }
-    Some(text) -> {
-      built = build(text)
-      errors = built.diagnostics.map(|d| "error[#{d.code}]@#{d.start}..#{d.end}\n")
-      (use Stdout).print(String.concat(List.append(Tree.dump(built.tree), errors)))
-      EXIT_SUCCESS
-    }
+  stdout <- Stdout
+  with_text(path, |text| stdout.print(String.concat(Cst.dump(Parse.parse_text(text).tree))))
+}
+
+fn formatted(text: String, width: Int) -> String {
+  Format.format_with_width(text, width) match {
+    Formatted.Done(out)    -> out
+    Formatted.SyntaxErrors -> "error\n"
+    Formatted.Internal(m)  -> "internal error: #{m}\n"
   }
 }
 
 fn fmt(path: String, width: Int) -> ExitCode uses { Console, FileSystem, Stdout } {
-  console = use Console
-  fs = use FileSystem
-  Some(fs.read_text(path)) escape { _ -> None } match {
-    None -> {
-      console.print_error_line("cannot read #{path}")
-      EXIT_FAILURE
+  stdout <- Stdout
+  with_text(path, |text| stdout.print(formatted(text, width)))
+}
+
+fn format(list: String, out: String) -> ExitCode uses { Console, FileSystem } {
+  fs <- FileSystem
+  console <- Console
+  each_listed(list, |i, _, text| {
+    fs.write_text("#{out}/f#{i}.emel", formatted(text, DEFAULT_WIDTH)) escape {
+      _ -> console.print_error_line("cannot write to #{out}")
     }
-    Some(text) -> {
-      out = Format.format_with_width(text, width) match {
-        Done(formatted) -> formatted
-        SyntaxErrors    -> "error\n"
-        Internal(_)     -> "internal error\n"
-      }
-      (use Stdout).print(out)
-      EXIT_SUCCESS
-    }
-  }
+  })
 }
 
 ## Checks the program, lowers it and writes `main.mjs` with the runtime next to it in `out`.
 fn build_js(path: String, core: String, runtime: String, out: String) -> ExitCode
-  uses { Console, FileSystem } {
-  console = use Console
-  analysis = Pipeline.analyze(path, core)
-  errors = analysis.diagnostics.filter(|d| d.severity == "error")
+  uses { Console, Env, FileSystem } {
+  console <- Console
+  analysis = Pipeline.analyze(path, places(core), UsedToRun)
+  errors = analysis.diagnostics.filter(|d| d.severity == Error)
   (errors, analysis.typed) match {
-    ([], Some(typed)) -> Lower.lower(typed, analysis.entry, analysis.sources, analysis.files) match {
-      LoweredModule(module) -> {
-        fs = use FileSystem
-        fs.create_directory(out) escape { _ -> () }
-        fs.write_text("#{out}/main.mjs", Emit.emit(module))
-        fs.write_text("#{out}/emela_runtime.mjs", fs.read_text(runtime))
-        # The host files of the bundled std, which external fns import.
-        fs.create_directory("#{out}/emela_core") escape { _ -> () }
-        fs.create_directory("#{out}/emela_core/std") escape { _ -> () }
-        fs.list_directory("#{core}/std").filter(|n| n.ends_with(".mjs")).each(|n| {
-          fs.write_text("#{out}/emela_core/std/#{n}", fs.read_text("#{core}/std/#{n}"))
-        })
-        EXIT_SUCCESS
-      } escape {
-        _ -> {
-          console.print_error_line("cannot write to #{out}")
-          EXIT_FAILURE
+    ([], Some(typed)) -> {
+      lowered = Lower.lower(typed, analysis.entry, analysis.files, analysis.sources)
+      if lowered.problems.is_empty() {
+        env <- Env
+        placed = HostFiles.place(lowered.module, analysis.hosts, env.get("PWD").or(""))
+        write_js(Emit.emit(placed.module), placed.copies, core, runtime, out) escape {
+          HostFiles.Unreadable(file) -> {
+            console.print_error_line("cannot read the host file #{file} as text")
+            EXIT_FAILURE
+          }
+          _ -> {
+            console.print_error_line("cannot write to #{out}")
+            EXIT_FAILURE
+          }
         }
-      }
-      LowerErrors(messages) -> {
-        messages.each(|m| console.print_error_line("not lowered yet: #{m}"))
+      } else {
+        lowered.problems.each(|p| {
+          file = p.span.and_then(|s| analysis.files.get(s.module)).or("")
+          range = p.span.map(|s| (s.start, s.end))
+          console.print_error_line(
+            shown(Checked(Error, p.code, file, range, p.message, p.help, "")),
+          )
+        })
         EXIT_FAILURE
       }
     }
     _ -> {
-      errors.each(|d| console.print_error_line("error[#{d.code}] #{d.file}"))
+      errors.each(|d| console.print_error_line(shown(d)))
       EXIT_FAILURE
     }
   }
 }
 
-fn check(path: String, core: String) -> ExitCode uses { FileSystem, Stdout } {
-  lines = Pipeline.check(path, core).map(|d| {
-    place = d.range match {
-      Some((start, end)) -> "#{d.file}:#{start}..#{end}"
-      None               -> d.file
-    }
-    "#{d.severity}[#{d.code}]@#{place}\n"
+## Writes the output, the runtime, and the host files of the bundled sources and of the project.
+fn write_js(
+  text: String,
+  copies: List[Copy],
+  core: String,
+  runtime: String,
+  out: String,
+) -> ExitCode
+  fails HostFiles.Unreadable | FileNotFound | FileAccessDenied | IsADirectory | NotADirectory | InvalidText | FileSystemFailure
+  uses { FileSystem } {
+  fs <- FileSystem
+  ["", "/emela_core", "/emela_core/std"].each(|dir| {
+    fs.create_directory("#{out}#{dir}") escape { _ -> () }
   })
-  (use Stdout).print(String.concat(lines))
+  fs.write_text("#{out}/main.mjs", text)
+  fs.write_text("#{out}/emela_runtime.mjs", fs.read_text(runtime))
+  fs.list_directory("#{core}/std").filter(|n| n.ends_with(".mjs")).each(|n| {
+    fs.write_text("#{out}/emela_core/std/#{n}", fs.read_text("#{core}/std/#{n}"))
+  })
+  copies.each(|c| HostFiles.copy(c, out))
   EXIT_SUCCESS
+}
+
+fn shown(d: Checked) -> String {
+  place = d.range match {
+    Some((start, end)) -> "#{d.file}:#{start}..#{end}"
+    None               -> d.file
+  }
+  severity = if d.severity == Error { "error" } else { "warning" }
+  "#{severity}[#{d.code}]@#{place}: #{d.message}"
+}
+
+## The cache of `emela pome` is where `emela` keeps it.
+fn places(core: String) -> Places uses { Env } {
+  env <- Env
+  home = env.get("HOME").map(|dir| "#{dir}/.emela/pomes")
+  Places(core, env.get("EMELA_POME_CACHE").or(home.or("")), env.get("PWD").or(""))
+}
+
+fn check(path: String, core: String) -> ExitCode uses { Env, FileSystem, Stdout } {
+  diagnostics = Pipeline.check(path, places(core))
+  stdout <- Stdout
+  stdout.print(String.concat(diagnostics.map(|d| "#{shown(d)}\n")))
+  if diagnostics.any(|d| d.severity == Error) { EXIT_FAILURE } else { EXIT_SUCCESS }
 }

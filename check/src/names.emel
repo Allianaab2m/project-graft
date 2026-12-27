@@ -1,0 +1,634 @@
+## The definitions of a program and the names that refer to them: the state of name resolution, its
+## diagnostics, and the lookup of names in modules and in the Prelude. Follows `resolve.rs` of the
+## reference implementation (emela-resolve).
+##
+## The state is in two parts. `Program` holds the tables of the HIR and grows with each node;
+## `World` holds the scopes, which stay as they are once the imports are resolved.
+##
+## The built-in modules of the reference are always empty in `emela check` (`NoBuiltins`), so they
+## are left out.
+import IntMap
+import IntMap.{IntMap}
+import Std.Bytes
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+import Std.State.{State}
+import Syntax.Source.{slice}
+import Hir.{
+  Span,
+  DefModule,
+  SourceModule,
+  BuiltinPrelude,
+  DefKind,
+  FnKind,
+  EnumKind,
+  CtorKind,
+  EffectKind,
+  MemberKind,
+  TraitKind,
+  DefData,
+  Item,
+  IEffect,
+  Program,
+  empty_program,
+  ResDef,
+  describe,
+  hides_experimental,
+}
+import Modules
+import Modules.{ModuleMap, display, lookup, is_core}
+import Suggest.{best_match}
+import Table
+
+## The namespaces of a module (`[module.resolution]`). Module names are kept apart, in
+## `Scope.modules`.
+pub enum Ns {
+  ## Type names: type, enum, error, effect, handler, layer, trait.
+  NsType
+  ## Type names in expressions and patterns: constructors, variants, errors, handlers with fields.
+  NsCtor
+  ## Lowercase and uppercase names: fn and const.
+  NsValue
+} derive Eq
+
+pub const NAMESPACES = [NsType, NsCtor, NsValue]
+
+## A name in a scope: the definition (or module), where the name is written, and whether an import
+## brought it in (then other modules do not see it).
+pub type Entry(target: Int, range: Option[Span], imported: Bool)
+
+pub type Scope(
+  types: Map[String, Entry],
+  ctors: Map[String, Entry],
+  values: Map[String, Entry],
+  modules: Map[String, Entry],
+  ## Every variant of the module's enums by its name. `ctors` keeps the first of a name.
+  variants: Map[String, List[Int]],
+)
+
+const NO_SCOPE = Scope(Map.empty(), Map.empty(), Map.empty(), Map.empty(), Map.empty())
+
+## A diagnostic of name resolution. `help` and `note` are empty without one; `label` is a second
+## place with its text.
+pub type Diag(
+  span: Span,
+  code: String,
+  message: String,
+  help: String,
+  label: Option[(Span, String)],
+  note: String,
+)
+
+pub fn is_warning(d: Diag) -> Bool {
+  d.code.starts_with("W")
+}
+
+## What the name left of `.` resolves to.
+pub enum DotLeft {
+  LeftModule(module: Int)
+  LeftTrait(def: Int)
+  ## An effect, whose handler members are named after `.`, and where its name is written.
+  LeftEffect(def: Int, at: Span)
+  ## An enum, whose variants are named after `.`.
+  LeftEnum(def: Int, at: Span)
+  ## A module and an effect of the same name (`State`).
+  LeftModuleOrEffect(module: Int, def: Int, at: Span)
+}
+
+pub type World(
+  map: ModuleMap,
+  srcs: IntMap[Bytes],
+  scopes: IntMap[Scope],
+  prelude_types: Map[String, Int],
+  prelude_ctors: Map[String, Int],
+  prelude_values: Map[String, Int],
+  ## Trait functions, effect operations and handler members, by their owner.
+  members: IntMap[List[Int]],
+  ## The variants of each enum.
+  variants: IntMap[List[Int]],
+  ## Effects declared as labels (`effect AuditLog of Console`).
+  labels: IntMap[Bool],
+  ## The inner handlers of each handler, with their constructors, in declaration order.
+  inner_handlers: IntMap[List[(Int, Option[Int])]],
+  ## `Tasks` of `Std.Task`, which had other names before.
+  tasks: Option[Int],
+  ## Newest first.
+  diagnostics: List[Diag],
+)
+
+pub fn empty_world(map: ModuleMap, srcs: IntMap[Bytes]) -> World {
+  World(
+    map,
+    srcs,
+    IntMap.empty(),
+    Map.empty(),
+    Map.empty(),
+    Map.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    None,
+    [],
+  )
+}
+
+## `o` if its value satisfies `f`.
+pub fn keep[A](o: Option[A], f: fn(A) -> Bool) -> Option[A] {
+  o match {
+    Some(x) where f(x) -> o
+    _                  -> None
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# State
+
+pub fn world() -> World uses { State[World] } {
+  state <- State[World]
+  state.get()
+}
+
+pub fn update_world(f: fn(World) -> World) -> () uses { State[World] } {
+  state <- State[World]
+  state.set(f(state.get()))
+}
+
+pub fn program() -> Program uses { State[Program] } {
+  state <- State[Program]
+  state.get()
+}
+
+pub fn update_program(f: fn(Program) -> Program) -> () uses { State[Program] } {
+  state <- State[Program]
+  p = state.get()
+  # Nothing else holds the program while `f` changes it, so that it is changed in place.
+  state.set(NO_PROGRAM)
+  state.set(f(p))
+}
+
+const NO_PROGRAM = empty_program()
+
+const NO_DEF = DefData("", FnKind, BuiltinPrelude, None, None, False, False)
+
+pub fn def_of(id: Int) -> DefData uses { State[Program] } {
+  program().defs.get(id).or(NO_DEF)
+}
+
+pub fn kind_of(id: Int) -> DefKind uses { State[Program] } {
+  def_of(id).kind
+}
+
+pub fn add_def(data: DefData) -> Int uses { State[Program] } {
+  id = program().defs.size()
+  update_program(|p| Program(defs: p.defs.push(data), ..p))
+  id
+}
+
+## A definition of a module's source, at its name. A constructor is as visible as its owner.
+pub fn alloc_def(name: String, at: Span, kind: DefKind, parent: Option[Int]) -> Int
+  uses { State[Program] } {
+  (is_pub, is_opaque) = parent match {
+    Some(p) where kind == CtorKind -> {
+      d = def_of(p)
+      (d.is_pub, d.is_opaque)
+    }
+    _ -> (False, False)
+  }
+  add_def(DefData(name, kind, SourceModule(at.module), parent, Some(at), is_pub, is_opaque))
+}
+
+pub fn set_item(id: Int, item: Item) -> () uses { State[Program] } {
+  update_program(|p| Program(items: p.items.insert(id, item), ..p))
+}
+
+pub fn item_of(id: Int) -> Option[Item] uses { State[Program] } {
+  program().items.get(id)
+}
+
+pub fn module_text(at: Span) -> String uses { State[World] } {
+  slice(world().srcs.get(at.module).or(Bytes.empty()), at.start, at.end)
+}
+
+pub fn is_core_module(module: Int) -> Bool uses { State[World] } {
+  is_core(world().map, module)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Diagnostics
+
+pub fn add_diagnostic(d: Diag) -> () uses { State[World] } {
+  update_world(|w| World(diagnostics: [d, ..w.diagnostics], ..w))
+}
+
+pub fn report(at: Span, code: String, message: String) -> () uses { State[World] } {
+  add_diagnostic(Diag(at, code, message, "", None, ""))
+}
+
+pub fn report_help(at: Span, code: String, message: String, help: String) -> ()
+  uses { State[World] } {
+  add_diagnostic(Diag(at, code, message, help, None, ""))
+}
+
+fn did_you_mean(suggestion: Option[String]) -> String {
+  suggestion.map(|s| "did you mean `#{s}`?").or("")
+}
+
+## E2101. `expected` is what the name was looked up as.
+pub fn undefined_name(at: Span, name: String, expected: String, candidates: List[String]) -> ()
+  uses { State[World] } {
+  help = did_you_mean(best_match(name, candidates))
+  report_help(at, "E2101", "cannot find #{expected} `#{name}` in this scope", help)
+}
+
+## E2102. `owner` is the kind and the name of what has no `name` (``trait `Eq` ``).
+pub fn undefined_member(at: Span, name: String, owner: String, candidates: List[String]) -> ()
+  uses { State[World] } {
+  help = did_you_mean(best_match(name, candidates))
+  report_help(at, "E2102", "#{owner} has no `#{name}`", help)
+}
+
+## E2103.
+pub fn duplicate(at: Span, name: String, first: Option[Span]) -> () uses { State[World] } {
+  label = first.map(|f| (f, "`#{name}` is first defined here"))
+  add_diagnostic(Diag(at, "E2103", "`#{name}` is defined more than once", "", label, ""))
+}
+
+## E2106.
+pub fn wrong_kind(at: Span, name: String, expected: String, found: String) -> ()
+  uses { State[World] } {
+  help = if found == "effect" && expected == "module or trait" {
+    "declare an effect alias `x <- #{name}` and call `x.op(...)`"
+  } else if found == "module" {
+    "`#{name}` is a module: qualify the name (`#{name}.Name`) or list it in the import (`import ….#{name}.{Name}`)"
+  } else {
+    ""
+  }
+  report_help(at, "E2106", "expected #{expected}, found #{found} `#{name}`", help)
+}
+
+## E2115 where `name`, which refers to `def`, is an old name of `Std.Task`'s `Tasks`.
+pub fn check_old_name(at: Span, name: String, def: Int) -> ()
+  uses { State[World], State[Program] } {
+  world().tasks match {
+    Some(tasks) where ((name == "TaskGroup" || name == "Group")
+      && (def == tasks || program().twin_handlers.get(tasks) == Some(def))
+      && !is_core_module(at.module)) -> {
+      report_help(at, "E2115", "`#{name}` was renamed `Tasks`", "write `Tasks`")
+    }
+    _ -> ()
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Scopes
+
+pub fn scope_of(module: Int) -> Scope uses { State[World] } {
+  world().scopes.get(module).or(NO_SCOPE)
+}
+
+pub fn set_scope(module: Int, scope: Scope) -> () uses { State[World] } {
+  update_world(|w| World(scopes: w.scopes.insert(module, scope), ..w))
+}
+
+pub fn names_of(scope: Scope, ns: Ns) -> Map[String, Entry] {
+  ns match {
+    NsType  -> scope.types
+    NsCtor  -> scope.ctors
+    NsValue -> scope.values
+  }
+}
+
+fn with_names(scope: Scope, ns: Ns, names: Map[String, Entry]) -> Scope {
+  ns match {
+    NsType  -> Scope(types: names, ..scope)
+    NsCtor  -> Scope(ctors: names, ..scope)
+    NsValue -> Scope(values: names, ..scope)
+  }
+}
+
+pub fn entry_of(module: Int, ns: Ns, name: String) -> Option[Entry] uses { State[World] } {
+  names_of(scope_of(module), ns).get(name)
+}
+
+pub fn prelude_names(ns: Ns) -> Map[String, Int] uses { State[World] } {
+  w = world()
+  ns match {
+    NsType  -> w.prelude_types
+    NsCtor  -> w.prelude_ctors
+    NsValue -> w.prelude_values
+  }
+}
+
+pub fn set_prelude(ns: Ns, name: String, id: Int) -> () uses { State[World] } {
+  update_world(|w| {
+    ns match {
+      NsType  -> World(prelude_types: w.prelude_types.insert(name, id), ..w)
+      NsCtor  -> World(prelude_ctors: w.prelude_ctors.insert(name, id), ..w)
+      NsValue -> World(prelude_values: w.prelude_values.insert(name, id), ..w)
+    }
+  })
+}
+
+## If the namespace already has the name, reports a duplicate and keeps the earlier one.
+## Re-importing the same definition is not a duplicate.
+pub fn insert_name(module: Int, ns: Ns, name: String, entry: Entry) -> () uses { State[World] } {
+  scope = scope_of(module)
+  names = names_of(scope, ns)
+  names.get(name) match {
+    Some(first) -> {
+      entry.range match {
+        Some(at) where first.target != entry.target -> duplicate(at, name, first.range)
+        _                                           -> ()
+      }
+    }
+    None -> set_scope(module, with_names(scope, ns, names.insert(name, entry)))
+  }
+}
+
+pub fn hides(module: Int, def: Int) -> Bool uses { State[Program] } {
+  p = program()
+  !p.experimental.is_empty() && hides_experimental(p, module, def)
+}
+
+fn prelude_def(module: Int, ns: Ns, name: String) -> Option[Int]
+  uses { State[World], State[Program] } {
+  keep(prelude_names(ns).get(name), |def| !hides(module, def))
+}
+
+## Looks in the module's namespaces and the Prelude. Locals and type parameters are checked first
+## by the caller. `External` is the External of the module when nothing else has the name
+## (`[effect.external]`).
+pub fn lookup_name(module: Int, ns: Ns, name: String) -> Option[Int]
+  uses { State[World], State[Program] } {
+  entry_of(module, ns, name) match {
+    Some(entry) -> Some(entry.target)
+    None -> external_named(module, ns, name) match {
+      Some(def) -> Some(def)
+      None      -> prelude_def(module, ns, name)
+    }
+  }
+}
+
+fn external_named(module: Int, ns: Ns, name: String) -> Option[Int] uses { State[Program] } {
+  if ns == NsType && name == "External" { program().externals.get(module) } else { None }
+}
+
+pub fn module_in_scope(module: Int, name: String) -> Bool uses { State[World] } {
+  scope_of(module).modules.contains(name)
+}
+
+## The names that can be written unqualified in a module, for suggestions.
+pub fn candidates(module: Int, ns: Ns) -> List[String] uses { State[World], State[Program] } {
+  visible = prelude_names(ns).to_list().filter(|(_, def)| !hides(module, def)).map(|(n, _)| n)
+  names_of(scope_of(module), ns).keys().append(visible)
+}
+
+## The traits that can be written unqualified in `module`, by definition.
+pub fn visible_traits(module: Int) -> List[Int] uses { State[World], State[Program] } {
+  names = names_of(scope_of(module), NsType).keys().append(prelude_names(NsType).keys())
+  traits = names.filter_map(|n| lookup_name(module, NsType, n)).filter(|d| kind_of(d) == TraitKind)
+  traits.sort().fold([], |acc, d| if acc.head() == Some(d) { acc } else { [d, ..acc] }).reverse()
+}
+
+## A single-segment bundled core module. Can be written left of `.` without an import.
+pub fn core_module(name: String) -> Option[Int] uses { State[World] } {
+  map = world().map
+  keep(lookup(map, [name]), |id| is_core(map, id))
+}
+
+## If a bundled core module `X` has a pub type `X` of the same name, returns it (`Map[K, V]`).
+pub fn eponymous_type(name: String) -> Option[Int] uses { State[World], State[Program] } {
+  core_module(name).and_then(|core| entry_of(core, NsType, name)).and_then(|entry| {
+    if !entry.imported && def_of(entry.target).is_pub { Some(entry.target) } else { None }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Members and variants
+
+pub fn members_of(owner: Int) -> List[Int] uses { State[World] } {
+  world().members.get(owner).or([])
+}
+
+pub fn member(owner: Int, name: String) -> Option[Int] uses { State[World], State[Program] } {
+  members_of(owner).find(|d| def_of(d).name == name)
+}
+
+## The names of the members of `owner` of the kinds `wanted` takes.
+pub fn member_names(owner: Int, wanted: fn(DefKind) -> Bool) -> List[String]
+  uses { State[World], State[Program] } {
+  members_of(owner).map(def_of).filter(|d| wanted(d.kind)).map(|d| d.name)
+}
+
+## The enum `def` is a variant of.
+pub fn enum_of_variant(def: Int) -> Option[Int] uses { State[Program] } {
+  d = def_of(def)
+  if d.kind == CtorKind { keep(d.parent, |p| kind_of(p) == EnumKind) } else { None }
+}
+
+## The variants `name` of the enums of module `target` that `from` can name.
+pub fn visible_variants(target: Int, from: Int, name: String) -> List[Int]
+  uses { State[World], State[Program] } {
+  scope_of(target).variants.get(name) match {
+    None       -> []
+    Some(defs) -> defs.filter(|d| (target == from || def_of(d).is_pub) && !hides(from, d))
+  }
+}
+
+## The variant `name` of an enum, for `module`.
+pub fn variant(owner: Int, name: String, module: Int) -> Option[Int]
+  uses { State[World], State[Program] } {
+  world().variants.get(owner).or([]).find(|d| def_of(d).name == name && !hides(module, d))
+}
+
+pub fn variant_names(owner: Int, module: Int) -> List[String]
+  uses { State[World], State[Program] } {
+  world().variants.get(owner).or([]).filter(|d| !hides(module, d)).map(|d| def_of(d).name)
+}
+
+## `a`, `a and b`, `a, b and c`, with `word` for `and`.
+pub fn word_list(items: List[String], word: String) -> String {
+  items.reverse() match {
+    []               -> ""
+    [only]           -> only
+    [last, ..others] -> "#{String.join(others.reverse(), ", ")} #{word} #{last}"
+  }
+}
+
+## E2114. The help writes each variant with its enum, after `qualifier` when the name was written
+## qualified by its module.
+pub fn ambiguous_variant(at: Span, name: String, variants: List[Int], qualifier: String) -> ()
+  uses { State[World], State[Program] } {
+  enums = variants.filter_map(enum_of_variant).map(|e| def_of(e).name)
+  report_help(
+    at,
+    "E2114",
+    "ambiguous variant `#{name}`: a variant of #{word_list(enums.map(|e| "`#{e}`"), "and")}",
+    "write #{word_list(enums.map(|e| "`#{qualifier}#{e}.#{name}`"), "or")}",
+  )
+}
+
+## The effect a label stands for, once the label is lowered.
+pub fn label_base(def: Int) -> Option[Int] uses { State[Program] } {
+  item_of(def) match {
+    Some(IEffect(e)) -> e.label.and_then(|l| {
+      l.base match {
+        ResDef(base) -> Some(base)
+        _            -> None
+      }
+    })
+    _ -> None
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Qualified names
+
+pub fn dot_left_def(def: Int, at: Span) -> DotLeft uses { State[Program] } {
+  kind_of(def) match {
+    EffectKind -> LeftEffect(def, at)
+    EnumKind   -> LeftEnum(def, at)
+    _          -> LeftTrait(def)
+  }
+}
+
+## Looks up a type name left of `.`: a module (imported, or a single-segment core module), a trait
+## or an effect, then an enum. A module and a trait both found is ambiguous (E2107).
+pub fn lookup_dot_left(name: String, at: Span) -> Option[DotLeft]
+  uses { State[World], State[Program] } {
+  module = at.module
+  scope = scope_of(module)
+  as_module = scope.modules.get(name).map(|e| e.target)
+  as_type = scope.types.get(name).map(|e| (e.target, kind_of(e.target)))
+  (as_module, as_type) match {
+    (Some(m), Some((e, EffectKind))) -> Some(LeftModuleOrEffect(m, e, at))
+    (Some(_), Some((_, TraitKind))) -> {
+      report(at, "E2107", "`#{name}` refers to both a module and a trait")
+      None
+    }
+    (Some(m), _)                     -> Some(LeftModule(m))
+    (None, Some((e, EffectKind)))    -> Some(LeftEffect(e, at))
+    (None, Some((t, TraitKind)))     -> Some(LeftTrait(t))
+    _ -> core_module(name) match {
+      Some(core) -> Some(LeftModule(core))
+      # An enum is looked up only when no module has the name (`[module.resolution]`).
+      None -> as_type match {
+        Some((e, EnumKind)) -> Some(LeftEnum(e, at))
+        _ -> prelude_def(module, NsType, name).map(|d| (d, kind_of(d))) match {
+          Some((t, TraitKind))                        -> Some(LeftTrait(t))
+          Some((e, EnumKind)) where as_type.is_none() -> Some(LeftEnum(e, at))
+          _ -> {
+            no_dot_left(name, at)
+            None
+          }
+        }
+      }
+    }
+  }
+}
+
+fn no_dot_left(name: String, at: Span) -> () uses { State[World], State[Program] } {
+  module = at.module
+  lookup_name(module, NsType, name) match {
+    # A name of another kind.
+    Some(def) -> wrong_kind(at, name, "module or trait", describe(kind_of(def)))
+    None -> {
+      map = world().map
+      core = List.range(0, map.modules.size()).filter(
+        |i| is_core(map, i) && (!Modules.is_rootstock(map, i) || is_core(map, module)),
+      ).filter_map(|i| Modules.get(map, i)).filter_map(|m| m.name.last())
+      traits = candidates(module, NsType).filter(
+        |n| lookup_name(module, NsType, n).map(|d| kind_of(d) == TraitKind).or(False),
+      )
+      names = scope_of(module).modules.keys().append(core).append(traits)
+      undefined_name(at, name, "module or trait", names)
+    }
+  }
+}
+
+## A definition of module `target` in namespace `ns`. A non-pub one from another module is
+## reported, then still returned so resolution can continue.
+pub fn module_member(target: Int, ns: Ns, name: String, at: Span) -> Option[Int]
+  uses { State[World], State[Program] } {
+  # A variant of two enums of M is ambiguous as `M.V` (E2114); when only one of them is visible
+  # here, `M.V` names that one (`[module.resolution]`).
+  variants = if ns == NsCtor { visible_variants(target, at.module, name) } else { [] }
+  variants match {
+    [only] -> Some(only)
+    [_, _, ..] -> {
+      qualifier = Modules.get(world().map, target).and_then(|m| m.name.last()).or("")
+      ambiguous_variant(at, name, variants, "#{qualifier}.")
+      None
+    }
+    [] -> {
+      found = entry_of(target, ns, name) match {
+        Some(entry) -> if entry.imported { None } else { Some(entry.target) }
+        None        -> external_named(target, ns, name)
+      }
+      keep(found, |def| !hides(at.module, def)) match {
+        Some(def) -> {
+          if target != at.module && !def_of(def).is_pub { private(at, name, target) }
+          Some(def)
+        }
+        None -> {
+          if !variant_of_hidden_enum(target, ns, name, at) {
+            owner = "module `#{module_name(target)}`"
+            undefined_member(at, name, owner, declared_names(target, ns, at.module))
+          }
+          None
+        }
+      }
+    }
+  }
+}
+
+pub fn private(at: Span, name: String, module: Int) -> () uses { State[World] } {
+  report(at, "E2104", "`#{name}` is private to module `#{module_name(module)}`")
+}
+
+pub fn module_name(module: Int) -> String uses { State[World] } {
+  Modules.get(world().map, module).map(|m| display(m.name)).or("")
+}
+
+## The names a module defines that `from` sees.
+pub fn declared_names(target: Int, ns: Ns, from: Int) -> List[String]
+  uses { State[World], State[Program] } {
+  names_of(scope_of(target), ns).to_list().filter(
+    |(_, e)| !e.imported && !hides(from, e.target),
+  ).map(|(n, _)| n)
+}
+
+## E2102 for `X.Y` where the module X has no Y and an enum X in scope has a variant Y, with a help
+## that names the form to write (`[module.resolution]`). Returns whether it reported.
+fn variant_of_hidden_enum(target: Int, ns: Ns, name: String, at: Span) -> Bool
+  uses { State[World], State[Program] } {
+  module = at.module
+  left = Modules.get(world().map, target).and_then(|m| m.name.last()).or("")
+  owner = if ns == NsCtor {
+    keep(lookup_name(module, NsType, left), |d| kind_of(d) == EnumKind)
+  } else {
+    None
+  }
+  owner.and_then(|e| variant(e, name, module).map(|_| e)) match {
+    None -> False
+    Some(e) -> {
+      # An enum not in the scope of the module is one of the Prelude.
+      prelude = entry_of(module, NsType, left).is_none()
+      write = def_of(e).module match {
+        SourceModule(m) where m != module && !prelude -> {
+          last = Modules.get(world().map, m).and_then(|d| d.name.last()).or("")
+          "#{last}.#{left}.#{name}"
+        }
+        _ -> name
+      }
+      help = if prelude {
+        "write `#{write}`"
+      } else {
+        "the enum `#{left}` has a variant `#{name}`; write `#{write}`"
+      }
+      report_help(at, "E2102", "module `#{module_name(target)}` has no `#{name}`", help)
+      True
+    }
+  }
+}

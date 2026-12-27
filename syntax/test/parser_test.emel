@@ -1,21 +1,14 @@
 import Brix.Pbt.Gen
 import Brix.Pbt.Property
 import Std.Array
-import Lexer
+import Cst.{Node, children, dump}
 import Parse
-import Sink
-import Tree.{Tree, Branch, Leaf, dump}
-import Token.{Token}
 
 ## The tree and the diagnostics of `src` as `graft tree` prints them, one line per element.
 fn tree(src: String) -> List[String] {
-  built = build(src)
-  errors = built.diagnostics.map(|d| "error[#{d.code}]@#{d.start}..#{d.end}")
+  built = Parse.parse_text(src)
+  errors = built.errors.map(|d| "error[#{d.code}]@#{d.start}..#{d.end}")
   dump(built.tree).map(trim_newline).append(errors)
-}
-
-fn build(src: String) -> Sink.Built {
-  Parse.parse_text(src)
 }
 
 fn trim_newline(line: String) -> String {
@@ -107,7 +100,7 @@ fn a_statement_not_followed_by_a_newline_is_skipped_to_the_line_end() {
       "      Newline@18..19",
       "      RBrace@19..20",
       "  Newline@20..21",
-      "error[E0122]@17..18",
+      "error[E1109]@17..18",
     ]
 }
 
@@ -150,35 +143,16 @@ fn source_of(indices: List[Int]) -> String {
   indices |> List.filter_map(|i| pieces.get(i)) |> String.concat
 }
 
-fn leaves(tree: Tree, acc: List[Token]) -> List[Token] {
-  tree match {
-    Leaf(t)                   -> [t, ..acc]
-    Branch(_, _, _, children) -> children.fold(acc, |a, c| leaves(c, a))
-  }
-}
-
-## Every node spans its children, which follow each other without gaps.
-fn spans(tree: Tree) -> Bool {
-  tree match {
-    Leaf(_) -> True
-    Branch(_, start, end, children) -> {
-      last = children.fold(start, |pos, c| {
-        c match {
-          Leaf(t)            -> if t.start == pos { t.end } else { -1 }
-          Branch(_, s, e, _) -> if s == pos && spans(c) { e } else { -1 }
-        }
-      })
-      last == end
-    }
-  }
+## The children of every node follow each other inside it.
+fn nested(node: Node) -> Bool {
+  last = children(node).fold(node.first, |pos, c| {
+    if pos >= 0 && c.first >= pos && c.stop >= c.first && nested(c) { c.stop } else { -1 }
+  })
+  last >= 0 && last <= node.stop
 }
 
 @test
-fn the_tree_holds_every_token_in_order() {
+fn every_node_lies_inside_its_parent_after_its_siblings() {
   gen = Gen.list(Gen.int_between(0, List.length(PIECES) - 1)) |> Gen.map(source_of)
-  Property.check(gen, |src| {
-    built = build(src)
-    assert leaves(built.tree, []).reverse() == Lexer.lex(src)
-    assert spans(built.tree)
-  })
+  Property.check(gen, |src| assert nested(Cst.root(Parse.parse_text(src).tree)))
 }

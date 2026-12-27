@@ -1,19 +1,61 @@
-## Declared types: the types (`Scheme`) of fns, constructors, consts and effect operations, and
-## parameter labels. Follows `signature.rs` of the reference type checker.
+## Declared types: the types (`Scheme`) of fns, constructors and consts, and parameter labels.
+## Follows `decl/signature.rs` of the reference type checker.
 ##
 ## Fns without a written return type, fns with a body but no `uses` clause, and consts without a
-## written type get their types after their bodies are inferred.
-import Std.Map.{Map}
+## written type are added after their bodies are inferred. Effect operation types also live here, for
+## calls through capability values.
+import IntMap
+import IntMap.{IntMap}
+import Std.State
 import Std.State.{State}
+import Builtin.{Builtins, builtins_of, provider}
+import Display.{cap_param_name}
+import Facts.{
+  trait_fns,
+  Facts,
+  Findings,
+  TyDiag,
+  ByEmptyUses,
+  ByKeyword,
+  con_data,
+  con_def,
+  con_id,
+  decl_caps,
+  def_of,
+  effect_members,
+  effect_ops,
+  effect_params,
+  is_external_effect,
+  is_host_effect,
+  is_host_kind,
+  is_immediate_effect,
+  is_inner_handler,
+  is_intrinsic_effect,
+  is_label,
+  is_prelude,
+  is_provided_by_host,
+  item_as_opened,
+  item_of,
+  kind_of,
+  label_target,
+  local_of,
+  name_of,
+  prelude_def,
+  problem,
+  pure_form,
+  report,
+  res_def,
+  type_ref,
+  unsupported,
+  warning,
+  with_help,
+  without_pure,
+}
 import Hir.{
-  Program,
-  DefData,
-  DefKind,
-  EffectKind,
-  TypeParamKind,
-  TraitKind,
-  TraitFnKind,
+  DefModule,
   SourceModule,
+  EffectKind,
+  TraitFnKind,
   SelfLocal,
   Res,
   ResDef,
@@ -22,114 +64,125 @@ import Hir.{
   TPath,
   TTuple,
   TFn,
-  Fields,
-  NoFields,
-  NamedFields,
-  PositionalFields,
-  FnItem,
+  TCap,
+  EffectSet,
   FnSig,
   Param,
-  TypeParam,
-  EffectRef,
   LabelOf,
+  Fields,
+  NoFields,
+  FnItem,
+  HandlerItem,
   MemberItem,
-  Item,
   IFn,
   ICtor,
   IError,
-  ITraitFn,
   IConst,
+  IEffect,
   IOp,
   IMember,
-  IEffect,
   IHandler,
+  ILayer,
+  ITraitFn,
 }
-import Infer.{Infer, new_infer}
+import Infer.{new_infer}
+import Kinds.{classify, effect_param_kinds, has_omitted, mark_all, param_kind, type_param_defs}
 import Ty.{
   Ty,
   TyBound,
   TyFn,
+  TyNamed,
   TySet,
+  TyCap,
   TyError,
   FnTy,
   Row,
-  RBound,
   RTag,
+  RBound,
   Tag,
   SetKind,
+  Errors,
   Effects,
+  Caps,
   TyParam,
   ParamKind,
   SetParamKind,
   Scheme,
   EMPTY_ROW,
   BOOL,
+  CAPABILITY,
+  IMMEDIATE,
+  PURE,
   STRING,
   UNIT,
   cap,
+  caps_in,
+  child_types,
   func,
   insert,
+  is_quantified,
   mono,
-  row_of,
+  set_param,
+  substitute,
   ty_param,
   union,
 }
 import Tylower.{
-  TyTable,
-  TyLower,
-  TyDiag,
+  Reading,
+  FieldCaps,
+  Hidden,
   OmitEmpty,
+  OmitFields,
   OmitHidden,
-  begin_hidden,
-  classify_fn_sets,
-  classify_sets,
-  con_of,
-  def_of,
-  effect_op_types,
-  effect_params,
   effect_tag,
-  has_omitted,
-  immediate_bounds,
-  is_intrinsic_effect,
-  lower,
+  finding,
+  known_caps,
   lower_effect_set,
   lower_error_set,
-  lower_in,
-  lw,
-  new_lower,
-  prelude_def,
-  report,
-  scoped,
+  lower_fields,
+  new_hidden,
+  param_kinds,
+  plain,
+  prelude_bounds,
+  read_decl,
+  reading,
   self_ty,
-  set_kind,
+  set_bounds,
   start_param,
-  ty_params,
-  type_param_defs,
+  with_traits,
 }
+import Wording.{and_list, quoted_list}
 
+## `labels` has one per parameter, None for positional-only fields. Empty for non-functions.
 pub type Signature(scheme: Scheme, labels: List[Option[String]])
 
-## The parameters of a handler's init. Handlers are not generic, so the types are concrete.
-pub type InitParams(tys: List[Ty], labels: List[Option[String]])
-
-pub type Signatures(
-  by_def: Map[Int, Signature],
-  ## Handler → the parameters of its init, if it takes any.
-  init_params: Map[Int, InitParams],
-  ## Handler → the effects it implements with their type arguments, in the order written. Host
-  ## effects, built-in effects, labels, unknown effects and repeated effects are left out.
-  handler_effects: Map[Int, List[Tag]],
-  ## Label → the effect it stands for.
-  label_bases: Map[Int, Tag],
-  ## Effect → its labels declared `default`, in definition order.
-  default_labels: Map[Int, List[Int]],
+## The parameters of a handler's init (`init(binding: String)`) or of a layer
+## (`layer AppLive(db_url: String)`).
+pub type InitParams(
+  tys: List[Ty],
+  labels: List[Option[String]],
+  ## The effects of each capability set in `tys`, `RBound(0)` and on: each item of a `with` (or
+  ## nested layer) that runs the init or opens the layer decides them.
+  cap_effects: List[List[Tag]],
+  ## The parameter that each belongs to.
+  cap_names: List[String],
 )
 
-pub fn empty_signatures() -> Signatures {
-  Signatures(Map.empty(), Map.empty(), Map.empty(), Map.empty(), Map.empty())
-}
+pub type Signatures(
+  by_def: IntMap[Signature],
+  ## Handler → the parameters of its init. Absent for a handler whose init takes none.
+  init_params: IntMap[InitParams],
+  layer_params: IntMap[InitParams],
+  ## Handler → the effects it implements with their type arguments, in the order written. Effects no
+  ## handler can implement and an effect listed again are left out.
+  handler_effects: IntMap[List[Tag]],
+  ## Label → the effect it stands for. Labels whose base cannot be used (E4201) are absent.
+  label_bases: IntMap[Tag],
+  ## Effect → its labels declared `default`.
+  default_labels: IntMap[List[Int]],
+)
 
-pub fn get(sigs: Signatures, def: Int) -> Option[Signature] {
+pub fn sig_of(sigs: Signatures, def: Int) -> Option[Signature] {
   sigs.by_def.get(def)
 }
 
@@ -137,9 +190,38 @@ pub fn insert_sig(sigs: Signatures, def: Int, sig: Signature) -> Signatures {
   Signatures(by_def: sigs.by_def.insert(def, sig), ..sigs)
 }
 
-## The effects `handler` implements, in the order written.
-pub fn effects_of_handler(sigs: Signatures, owner: Int) -> List[Tag] {
-  sigs.handler_effects.get(owner).or([])
+## The effects `handler_def` implements, in the order written.
+pub fn provides(sigs: Signatures, handler_def: Int) -> List[Tag] {
+  sigs.handler_effects.get(handler_def).or([])
+}
+
+## The effect of a handler that declares the operation or handler member `op`, with the type
+## arguments written in the handler's head.
+pub fn handler_effect_of(x: Facts, sigs: Signatures, handler_def: Int, op: Int) -> Option[Tag] {
+  def_of(x, op).parent.and_then(|e| provides(sigs, handler_def).find(|t| t.def == e))
+}
+
+## captures(H) where the handler is declared: the capability sets of the parameters of its init.
+pub fn init_captures(sigs: Signatures, handler_def: Int) -> Row {
+  count = sigs.init_params.get(handler_def).map(|p| p.cap_effects.length()).or(0)
+  Row(List.range(0, count).map(RBound))
+}
+
+## The parameters of the init of a handler, by index, that capture capabilities through the type
+## arguments of an item (`v: A` where A is `use Counter`).
+pub fn init_captures_by_args(sigs: Signatures, handler_def: Int, args: List[Ty]) -> List[Int] {
+  sigs.init_params.get(handler_def) match {
+    None -> []
+    Some(params) -> {
+      # The declared sets are left out: they are in `init_captures`.
+      sets = params.cap_effects.map(|_| EMPTY_ROW)
+      params.tys.enumerate().filter_map(|(i, ty)| {
+        (caps, in_fn_params) = caps_in(substitute(ty, args, sets))
+        captures = (!caps.elems.is_empty() || in_fn_params.elems.any(|e| !is_quantified(e)))
+        if captures { Some(i) } else { None }
+      })
+    }
+  }
 }
 
 pub fn label_base(sigs: Signatures, label: Int) -> Option[Tag] {
@@ -148,749 +230,1083 @@ pub fn label_base(sigs: Signatures, label: Int) -> Option[Tag] {
 
 ## The effect whose operations a capability of `tag` has: the base for a label, else `tag`.
 pub fn base_of(sigs: Signatures, tag: Tag) -> Tag {
-  label_base(sigs, tag.def).or(tag)
+  sigs.label_bases.get(tag.def).or(tag)
 }
 
-## Collects the declared types of fns, constructors, consts and effect operations. Returns them
-## with the diagnostics, in the order the reference reports them.
-pub fn collect(program: Program, table: TyTable) -> (Signatures, List[TyDiag]) {
-  ((sigs, lowered), _) = State.run(new_infer(), || {
-    State.run(new_lower(program, table, []), || {
-      program.defs.fold(empty_signatures(), |sigs, def, data| collect_def(sigs, def, data))
-    })
+## The labels of an effect (with its type arguments) declared `default`.
+pub fn defaults_of(sigs: Signatures, tag: Tag) -> List[Int] {
+  sigs.default_labels.get(tag.def).or([]).filter(|l| label_base(sigs, l) == Some(tag))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Collecting
+
+## The effect `eff` with its type arguments as a tag.
+pub fn tag_in(
+  x: Facts,
+  r: Reading,
+  eff: Int,
+  args: List[Int],
+  span: Option[Span],
+  owner: Option[String],
+) -> Tag uses { State[Findings] } {
+  ((tag, _), _) = State.run(new_infer(IntMap.empty()), || {
+    State.run(r, || effect_tag(x, eff, args, span, owner))
   })
-  (sigs, lowered.diags.reverse())
+  tag
 }
 
-fn collect_def(sigs: Signatures, def: Int, data: DefData) -> Signatures
-  uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  item = program.items.get(def)
-  sig = item match {
-    Some(IFn(f)) -> {
-      check_bounds(def, f)
-      if f.is_external { check_external_uses(def, f) }
-      fn_signature(f)
-    }
-    Some(ICtor(c))                   -> ctor_signature(c.owner, c.fields)
-    Some(IError(e))                  -> ctor_signature(def, e.fields)
-    Some(ITraitFn(f))                -> data.parent.map(|t| trait_fn_signature(t, f))
-    None if data.kind == TraitFnKind -> prelude_trait_fn_signature(def)
-    Some(IConst(c))                  -> c.ty.map(|t| Signature(mono(lower([], t)), []))
-    Some(IOp(o))                     -> Some(op_signature(data.parent, o.sig))
-    Some(IMember(m))                 -> Some(member_signature(data.parent, m))
-    _                                -> None
-  }
-  next = item match {
-    Some(IEffect(e)) -> {
-      check_effect_params(def)
-      # Only the compiler declares effects without operations (the host effects of the Prelude).
-      source = data.module match {
-        SourceModule(_) -> True
-        _               -> False
+## Collects the declared types of fns, constructors, consts and effect operations.
+pub fn collect(x: Facts) -> Signatures uses { State[Findings] } {
+  builtins = builtins_of(x)
+  empty = Signatures(
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+  )
+  # The functions of the Prelude's traits have no source.
+  start = x.program.prelude.flat_map(|def| trait_fns(x, def)).filter(
+    |f| item_of(x, f).is_none(),
+  ).fold(empty, |sigs, f| prelude_trait_fn(x, f).map(|s| insert_sig(sigs, f, s)).or(sigs))
+  x.program.items.fold(start, |sigs, def, item| {
+    check_borrowed(x, def)
+    add = |s: Option[Signature]| s.map(|sig| insert_sig(sigs, def, sig)).or(sigs)
+    parent = def_of(x, def).parent
+    item match {
+      IFn(f) -> {
+        check_bounds(x, def, f)
+        if f.is_external { check_external_uses(x, def, f) }
+        add(fn_signature(x, def, f))
       }
-      if e.ops.is_empty() && e.members.is_empty() && e.label.is_none() && source {
-        report(data.span, "E0446", "effect `#{data.name}` declares no operations")
-      }
-      e.label.and_then(|label| label_base_of(def, label).map(|b| (label, b))) match {
-        Some((label, b)) -> {
-          defaults = if label.default {
-            sigs.default_labels.insert(b.def, sigs.default_labels.get(b.def).or([]).append([def]))
-          } else {
-            sigs.default_labels
-          }
-          Signatures(label_bases: sigs.label_bases.insert(def, b), default_labels: defaults, ..sigs)
-        }
-        None -> sigs
-      }
-    }
-    Some(IHandler(h)) -> {
-      with_init = if h.init_params.is_empty() {
-        sigs
-      } else {
-        Signatures(
-          init_params: sigs.init_params.insert(def, init_params(def, h.init_params)),
-          ..sigs,
-        )
-      }
-      tags = h.effects.fold([], |tags, r| handler_effect(def, data, tags, r))
-      if tags.is_empty() {
-        with_init
-      } else {
-        Signatures(handler_effects: with_init.handler_effects.insert(def, tags), ..with_init)
-      }
-    }
-    _ -> sigs
-  }
-  sig.map(|s| insert_sig(next, def, s)).or(next)
-}
-
-## One effect listed after the `:` of a handler.
-fn handler_effect(owner: Int, data: DefData, tags: List[Tag], r: EffectRef) -> List[Tag]
-  uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  r.res match {
-    ResDef(eff) if is_label(program, eff) -> {
-      base = program.items.get(eff) match {
-        Some(IEffect(e)) -> e.label.map(|l| l.base) match {
-          Some(ResDef(b)) -> def_of(program, b).name
-          _               -> "?"
-        }
-        _ -> "?"
-      }
-      report(
-        data.span,
-        "E0433",
-        "handler `#{data.name}` implements label `#{def_of(program, eff).name}`; implement `#{base}` instead",
+      ICtor(c)    -> add(ctor_signature(x, c.owner, def, c.fields))
+      IError(e)   -> add(ctor_signature(x, def, def, e.fields))
+      ITraitFn(f) -> add(parent.map(|t| trait_fn_signature(x, t, f)))
+      IConst(c) -> add(
+        c.ty.map(|t| {
+          (ty, _) = read_decl(x, plain([]), t)
+          Signature(mono(ty), [])
+        }),
       )
-      tags
-    }
-    ResDef(eff) if is_host_effect(program, eff) || is_intrinsic_effect(program, eff) -> tags
-    ResDef(eff) -> {
-      tag = scoped(
-        [],
-        [],
-        OmitEmpty,
-        False,
-        None,
-        || effect_tag(eff, r.args, data.span, Some(data.name)),
-      )
-      tag match {
-        Some(t) -> {
-          check_listed_effect(owner, tags, t, r.span)
-          if tags.any(|x| x == t) { tags } else { tags.append([t]) }
+      IOp(o)      -> add(Some(op_signature(x, parent, name_of(x, def), o.sig)))
+      IMember(m)  -> add(Some(member_signature(x, builtins, def, parent, m)))
+      IEffect(e) -> {
+        check_effect_params(x, def, e.ops)
+        # Only the compiler declares effects without operations: the host effects and External. A
+        # label has the operations of its base.
+        in_source = def_of(x, def).module match {
+          SourceModule(_) -> True
+          _               -> False
         }
-        None -> tags
+        if (e.ops.is_empty()
+          && e.members.is_empty()
+          && e.label.is_none()
+          && in_source
+          && !is_external_effect(x, def)) {
+          report(
+            with_help(
+              problem(
+                def_of(x, def).span,
+                "E4010",
+                "effect `#{name_of(x, def)}` has no operations",
+              ),
+              "an effect needs at least one operation; only host effects have none",
+            ),
+          )
+        }
+        e.label match {
+          Some(label) -> collect_label(x, sigs, def, label)
+          None        -> sigs
+        }
       }
-    }
-    _                                                                                -> tags
-  }
-}
-
-pub fn is_host_effect(program: Program, def: Int) -> Bool {
-  d = def_of(program, def)
-  d.module == Hir.BuiltinPrelude
-    && d.kind == EffectKind
-    && ["Async", "ProcessHost", "PageHost"].any(|n| n == d.name)
-}
-
-## Whether `effect` is declared as a label (`effect AuditLog of Console`).
-pub fn is_label(program: Program, eff: Int) -> Bool {
-  program.items.get(eff) match {
-    Some(IEffect(e)) -> e.label.is_some()
-    _                -> False
-  }
-}
-
-## The base effect of a label, as written.
-pub fn label_base_def(program: Program, eff: Int) -> Option[Int] {
-  program.items.get(eff) match {
-    Some(IEffect(e)) -> e.label.map(|l| l.base) match {
-      Some(ResDef(b)) -> Some(b)
-      _               -> None
-    }
-    _ -> None
-  }
-}
-
-## The operations of an effect; a label has those of its base.
-pub fn effect_ops(program: Program, eff: Int) -> List[Int] {
-  program.items.get(label_base_def(program, eff).or(eff)) match {
-    Some(IEffect(e)) -> e.ops
-    _                -> []
-  }
-}
-
-## The handler members of an effect; a label has those of its base.
-pub fn effect_members(program: Program, eff: Int) -> List[Int] {
-  program.items.get(label_base_def(program, eff).or(eff)) match {
-    Some(IEffect(e)) -> e.members
-    _                -> []
-  }
-}
-
-## Whether an effect is Immediate (spec 9.5): no suspend fn, no suspend handler member, and not
-## Async. An unknown effect counts as Immediate.
-pub fn is_immediate_effect(program: Program, eff: Int) -> Bool {
-  suspends = |d: Int| {
-    program.items.get(d) match {
-      Some(IOp(o))     -> o.sig.is_suspend
-      Some(IMember(m)) -> m.sig.is_suspend
-      _                -> False
-    }
-  }
-  prelude_def(program, "Async") != Some(eff)
-    && !effect_ops(program, eff).any(suspends)
-    && !effect_members(program, eff).any(suspends)
-}
-
-## The uses clause of an external function contains only ProcessHost and PageHost (E0445).
-fn check_external_uses(def: Int, f: FnItem) -> () uses { State[TyLower] } {
-  program = lw().program
-  f.sig.uses.map(|u| u.items).or([]).each(|e| {
-    allowed = e.res match {
-      ResDef(d) -> is_host_effect(program, d) && def_of(program, d).name != "Async"
-      ResErr    -> True
-      _         -> False
-    }
-    if !allowed {
-      report(
-        Some(e.span),
-        "E0445",
-        "the `uses` of external function `#{def_of(program, def).name}` may only name ProcessHost and PageHost",
-      )
+      IHandler(h) -> collect_handler(x, sigs, def, h)
+      ILayer(l) where !l.params.is_empty() -> {
+        params = init_params(x, l.params, plain([]), |p| {
+          "parameter `#{p}` of layer `#{name_of(x, def)}` needs a type"
+        })
+        Signatures(layer_params: sigs.layer_params.insert(def, params), ..sigs)
+      }
+      _           -> sigs
     }
   })
 }
 
-## The base of a label as a tag, or None with E0429 if it cannot be used.
-fn label_base_of(def: Int, label: LabelOf) -> Option[Tag] uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  label.base match {
-    ResDef(b) if def_of(program, b).kind == EffectKind -> {
-      if is_label(program, b) || is_host_effect(program, b) || is_intrinsic_effect(program, b) {
+fn collect_label(x: Facts, sigs: Signatures, def: Int, label: LabelOf) -> Signatures
+  uses { State[Findings] } {
+  checked_base(x, def, label) match {
+    None -> sigs
+    Some(base) -> {
+      defaults = if label.default {
+        old = sigs.default_labels.get(base.def).or([])
+        sigs.default_labels.insert(base.def, old.append([def]))
+      } else {
+        sigs.default_labels
+      }
+      Signatures(default_labels: defaults, label_bases: sigs.label_bases.insert(def, base), ..sigs)
+    }
+  }
+}
+
+## The base of a label as a tag with its type arguments, or None with a diagnostic if it cannot be
+## used (E4201).
+fn checked_base(x: Facts, def: Int, label: LabelOf) -> Option[Tag] uses { State[Findings] } {
+  res_def(label.base) match {
+    Some(base) where kind_of(x, base) == EffectKind -> {
+      name = name_of(x, def)
+      base_name = name_of(x, base)
+      refuse = |why: String| problem(
+        Some(label.span),
+        "E4201",
+        "label `#{name}` cannot stand for `#{base_name}`: #{why}",
+      )
+      if is_label(x, base) {
+        inner = label_target(x, base).map(|b| name_of(x, b)).or("?")
         report(
-          Some(label.span),
-          "E0429",
-          "label `#{def_of(program, def).name}` cannot stand for `#{def_of(program, b).name}`",
+          with_help(
+            refuse("`#{base_name}` is a label"),
+            "write `effect #{name} of #{inner}`; `#{base_name}` can still be plugged into it with `with #{name} by #{base_name}`",
+          ),
         )
         None
+      } else if is_provided_by_host(x, base) || is_intrinsic_effect(x, base) {
+        report(refuse("`#{base_name}` is a built-in effect"))
+        None
       } else {
-        scoped([], [], OmitEmpty, False, None, || effect_tag(b, label.args, Some(label.span), None))
+        Some(tag_in(x, plain([]), base, label.args, Some(label.span), None))
       }
     }
     _ -> None
   }
 }
 
-## None if no return type is written, if the return type has a function type with `fails` or
-## `uses` omitted, or if a fn with a body has no `uses` clause: those are inferred from the body.
-fn fn_signature(f: FnItem) -> Option[Signature] uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  f.sig.ret.and_then(|ret| {
-    if (
-      has_omitted(program, ret, False)
-        || has_omitted(program, ret, True)
-        || (f.body.is_some() && f.sig.uses.is_none())
-    ) {
-      None
-    } else {
-      fp = fn_params(f, None)
-      arg_tys = lower_params(fp, f.sig.params)
-      ret_ty = in_fn(fp, || lower_in(ret, True))
-      fails = declared_fails(fp, f.sig)
-      uses0 = declared_uses(fp, f.sig)
-      # `@external suspend fn` requires Async.
-      uses = if f.sig.is_suspend {
-        prelude_def(program, "Async").map(|a| insert(uses0, RTag(Tag(a, [])))).or(uses0)
-      } else {
-        uses0
-      }
-      Some(
-        Signature(
-          Scheme(all_params(fp), func(arg_tys, ret_ty, fails, uses)),
-          param_labels(program, f.sig.params),
-        ),
-      )
-    }
-  })
+fn label_base_name(x: Facts, eff: Int) -> String {
+  label_target(x, eff).map(|b| name_of(x, b)).or("?")
 }
 
-## The type of a trait's function: `Self` is the first type parameter, constrained by the trait.
-## Without a return type, it returns `()`.
-fn trait_fn_signature(trait_def: Int, f: FnItem) -> Signature
-  uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  fp = fn_params(f, Some(trait_def))
-  arg_tys = lower_params(fp, f.sig.params)
-  ret_ty = f.sig.ret.map(|r| in_fn(fp, || lower_in(r, True))).or(UNIT)
-  fails = declared_fails(fp, f.sig)
-  uses = declared_uses(fp, f.sig)
-  Signature(
-    Scheme(all_params(fp), func(arg_tys, ret_ty, fails, uses)),
-    param_labels(program, f.sig.params),
-  )
-}
-
-## The functions of the Prelude's traits, which have no source: `Eq.eq`, `Ord.compare` and
-## `Show.show`.
-fn prelude_trait_fn_signature(def: Int) -> Option[Signature] uses { State[TyLower] } {
-  program = lw().program
-  table = lw().table
-  data = def_of(program, def)
-  ordering = prelude_def(program, "Ordering").and_then(|d| con_of(table, d)).map(
-    |id| Ty.TyNamed(id, []),
-  ).or(TyError)
-  shape = data.name match {
-    "eq"      -> Some((2, BOOL))
-    "compare" -> Some((2, ordering))
-    "show"    -> Some((1, STRING))
-    _         -> None
-  }
-  (data.parent, shape) match {
-    (Some(t), Some((n, ret))) -> {
-      labels = ["self", "other"].take(n).map(|l| Some(l))
-      Some(
-        Signature(
-          Scheme(
-            [self_param(program, t)],
-            func(List.range(0, n).map(|_| TyBound(0)), ret, EMPTY_ROW, EMPTY_ROW),
-          ),
-          labels,
-        ),
-      )
-    }
-    _ -> None
-  }
-}
-
-## Checks the bounds on a fn's type parameters (spec 9.5). Immediate only on effect sets (E0322);
-## a trait bound on an effect set is not supported; a `uses` in a callback of an external
-## function must be Immediate (E0416).
-fn check_bounds(def: Int, f: FnItem) -> () uses { State[TyLower] } {
-  program = lw().program
-  table = lw().table
-  sig = f.sig
-  types = sig.params.filter_map(|p| p.ty).append(sig.ret.map(|r| [r]).or([]))
-  immediate = prelude_def(program, "Immediate")
-  defs = sig.type_params.map(|tp| tp.def)
-  sets = classify_fn_sets(program, table.sets, defs, types, sig.uses)
-  constrained = sig.type_params.enumerate().fold([], |acc, (i, tp)| {
-    in_uses = (
-      sets.get(i).and_then(|k| k) == Some(Effects)
-        || sig.uses.map(|u| u.items).or([]).any(|e| e.res == ResDef(tp.def))
-    )
-    spans = immediate_bounds(program, tp)
-    if !in_uses {
-      spans.each(
-        |sp| report(
-          Some(sp),
-          "E0322",
-          "`Immediate` can only bound an effect set, not `#{def_of(program, tp.def).name}`",
-        ),
-      )
-      acc
-    } else {
-      tp.bounds.each(|(res, sp)| {
-        res match {
-          ResDef(d) if Some(d) != immediate -> report(
-            Some(sp),
-            "-",
-            "not supported yet: trait bounds on effect sets",
-          )
-          _ -> ()
-        }
-      })
-      if spans.is_empty() { acc } else { acc.append([tp.def]) }
-    }
-  })
-  if f.is_external {
-    sig.params.each(|p| {
-      p.ty match {
-        Some(ty) -> {
-          (effects, set_params) = walk_callbacks(program, ty, constrained, ([], []))
-          if !effects.is_empty() || !set_params.is_empty() {
-            span = program.types.get(ty).and_then(|r| r.span)
-            report(
-              span,
-              "E0416",
-              "callbacks of external function `#{def_of(program, def).name}` must be Immediate",
-            )
-          }
-        }
-        None -> ()
-      }
-    })
-  }
-}
-
-## The non-Immediate effects and unconstrained set type parameters in the `uses` clauses of the
-## function types inside `ty`.
-fn walk_callbacks(
-  program: Program,
-  ty: Int,
-  constrained: List[Int],
-  found: (List[String], List[String]),
-) -> (List[String], List[String]) {
-  add = |names: List[String], n: String| if names.any(|x| x == n) {
-    names
+fn collect_handler(x: Facts, sigs: Signatures, def: Int, item: HandlerItem) -> Signatures
+  uses { State[Findings] } {
+  check_handler_params(x, def, item)
+  defs = type_param_defs(x, def)
+  kinds = param_kinds(x, def, defs.length())
+  name = name_of(x, def)
+  span = def_of(x, def).span
+  with_init = if item.init_params.is_empty() {
+    sigs
   } else {
-    names.append([n])
-  }
-  program.types.get(ty).map(|r| r.kind) match {
-    Some(TPath(_, args)) -> args.fold(found, |acc, a| walk_callbacks(program, a, constrained, acc))
-    Some(TTuple(elems))  -> elems.fold(found, |acc, e| walk_callbacks(program, e, constrained, acc))
-    Some(TFn(params, ret, _, uses)) -> {
-      here = uses.map(|u| u.items).or([]).fold(found, |(effects, sets), item| {
-        item.res match {
-          ResDef(d) -> {
-            data = def_of(program, d)
-            if data.kind == EffectKind && !is_immediate_effect(program, d) {
-              (add(effects, data.name), sets)
-            } else if data.kind == TypeParamKind && !constrained.any(|c| c == d) {
-              (effects, add(sets, data.name))
-            } else {
-              (effects, sets)
-            }
-          }
-          _ -> (effects, sets)
-        }
-      })
-      after_params = params.fold(here, |acc, p| walk_callbacks(program, p, constrained, acc))
-      ret.map(|r| walk_callbacks(program, r, constrained, after_params)).or(after_params)
-    }
-    _                    -> found
-  }
-}
-
-## The type and labels of an effect operation (spec 8.1). Omitted `fails` and `uses` in
-## function-typed parameters are empty. The operation's R is empty; calls through a capability
-## add the effect. The effect's type parameters come first, then the operation's own.
-fn op_signature(eff: Option[Int], sig: FnSig) -> Signature uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  table = lw().table
-  effect_defs = eff.map(|e| effect_params(program, e).map(|tp| tp.def)).or([])
-  defs = effect_defs.append(sig.type_params.map(|tp| tp.def))
-  types = sig.params.filter_map(|p| p.ty).append(sig.ret.map(|r| [r]).or([]))
-  classified = classify_sets(program, table.sets, defs, types).map(
-    |k| if k.is_some() { SetParamKind } else { Ty.TypeParamKind },
-  )
-  kinds = classified.enumerate().map(|(i, k)| {
-    (eff, i < effect_defs.length()) match {
-      (Some(e), True) if set_kind(table, e, i).is_some() -> SetParamKind
-      _                                                  -> k
-    }
-  })
-  (params0, ret, fails) = scoped(defs, kinds, OmitEmpty, True, None, || {
-    ps = sig.params.map(|p| {
-      p.ty match {
-        Some(t) -> lower_in(t, True)
-        None    -> missing_param_type(p)
-      }
+    # The set type parameters are those of a built-in handler.
+    r = reading(defs, kinds, OmitFields, kinds.any(|k| k == SetParamKind))
+    params = init_params(x, item.init_params, r, |p| {
+      "parameter `#{p}` of the `init` of `#{name}` needs a type"
     })
-    r = sig.ret.map(|t| lower_in(t, True)).or(UNIT)
-    f = sig.fails.map(lower_error_set).or(EMPTY_ROW)
-    (ps, r, f)
-  })
-  # A child forked through a built-in effect may use the effect itself (spec 11.2).
-  params = eff match {
-    Some(e) if is_intrinsic_effect(program, e) -> {
-      own = own_tag(table, e, effect_defs.length())
-      params0.map(|p| with_own_tag(p, own, effect_defs.length()))
-    }
-    _ -> params0
+    Signatures(init_params: sigs.init_params.insert(def, params), ..sigs)
   }
-  tps = ty_params(program, defs).zip(kinds).map(|(p, k)| TyParam(kind: k, ..p))
-  Signature(Scheme(tps, func(params, ret, fails, EMPTY_ROW)), param_labels(program, sig.params))
+  effects = item.effects.fold([], |acc: List[Tag], e| {
+    res_def(e.res) match {
+      None -> acc
+      Some(eff) where is_label(x, eff) -> {
+        report(handler_of_label(x, def, name, item_as_opened(x, def, name), eff, False, span))
+        acc
+      }
+      # A built-in effect is provided only by its built-in handler.
+      Some(eff) where (
+        is_provided_by_host(x, eff) || (is_intrinsic_effect(x, eff) && !item.is_intrinsic)
+      ) -> acc
+      Some(eff) -> {
+        r = reading(defs, kinds, OmitEmpty, item.is_intrinsic)
+        tag = tag_in(x, r, eff, e.args, span, Some(name))
+        listed_effect(x, name, False, acc, tag, e.span)
+      }
+    }
+  })
+  if effects.is_empty() {
+    with_init
+  } else {
+    Signatures(handler_effects: with_init.handler_effects.insert(def, effects), ..with_init)
+  }
 }
 
-## The same effect listed again is E0451; an operation or member name an earlier effect also has
-## is E0450.
-fn check_listed_effect(owner: Int, earlier: List[Tag], tag: Tag, span: Span) -> ()
-  uses { State[TyLower] } {
-  program = lw().program
-  hname = def_of(program, owner).name
+fn handler_of_label(
+  x: Facts,
+  def: Int,
+  name: String,
+  opened: String,
+  label: Int,
+  is_member: Bool,
+  span: Option[Span],
+) -> TyDiag {
+  label_name = name_of(x, label)
+  verb = if is_member { "write" } else { "implement" }
+  with_help(
+    problem(
+      span,
+      "E4003",
+      "#{subject(is_member)} `#{name}` cannot implement label `#{label_name}`",
+    ),
+    "#{verb} `#{label_base_name(x, label)}` instead, and plug it in with `with #{label_name} by #{opened}`",
+  )
+}
+
+fn subject(is_member: Bool) -> String {
+  if is_member { "handler member" } else { "handler" }
+}
+
+## Adds one more effect listed after the `:` of a handler or a handler member. The same effect listed
+## again is E4012, and so is an operation or handler member whose name an earlier effect also has,
+## since it would not be decided which implementation is which.
+fn listed_effect(
+  x: Facts,
+  owner: String,
+  is_member: Bool,
+  earlier: List[Tag],
+  tag: Tag,
+  span: Span,
+) -> List[Tag] uses { State[Findings] } {
+  what = subject(is_member)
+  name = name_of(x, tag.def)
   if earlier.any(|t| t == tag) {
-    report(Some(span), "E0451", "handler `#{hname}` lists `#{def_of(program, tag.def).name}` twice")
-  } else {
-    names = |e: Int| effect_ops(program, e).append(effect_members(program, e)).map(
-      |d| def_of(program, d).name,
+    report(
+      problem(
+        Some(span),
+        "E4012",
+        "effect `#{name}` is listed more than once in #{what} `#{owner}`",
+      ),
     )
+    earlier
+  } else {
+    names = |eff: Int| {
+      effect_ops(x, eff).append(effect_members(x, eff)).map(|d| name_of(x, d))
+    }
     own = names(tag.def)
     earlier.each(|other| {
-      names(other.def).each(|n| {
-        if own.any(|o| o == n) {
+      first = name_of(x, other.def)
+      names(other.def).filter(|n| own.any(|o| o == n)).each(|n| {
+        help = if is_member {
+          "declare `#{first}` and `#{name}` in separate handler members"
+        } else {
+          "implement `#{first}` and `#{name}` in separate handlers"
+        }
+        report(
+          with_help(
+            problem(
+              Some(span),
+              "E4012",
+              "effects `#{first}` and `#{name}` of #{what} `#{owner}` both have `#{n}`",
+            ),
+            help,
+          ),
+        )
+      })
+    })
+    earlier.append([tag])
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Checks on declarations
+
+## `@borrowed` can be written only on a parameter of function type of an external function (E5004).
+## On one of a pure fn it has no effect (W5002).
+fn check_borrowed(x: Facts, def: Int) -> () uses { State[Findings] } {
+  (params, is_external, pure_as) = item_of(x, def) match {
+    Some(IFn(f))      -> (f.sig.params, f.is_external, pure_form(f))
+    Some(ITraitFn(f)) -> (f.sig.params, f.is_external, None)
+    Some(IOp(o))      -> (o.sig.params, False, None)
+    Some(IMember(m))  -> (m.sig.params, False, None)
+    Some(ILayer(l))   -> (l.params, False, None)
+    Some(IHandler(h)) -> (h.init_params.append(h.ops.flat_map(|o| o.params)), False, None)
+    _                 -> ([], False, None)
+  }
+  params.each(|p| {
+    p.borrowed match {
+      None -> ()
+      Some(at) -> {
+        is_fn = p.ty.map(|t| type_ref(x, t).kind) match {
+          Some(TFn(_, _, _, _)) -> True
+          _                     -> False
+        }
+        if !(is_external && is_fn) {
           report(
-            Some(span),
-            "E0450",
-            "handler `#{hname}` implements `#{n}` of both `#{def_of(program, other.def).name}` and `#{def_of(program, tag.def).name}`",
+            problem(
+              Some(at),
+              "E5004",
+              "`@borrowed` can only be written on a parameter of function type of an external function",
+            ),
           )
+        } else {
+          pure_as match {
+            Some(form) -> report(
+              with_help(
+                warning(Some(at), "W5002", "`@borrowed` has no effect on a parameter of a pure fn"),
+                "remove `@borrowed`, or #{without_pure(name_of(x, def), form)} if the callback uses a capability",
+              ),
+            )
+            None -> ()
+          }
         }
-      })
-    })
-  }
-}
-
-## The type of opening a handler member: a function from the init's parameters to the capability
-## of the handler opened, with the member's `fails` as E and the declaring effect as R.
-fn member_signature(eff: Option[Int], m: MemberItem) -> Signature
-  uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  sig = op_signature(eff, m.sig)
-  defs = eff.map(|e| effect_params(program, e).map(|tp| tp.def)).or([])
-  kinds = defs.map(|_| Ty.TypeParamKind)
-  provided = scoped(defs, kinds, OmitEmpty, False, None, || {
-    m.effects.fold(Some([]), |acc, e| {
-      tag = e.res match {
-        ResDef(d) -> effect_tag(d, e.args, Some(e.span), None)
-        _         -> None
       }
-      (tag, acc) match {
-        (Some(t), Some(ts)) -> Some(ts.append([t]))
-        _                   -> None
-      }
-    })
+    }
   })
-  ret = provided.and_then(|ts| if ts.is_empty() { None } else { Some(cap(ts)) }).or(TyError)
-  ty = sig.scheme.ty match {
-    TyFn(f) -> {
-      uses = eff.map(|e| row_of([RTag(Tag(e, List.range(0, defs.length()).map(TyBound)))])).or(
-        f.uses,
-      )
-      TyFn(FnTy(ret:, uses:, ..f))
-    }
-    t -> t
-  }
-  Signature(scheme: Scheme(ty:, ..sig.scheme), ..sig)
 }
 
-## A built-in effect applied to its own type parameters (`Scope[E, R]`).
-fn own_tag(table: TyTable, eff: Int, n: Int) -> Tag {
-  Tag(
-    eff,
-    List.range(0, n).map(|i| {
-      set_kind(table, eff, i) match {
-        Some(k) -> TySet(k, row_of([RBound(i)]))
-        None    -> TyBound(i)
+## The uses clause of an external function contains only ProcessHost and PageHost, and a pure fn has
+## none (E5002). An empty clause declares a pure fn, which is deprecated (W5001).
+fn check_external_uses(x: Facts, def: Int, item: FnItem) -> () uses { State[Findings] } {
+  (item.sig.uses, pure_form(item)) match {
+    (None, _) -> ()
+    (Some(uses), Some(ByKeyword)) -> report(
+      with_help(
+        problem(Some(uses.span), "E5002", "a `pure fn` cannot have a uses clause"),
+        "remove it",
+      ),
+    )
+    (Some(uses), Some(ByEmptyUses)) -> report(
+      with_help(
+        warning(Some(uses.span), "W5001", "`uses {}` on an external function is deprecated"),
+        "write `pure fn` and remove `uses {}`, or remove `uses {}` if the function reaches the host",
+      ),
+    )
+    (Some(uses), None) -> uses.items.each(|e| {
+      allowed = e.res match {
+        ResDef(d) -> is_host_kind(x, d)
+        ResErr    -> True
+        _         -> False
       }
-    }),
-  )
+      if !allowed {
+        found = problem(
+          Some(e.span),
+          "E5002",
+          "the uses of external function `#{name_of(x, def)}` can contain only `ProcessHost` and `PageHost`",
+        )
+        res_def(e.res) match {
+          Some(d) where is_external_effect(x, d) || is_prelude(x, d, "Io") -> report(
+            with_help(
+              found,
+              "`#{name_of(x, d)}` is added to every external function that is not a `pure fn`",
+            ),
+          )
+          _ -> report(found)
+        }
+      }
+    })
+  }
 }
 
-## Adds `own` to the `use` of a function type that names one of the effect's set type parameters
-## (the first `n` scheme parameters).
-fn with_own_tag(ty: Ty, own: Tag, n: Int) -> Ty {
-  ty match {
-    TyFn(f) -> {
-      names_param = f.uses.elems.any(|e| {
-        e match {
-          RBound(i) -> i < n
-          _         -> False
+## Checks the bounds on a fn's type parameters.
+##
+## - Immediate and Pure can only be put on effect sets (E4304).
+## - Capability can only be put on ordinary type parameters (E4408).
+## - Traits on an effect set are not supported yet.
+## - A `uses` clause written in a function-typed parameter of an external function must be Immediate,
+##   and one of a pure fn also Pure (E4302).
+fn check_bounds(x: Facts, def: Int, item: FnItem) -> () uses { State[Findings] } {
+  sig = item.sig
+  written_uses = sig.uses.map(|u| u.items).or([])
+  constrained = if sig.type_params.is_empty() {
+    []
+  } else {
+    types = sig.params.filter_map(|p| p.ty).append(sig.ret.map(|r| [r]).or([]))
+    sets = classify(x, x.table.sets, sig.type_params.map(|tp| tp.def), types, written_uses)
+    # Where Pure is required, Immediate alone is not enough.
+    required = if pure_form(item).is_some() { [PURE] } else { [IMMEDIATE, PURE] }
+    sig.type_params.zip(sets).filter_map(|(tp, set)| {
+      name = name_of(x, tp.def)
+      in_uses = set == Some(Effects) || written_uses.any(|u| u.res == ResDef(tp.def))
+      as_set = if in_uses { Some(Effects) } else { set }
+      as_set match {
+        Some(kind) -> prelude_bounds(x, tp, CAPABILITY).each(|at| {
+          clause = if kind == Errors { "fails" } else { "uses" }
+          report(
+            problem(
+              Some(at),
+              "E4408",
+              "`Capability` can only constrain ordinary type parameters, but `#{name}` is used in `#{clause}`",
+            ),
+          )
+        })
+        None -> ()
+      }
+      if in_uses {
+        tp.bounds.each(|(res, at)| {
+          res_def(res) match {
+            Some(d) where ![IMMEDIATE, PURE, CAPABILITY].any(|n| is_prelude(x, d, n)) -> report(
+              unsupported(Some(at), "trait bounds on effect sets"),
+            )
+            _ -> ()
+          }
+        })
+        if set_bounds(x, tp).any(|b| required.any(|r| r == b)) { Some(tp.def) } else { None }
+      } else {
+        [IMMEDIATE, PURE].each(|constraint| {
+          prelude_bounds(x, tp, constraint).each(|at| {
+            report(
+              problem(
+                Some(at),
+                "E4304",
+                "`#{constraint}` can only constrain effect sets, but `#{name}` is not used in `uses`",
+              ),
+            )
+          })
+        })
+        None
+      }
+    })
+  }
+  if item.is_external {
+    sig.params.filter_map(|p| p.ty).each(|ty| check_callback(x, def, item, ty, constrained))
+  }
+}
+
+## The names in the `uses` clauses of the function types of a parameter: effects of the program, host
+## effects that may suspend, host effects that are Immediate (which only a pure fn does not allow),
+## and sets without a bound.
+type Found(callback: List[String], waits: List[String], host: List[String], sets: List[String])
+
+fn check_callback(x: Facts, def: Int, item: FnItem, ty: Int, constrained: List[Int]) -> ()
+  uses { State[Findings] } {
+  found = walk_uses(x, constrained, Found([], [], [], []), ty)
+  span = type_ref(x, ty).span
+  callee = name_of(x, def)
+  if !found.callback.is_empty() {
+    list = quoted_list("effect", "effects", found.callback)
+    report(
+      with_help(
+        problem(
+          span,
+          "E5003",
+          "#{list} cannot be in the `uses` of a callback: the host calls it without handlers",
+        ),
+        "capture the capability of a named item (`with g = H { ... }`) and call its operations",
+      ),
+    )
+  }
+  sets = pure_form(item) match {
+    Some(form) -> {
+      if !found.host.is_empty() || !found.sets.is_empty() {
+        help = if found.sets.is_empty() {
+          without_pure(callee, form)
+        } else {
+          "constrain the effect set with `: Pure`"
+        }
+        report(
+          with_help(
+            problem(
+              span,
+              "E4302",
+              "#{and_list(effects_and_sets(found.host, found.sets))} cannot be in the `uses` of a callback of pure fn `#{callee}`, which must be `Pure`",
+            ),
+            help,
+          ),
+        )
+      }
+      []
+    }
+    None -> found.sets
+  }
+  if !found.waits.is_empty() || !sets.is_empty() {
+    report(not_immediate(span, found.waits, sets, external_callback(callee)))
+  }
+}
+
+pub fn external_callback(callee: String) -> String {
+  "callbacks passed to external function `#{callee}`"
+}
+
+## E4302: effects and sets that may suspend, where `required` must be Immediate.
+pub fn not_immediate(
+  span: Option[Span],
+  effects: List[String],
+  sets: List[String],
+  required: String,
+) -> TyDiag {
+  list = String.join(effects_and_sets(effects, sets), " and ")
+  found = problem(span, "E4302", "#{list} may suspend, but #{required} must be `Immediate`")
+  if sets.is_empty() {
+    found
+  } else {
+    with_help(found, "constrain the effect set with `: Immediate`")
+  }
+}
+
+fn effects_and_sets(effects: List[String], sets: List[String]) -> List[String] {
+  one = |single: String, many: String, names: List[String]| {
+    if names.is_empty() { [] } else { [quoted_list(single, many, names)] }
+  }
+  one("effect", "effects", effects).append(one("effect set", "effect sets", sets))
+}
+
+fn walk_uses(x: Facts, constrained: List[Int], found: Found, ty: Int) -> Found {
+  all = |tys: List[Int], start: Found| tys.fold(start, |acc, t| walk_uses(x, constrained, acc, t))
+  type_ref(x, ty).kind match {
+    TPath(_, args) -> all(args, found)
+    TTuple(elems)  -> all(elems, found)
+    TFn(params, ret, _, uses) -> {
+      defs = uses.map(|u| u.items).or([]).filter_map(|e| res_def(e.res))
+      has_async = defs.any(|d| is_prelude(x, d, "Async"))
+      here = defs.fold(found, |acc, d| {
+        name = name_of(x, d)
+        add = |names: List[String]| if names.any(|n| n == name) {
+          names
+        } else {
+          names.append([name])
+        }
+        # Async has Io, so Io is not reported beside it.
+        if has_async && is_prelude(x, d, "Io") {
+          acc
+        } else if kind_of(x, d) == EffectKind {
+          if !is_host_effect(x, d) {
+            Found(callback: add(acc.callback), ..acc)
+          } else if !is_immediate_effect(x, d) {
+            Found(waits: add(acc.waits), ..acc)
+          } else if !is_host_kind(x, d) {
+            Found(host: add(acc.host), ..acc)
+          } else {
+            acc
+          }
+        } else if constrained.any(|c| c == d) {
+          acc
+        } else {
+          Found(sets: add(acc.sets), ..acc)
         }
       })
-      if names_param { TyFn(FnTy(uses: insert(f.uses, RTag(own)), ..f)) } else { ty }
+      all(params.append(ret.map(|r| [r]).or([])), here)
     }
-    _ -> ty
+    _              -> found
   }
 }
 
-## Effect type parameters are ordinary types only (E0424), and operations cannot have their own
-## (E0426). Built-in effects may have both.
-fn check_effect_params(eff: Int) -> () uses { State[TyLower] } {
-  program = lw().program
-  table = lw().table
-  if !is_intrinsic_effect(program, eff) {
-    ops = program.items.get(eff) match {
-      Some(IEffect(e)) -> e.ops
-      _                -> []
-    }
+## Effect type parameters are ordinary types only (E4009), and operations cannot have their own
+## (E1213). Built-in effects may have both.
+fn check_effect_params(x: Facts, eff: Int, ops: List[Int]) -> () uses { State[Findings] } {
+  if !is_intrinsic_effect(x, eff) {
     ops.each(|op| {
-      program.items.get(op) match {
+      item_of(x, op) match {
         Some(IOp(o)) -> o.sig.type_params.head() match {
           Some(first) -> report(
-            def_of(program, first.def).span,
-            "E0426",
-            "operation `#{def_of(program, op).name}` cannot have type parameters",
+            problem(
+              def_of(x, first.def).span,
+              "E1213",
+              "operation `#{name_of(x, op)}` cannot have type parameters: only built-in effects may declare them",
+            ),
           )
           None -> ()
         }
         _ -> ()
       }
     })
-    params = effect_params(program, eff)
-    if !params.is_empty() {
-      sets = classify_sets(
-        program,
-        table.sets,
-        params.map(|tp| tp.def),
-        effect_op_types(program, eff),
-      )
-      params.zip(sets).each(|(tp, set)| {
-        if set.is_some() {
-          report(
-            def_of(program, tp.def).span,
-            "E0424",
-            "type parameter `#{def_of(program, tp.def).name}` of effect `#{def_of(program, eff).name}` must be a type",
-          )
-        }
-      })
-    }
-  }
-}
-
-pub fn param_labels(program: Program, params: List[Param]) -> List[Option[String]] {
-  params.map(|p| program.locals.get(p.local).map(|l| l.name))
-}
-
-## A fn's type parameters: the written ones (their kind decided by where they are used), with
-## `Self` first for a trait's function.
-pub type FnParams(
-  defs: List[Int],
-  kinds: List[ParamKind],
-  declared: List[TyParam],
-  self_ty: Option[Ty],
-  immediate: Bool,
-)
-
-pub fn fn_params(f: FnItem, trait_def: Option[Int]) -> FnParams uses { State[TyLower] } {
-  program = lw().program
-  table = lw().table
-  sig = f.sig
-  own = sig.type_params.map(|tp| tp.def)
-  defs = trait_def.map(|t| [t]).or([]).append(own)
-  types = sig.params.filter_map(|p| p.ty).append(sig.ret.map(|r| [r]).or([]))
-  classified = classify_fn_sets(program, table.sets, defs, types, sig.uses).map(
-    |k| if k.is_some() { SetParamKind } else { Ty.TypeParamKind },
-  )
-  # `Self` is an ordinary type parameter.
-  kinds = trait_def match {
-    Some(_) -> [Ty.TypeParamKind].append(classified.drop(1))
-    None    -> classified
-  }
-  skip = defs.length() - own.length()
-  own_params = ty_params(program, own).zip(kinds.drop(skip)).zip(sig.type_params).map(
-    |((p, k), tp)| {
-      q = TyParam(kind: k, ..p)
-      k match {
-        SetParamKind -> if immediate_bounds(program, tp).is_empty() {
-          q
-        } else {
-          TyParam(bounds: q.bounds.append(["Immediate"]), ..q)
-        }
-        _ -> with_traits(program, q, tp)
-      }
-    },
-  )
-  declared = trait_def.map(|t| [self_param(program, t)]).or([]).append(own_params)
-  FnParams(defs, kinds, declared, trait_def.map(|_| TyBound(0)), f.is_external)
-}
-
-## Runs `f` in the fn's scope with omitted clauses empty.
-fn in_fn[A](fp: FnParams, f: fn() -> A uses { State[TyLower], State[Infer] }) -> A
-  uses { State[TyLower], State[Infer] } {
-  scoped(fp.defs, fp.kinds, OmitEmpty, True, fp.self_ty, f)
-}
-
-## The parameter types. Function types with clauses omitted get invisible set type parameters;
-## parameters without a type are E0316.
-pub fn lower_params(fp: FnParams, params: List[Param]) -> List[Ty]
-  uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  begin_hidden(fp.defs.length(), fp.immediate)
-  params.map(|p| {
-    is_self = program.locals.get(p.local).map(|l| l.kind == SelfLocal) == Some(True)
-    (p.ty, fp.self_ty) match {
-      (None, Some(s)) if is_self -> s
-      (None, _)                  -> missing_param_type(p)
-      (Some(t), _) -> {
-        start_param(program.locals.get(p.local).map(|l| l.name).or(""))
-        scoped(fp.defs, fp.kinds, OmitHidden, True, fp.self_ty, || lower_in(t, True))
-      }
-    }
-  })
-}
-
-fn missing_param_type(p: Param) -> Ty uses { State[TyLower] } {
-  program = lw().program
-  program.locals.get(p.local) match {
-    Some(l) -> report(Some(l.span), "E0316", "parameter `#{l.name}` needs a type")
-    None    -> ()
-  }
-  TyError
-}
-
-## The declared E: the written `fails` united with the invisible sets in positive positions.
-pub fn declared_fails(fp: FnParams, sig: FnSig) -> Row uses { State[TyLower], State[Infer] } {
-  written = sig.fails.map(|set| in_fn(fp, || lower_error_set(set))).or(EMPTY_ROW)
-  union(written, lw().hidden.positive)
-}
-
-## The declared R: the written `uses` united with the invisible effect sets in positive positions.
-pub fn declared_uses(fp: FnParams, sig: FnSig) -> Row uses { State[TyLower], State[Infer] } {
-  written = sig.uses.map(|set| in_fn(fp, || lower_effect_set(set))).or(EMPTY_ROW)
-  union(written, lw().hidden.positive_uses)
-}
-
-## The written type parameters followed by the invisible set type parameters.
-pub fn all_params(fp: FnParams) -> List[TyParam] uses { State[TyLower] } {
-  fp.declared.append(lw().hidden.params)
-}
-
-## The type and labels of a constructor of `owner` (type, enum, error or handler). A constructor
-## without fields is a value of the type itself.
-fn ctor_signature(owner: Int, fields: Fields) -> Option[Signature]
-  uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  table = lw().table
-  self_ty(table, owner).map(|ret_ty| {
-    defs = type_param_defs(program, owner)
-    (field_tys, labels) = fields match {
-      NoFields            -> ([], [])
-      PositionalFields(t) -> (t, t.map(|_| None))
-      NamedFields(fs)     -> (fs.map(|f| f.ty), fs.map(|f| Some(f.name)))
-    }
-    params = con_of(table, owner).and_then(|id| table.cons.get(id)).map(|c| c.params).or(
-      ty_params(program, defs),
-    )
-    kinds = params.map(|p| p.kind)
-    ty = fields match {
-      NoFields -> ret_ty
-      _ -> scoped(
-        defs,
-        kinds,
-        OmitEmpty,
-        True,
-        None,
-        || func(field_tys.map(|t| lower_in(t, True)), ret_ty, EMPTY_ROW, EMPTY_ROW),
-      )
-    }
-    Signature(Scheme(params, ty), labels)
-  })
-}
-
-## The parameters of a handler's init. Their types must be written (E0316).
-fn init_params(owner: Int, params: List[Param]) -> InitParams
-  uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  tys = params.map(|p| {
-    p.ty match {
-      Some(t) -> lower([], t)
-      None -> {
-        program.locals.get(p.local) match {
-          Some(l) -> report(
-            Some(l.span),
-            "E0316",
-            "parameter `#{l.name}` of the init of `#{def_of(program, owner).name}` needs a type",
-          )
-          None -> ()
-        }
-        TyError
-      }
-    }
-  })
-  InitParams(tys, param_labels(program, params))
-}
-
-## Adds the trait constraints written on an ordinary type parameter (`A: Ord + Show`).
-pub fn with_traits(program: Program, param: TyParam, tp: TypeParam) -> TyParam {
-  immediate = prelude_def(program, "Immediate")
-  tp.bounds.fold(param, |p, (res, _)| {
-    res match {
-      ResDef(t) if def_of(program, t).kind == TraitKind
-        && immediate != Some(t)
-        && !p.traits.any(|x| x == t) -> {
-        TyParam(
-          traits: p.traits.append([t]),
-          bounds: p.bounds.append([def_of(program, t).name]),
-          ..p,
+    effect_params(x, eff).zip(effect_param_kinds(x, x.table.sets, eff)).each(|(tp, kind)| {
+      if kind == SetParamKind {
+        report(
+          problem(
+            def_of(x, tp.def).span,
+            "E4009",
+            "type parameter `#{name_of(x, tp.def)}` of effect `#{name_of(x, eff)}` is used as a set, but effect type parameters must be ordinary types",
+          ),
         )
       }
-      _ -> p
+    })
+  }
+}
+
+## The type parameters of a handler. Each is an ordinary type (E4009), and appears in the effects
+## after the colon, in the type of a field or in the type of a parameter of init (E4013). An inner
+## handler cannot have its own (E1213).
+fn check_handler_params(x: Facts, def: Int, item: HandlerItem) -> () uses { State[Findings] } {
+  name = name_of(x, def)
+  if is_inner_handler(x, def) {
+    item.type_params.head() match {
+      Some(first) -> report(
+        with_help(
+          problem(
+            def_of(x, first.def).span,
+            "E1213",
+            "inner handler `#{name}` cannot have type parameters",
+          ),
+          "an inner handler implements a handler member declared by the effect; use the type parameters of the outer handler",
+        ),
+      )
+      None -> ()
+    }
+  } else if !item.type_params.is_empty() && !item.is_intrinsic {
+    types = item.effects.flat_map(|e| e.args).append(item.fields.map(|f| f.ty)).append(
+      item.init_params.filter_map(|p| p.ty),
+    )
+    marks = mark_all(x, x.table.sets, item.type_params.map(|tp| tp.def), types, [])
+    item.type_params.zip(marks).each(|(tp, (in_type, set))| {
+      start = "type parameter `#{name_of(x, tp.def)}` of handler `#{name}`"
+      if !in_type {
+        (code, why) = if set.is_some() {
+          ("E4009", "is used as a set, but handler type parameters must be ordinary types")
+        } else {
+          ("E4013", "does not appear in its effects, fields or init parameters")
+        }
+        report(problem(def_of(x, tp.def).span, code, "#{start} #{why}"))
+      }
+    })
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# The parameters of a fn
+
+## A fn's type parameters: those written, and the invisible set type parameters inside parameter
+## types, which are in the `hidden` of `scope`.
+pub type FnParams(declared: List[TyParam], scope: Reading)
+
+## For a trait's function (`trait_def`), `Self` comes first: `TyBound(0)`, constrained by the trait.
+## The trait's definition stands in for it among the type parameters.
+pub fn fn_params(x: Facts, item: FnItem, trait_def: Option[Int]) -> FnParams {
+  sig = item.sig
+  own = sig.type_params.map(|tp| tp.def)
+  own_kinds = if own.is_empty() {
+    []
+  } else {
+    types = sig.params.filter_map(|p| p.ty).append(sig.ret.map(|r| [r]).or([]))
+    classify(x, x.table.sets, own, types, sig.uses.map(|u| u.items).or([])).map(param_kind)
+  }
+  own_params = sig.type_params.zip(own_kinds).map(|(tp, kind)| {
+    name = name_of(x, tp.def)
+    if kind == SetParamKind {
+      TyParam(bounds: set_bounds(x, tp), ..set_param(name))
+    } else {
+      with_traits(x, ty_param(name), tp)
     }
   })
+  (defs, kinds, declared, self_as) = trait_def match {
+    Some(t) -> (
+      [t, ..own],
+      [Ty.TypeParamKind, ..own_kinds],
+      [self_param(x, t), ..own_params],
+      Some(TyBound(0)),
+    )
+    None -> (own, own_kinds, own_params, None)
+  }
+  # The callbacks of an external function are Immediate, and those of a pure fn Pure.
+  bound = if pure_form(item).is_some() {
+    Some(PURE)
+  } else if item.is_external {
+    Some(IMMEDIATE)
+  } else {
+    None
+  }
+  r = reading(defs, kinds, OmitEmpty, True)
+  FnParams(declared, Reading(self_ty: self_as, hidden: new_hidden(defs.length(), bound), ..r))
 }
 
 ## `Self` of a trait's functions, constrained by the trait.
-pub fn self_param(program: Program, trait_def: Int) -> TyParam {
-  TyParam(traits: [trait_def], bounds: [def_of(program, trait_def).name], ..ty_param("Self"))
+pub fn self_param(x: Facts, trait_def: Int) -> TyParam {
+  TyParam(traits: [trait_def], bounds: [name_of(x, trait_def)], ..ty_param("Self"))
+}
+
+## The types of the parameters. Function types with `fails` or `uses` omitted get invisible set type
+## parameters; parameters without a type are E3006.
+pub fn lower_params(x: Facts, fp: FnParams, params: List[Param]) -> (List[Ty], FnParams)
+  uses { State[Findings] } {
+  start = Reading(omitted: OmitHidden, ..fp.scope)
+  (tys, last) = read_params(x, params, start, |name| {
+    "parameter `#{name}` of a top-level function needs a type"
+  })
+  (tys, FnParams(fp.declared, Reading(omitted: OmitEmpty, ..last)))
+}
+
+fn read_params(
+  x: Facts,
+  params: List[Param],
+  start: Reading,
+  missing: fn(String) -> String,
+) -> (List[Ty], Reading) uses { State[Findings] } {
+  begin: (List[Ty], Reading) = ([], start)
+  (tys, last) = params.fold(begin, |(acc, r), p| {
+    local = local_of(x, p.local)
+    (p.ty, r.self_ty) match {
+      (Some(ty), _) -> {
+        (t, after) = read_decl(x, start_param(r, local.name), ty)
+        ([t, ..acc], after)
+      }
+      # A trait's `self` has no written type.
+      (None, Some(own)) where local.kind == SelfLocal -> ([own, ..acc], r)
+      _ -> {
+        report(problem(Some(local.span), "E3006", missing(local.name)))
+        ([TyError, ..acc], r)
+      }
+    }
+  })
+  (tys.reverse(), last)
+}
+
+## The context of the result type: a capability type there takes its set from the parameters.
+pub fn result_scope(fp: FnParams) -> Reading {
+  Reading(result_caps: Some(fp.scope.hidden.caps), ..fp.scope)
+}
+
+## The declared E: the written `fails` clause united with the invisible sets in positive positions of
+## the parameter types, since errors from calling a function parameter may always propagate.
+pub fn declared_fails(x: Facts, fp: FnParams, sig: FnSig) -> Row uses { State[Findings] } {
+  written = sig.fails.map(|set| {
+    (row, _) = State.run(fp.scope, || lower_error_set(x, set))
+    row
+  }).or(EMPTY_ROW)
+  union(written, fp.scope.hidden.positive)
+}
+
+## The declared R: the written `uses` clause united with the invisible effect sets in positive
+## positions of the parameter types. Unused when no `uses` clause is written.
+pub fn declared_uses(x: Facts, fp: FnParams, sig: FnSig) -> Row uses { State[Findings] } {
+  # A capability type in the type arguments of an effect takes its set from the parameters, as in the
+  # result type.
+  written = sig.uses.map(|set| effect_set_in(x, result_scope(fp), set)).or(EMPTY_ROW)
+  union(written, fp.scope.hidden.positive_uses)
+}
+
+fn effect_set_in(x: Facts, r: Reading, set: EffectSet) -> Row uses { State[Findings] } {
+  ((row, _), _) = State.run(new_infer(IntMap.empty()), || State.run(r, || lower_effect_set(x, set)))
+  row
+}
+
+## The written type parameters followed by the invisible set type parameters.
+pub fn all_params(fp: FnParams) -> List[TyParam] {
+  fp.declared.append(fp.scope.hidden.params.reverse())
+}
+
+pub fn param_labels(x: Facts, params: List[Param]) -> List[Option[String]] {
+  params.map(|p| Some(local_of(x, p.local).name))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Signatures
+
+## None if no return type is written, or if it contains a function type with `fails` or `uses`
+## omitted, since those are inferred from the body; and for a fn with a body and no `uses` clause,
+## since R is inferred. For an external function, omitted sets are empty.
+fn fn_signature(x: Facts, def: Int, item: FnItem) -> Option[Signature]
+  uses { State[Findings] } {
+  item.sig.ret match {
+    None -> None
+    Some(ret) -> {
+      inferred = (
+        (!item.is_external && (has_omitted(x, ret, False) || has_omitted(x, ret, True)))
+          || (item.body.is_some() && item.sig.uses.is_none())
+      )
+      if inferred {
+        None
+      } else {
+        (params, fp) = lower_params(x, fn_params(x, item, None), item.sig.params)
+        (ret_ty, _) = read_decl(x, result_scope(fp), ret)
+        fails = declared_fails(x, fp, item.sig)
+        written = declared_uses(x, fp, item.sig)
+        (uses, ty) = if item.is_external && pure_form(item).is_none() {
+          with_external(x, def, written, ret_ty)
+        } else {
+          (written, ret_ty)
+        }
+        # `@external suspend fn` requires Async.
+        all_uses = prelude_def(x, "Async") match {
+          Some(waits) where item.sig.is_suspend -> insert(uses, RTag(Tag(waits, [])))
+          _                                     -> uses
+        }
+        Some(
+          Signature(
+            Scheme(all_params(fp), func(params, ty, fails, all_uses)),
+            param_labels(x, item.sig.params),
+          ),
+        )
+      }
+    }
+  }
+}
+
+## Adds the External of the module that declares the external function, and Io, to its R, and with
+## the host kinds of its uses clause to the R of the functions it returns: the host may return a host
+## function or a callback it received earlier.
+fn with_external(x: Facts, def: Int, uses: Row, ret: Ty) -> (Row, Ty) {
+  external = def_of(x, def).module match {
+    SourceModule(m) -> x.program.externals.get(m)
+    _               -> None
+  }
+  external match {
+    None -> (uses, ret)
+    Some(e) -> {
+      row = insert(uses, RTag(Tag(e, [])))
+      # Io stays in R up to the entry, where the handlers of the module remove External.
+      added = prelude_def(x, "Io").map(|io| insert(row, RTag(Tag(io, [])))).or(row)
+      (added, add_to_returned(ret, added))
+    }
+  }
+}
+
+fn add_to_returned(ty: Ty, added: Row) -> Ty {
+  ty match {
+    TyFn(f) -> TyFn(FnTy(uses: union(f.uses, added), ret: add_to_returned(f.ret, added), ..f))
+    _       -> ty
+  }
+}
+
+## The type of a trait's function: `Self` is the first type parameter, constrained by the trait. A
+## function without a return type returns `()`. E and R are the written clauses, empty if omitted.
+fn trait_fn_signature(x: Facts, trait_def: Int, item: FnItem) -> Signature
+  uses { State[Findings] } {
+  (params, fp) = lower_params(x, fn_params(x, item, Some(trait_def)), item.sig.params)
+  ret = item.sig.ret.map(|r| {
+    (t, _) = read_decl(x, result_scope(fp), r)
+    t
+  }).or(UNIT)
+  fails = declared_fails(x, fp, item.sig)
+  uses = declared_uses(x, fp, item.sig)
+  Signature(
+    Scheme(all_params(fp), func(params, ret, fails, uses)),
+    param_labels(x, item.sig.params),
+  )
+}
+
+## `Eq.eq(self, other: Self) -> Bool`, `Ord.compare(self, other: Self) -> Ordering` and
+## `Show.show(self) -> String`.
+fn prelude_trait_fn(x: Facts, def: Int) -> Option[Signature] {
+  ordering = prelude_def(x, "Ordering").and_then(|d| con_id(x, d)).map(|id| TyNamed(id, [])).or(
+    TyError,
+  )
+  shape = name_of(x, def) match {
+    "eq"      -> Some((["self", "other"], BOOL))
+    "compare" -> Some((["self", "other"], ordering))
+    "show"    -> Some((["self"], STRING))
+    _         -> None
+  }
+  (def_of(x, def).parent, shape) match {
+    (Some(t), Some((labels, ret))) -> Some(
+      Signature(
+        Scheme([self_param(x, t)], func(labels.map(|_| TyBound(0)), ret, EMPTY_ROW, EMPTY_ROW)),
+        labels.map(Some),
+      ),
+    )
+    _ -> None
+  }
+}
+
+## The type and labels of an effect operation (spec 8.1). Its `fails` clause is its E; its R has only
+## the capability sets of its parameters, and calls through a capability value add the effect.
+##
+## Effect type parameters (the `S` of `effect State[S]`) become scheme type parameters `TyBound(i)`.
+## Capability values and handler implementations substitute the tag's type arguments. The operation's
+## own type parameters follow, then a set type parameter for each capability set in a parameter type,
+## which each call decides, and last, if the result has a capability-bound type of the effect, the set
+## of the capability it is called on.
+fn op_signature(x: Facts, eff: Option[Int], name: String, sig: FnSig) -> Signature
+  uses { State[Findings] } {
+  own = sig.type_params.map(|tp| tp.def)
+  defs = eff.map(|e| effect_params(x, e).map(|tp| tp.def)).or([]).append(own)
+  types = sig.params.filter_map(|p| p.ty).append(sig.ret.map(|r| [r]).or([]))
+  # The effect's type parameters have the kinds decided from the whole effect.
+  kinds = eff.map(|e| effect_param_kinds(x, x.table.sets, e)).or([]).append(
+    classify(x, x.table.sets, own, types, []).map(param_kind),
+  )
+  count = defs.length()
+  scope = reading(defs, kinds, OmitEmpty, True)
+  (params, after) = read_params(
+    x,
+    sig.params,
+    Reading(omitted: OmitFields, fields: finding(None, count), ..scope),
+    |p| "parameter `#{p}` of a top-level function needs a type",
+  )
+  found = after.fields.found.reverse()
+  receiver = count + found.length()
+  ret = sig.ret match {
+    None -> UNIT
+    Some(written) -> {
+      receiver_caps = eff.map(|e| [([e], Row([RBound(receiver)]))]).or([])
+      (ty, _) = read_decl(x, Reading(result_caps: Some(receiver_caps), ..scope), written)
+      caps_in_op_result(x, eff, written, ty) match {
+        Some(shown) -> report(
+          with_help(
+            problem(
+              type_ref(x, written).span,
+              "E4406",
+              "the result of operation `#{name}` cannot contain a capability type: `#{shown}`",
+            ),
+            "hand out a capability with a handler member (`with c = Pool.Conn()`)",
+          ),
+        )
+        None -> ()
+      }
+      ty
+    }
+  }
+  # An operation's `uses` clause is E1211 in the syntax stage; not read here.
+  fails = sig.fails.map(|set| {
+    (row, _) = State.run(scope, || lower_error_set(x, set))
+    row
+  }).or(EMPTY_ROW)
+  written_params = defs.zip(kinds).map(|(d, kind)| TyParam(kind:, ..ty_param(name_of(x, d))))
+  cap_params = found.map(|(tags, n)| TyParam(caps: Some(tags), ..set_param(n)))
+  receiver_param = eff match {
+    Some(e) where mentions_bound(ret, receiver) -> [
+      TyParam(caps: Some([Tag(e, [])]), ..set_param("C(self)")),
+    ]
+    _ -> []
+  }
+  uses = Row(found.enumerate().map(|(i, _)| RBound(count + i)))
+  Signature(
+    Scheme(
+      written_params.append(cap_params).append(receiver_param),
+      func(params, ret, fails, uses),
+    ),
+    param_labels(x, sig.params),
+  )
+}
+
+## What makes the result type of an operation E4406, as written: a capability type, or a type with
+## hidden capability sets of another effect.
+fn caps_in_op_result(x: Facts, eff: Option[Int], written: Int, ty: Ty) -> Option[String] {
+  written_cap(x, written) match {
+    Some(shown) -> Some(shown)
+    None        -> other_caps(x, eff, ty)
+  }
+}
+
+fn other_caps(x: Facts, eff: Option[Int], ty: Ty) -> Option[String] {
+  own = ty match {
+    TyNamed(con, _) -> {
+      def = con_def(x, con)
+      other = decl_caps(x, def).map(|c| c.effects.any(|tags| tags.any(|t| Some(t.def) != eff))).or(
+        False,
+      )
+      if other { Some(name_of(x, def)) } else { None }
+    }
+    _ -> None
+  }
+  own match {
+    Some(_) -> own
+    None    -> child_types(ty).filter_map(|t| other_caps(x, eff, t)).head()
+  }
+}
+
+## The first capability type `use E` written in the type expression. One of an effect that only the
+## host provides is left out: it is E4402.
+fn written_cap(x: Facts, ty: Int) -> Option[String] {
+  first = |tys: List[Int]| tys.filter_map(|t| written_cap(x, t)).head()
+  type_ref(x, ty).kind match {
+    TCap(effects) -> {
+      defs = effects.filter_map(|e| res_def(e.res))
+      if defs.any(|d| is_provided_by_host(x, d)) {
+        None
+      } else {
+        Some("use #{String.join(defs.map(|d| name_of(x, d)), " + ")}")
+      }
+    }
+    TPath(_, args)         -> first(args)
+    TTuple(elems)          -> first(elems)
+    TFn(params, ret, _, _) -> first(params.append(ret.map(|r| [r]).or([])))
+    _                      -> None
+  }
+}
+
+## Whether a capability set in `ty` has the set type parameter `i`.
+fn mentions_bound(ty: Ty, i: Int) -> Bool {
+  here = ty match {
+    TySet(Caps, row) -> row.elems.any(|e| e == RBound(i))
+    TyCap(_, row)    -> row.elems.any(|e| e == RBound(i))
+    _                -> False
+  }
+  here || child_types(ty).any(|t| mentions_bound(t, i))
+}
+
+## The type of opening a handler member (`[effect.decl]`): a function from the parameters of the init
+## to the capability of the handler opened, with the member's `fails` as its E and the effect that
+## declares the member as its R. Opening through a capability replaces the R with the capability.
+fn member_signature(
+  x: Facts,
+  builtins: Builtins,
+  member: Int,
+  eff: Option[Int],
+  item: MemberItem,
+) -> Signature uses { State[Findings] } {
+  sig = op_signature(x, eff, "", item.sig)
+  defs = eff.map(|e| effect_params(x, e).map(|tp| tp.def)).or([])
+  kinds = eff.map(|e| effect_param_kinds(x, x.table.sets, e)).or([])
+  scope = reading(defs, kinds, OmitEmpty, True)
+  owner_is_intrinsic = eff.map(|e| is_intrinsic_effect(x, e)).or(False)
+  name = name_of(x, member)
+  owner = eff.map(|e| name_of(x, e)).or("?")
+  provided = item.effects.fold([], |acc: List[Tag], e| {
+    at = Some(e.span)
+    refuse = |f: Int, by: String| {
+      report(
+        problem(
+          at,
+          "E4003",
+          "handler member `#{name}` cannot implement `#{name_of(x, f)}`: only #{by} provides it",
+        ),
+      )
+      acc
+    }
+    res_def(e.res) match {
+      None                                    -> acc
+      Some(f) where is_label(x, f) -> {
+        report(handler_of_label(x, member, name, "#{owner}.#{name}(...)", f, True, at))
+        acc
+      }
+      Some(f) where is_provided_by_host(x, f) -> refuse(f, "the host")
+      Some(f) where is_intrinsic_effect(x, f) && !owner_is_intrinsic -> refuse(
+        f,
+        "`#{provider(builtins, f).or(name_of(x, f))}`",
+      )
+      Some(f) -> {
+        tag = tag_in(x, scope, f, e.args, at, None)
+        listed_effect(x, name, True, acc, tag, e.span)
+      }
+    }
+  })
+  ty = sig.scheme.ty match {
+    TyFn(f) -> {
+      # The capability of the item that opens it; the item gives its set.
+      ret = if provided.is_empty() { TyError } else { cap(provided, EMPTY_ROW) }
+      args = defs.enumerate().map(|(i, _)| TyBound(i))
+      uses = eff.map(|e| Row([RTag(Tag(e, args))])).or(f.uses)
+      TyFn(FnTy(ret:, uses:, ..f))
+    }
+    other -> other
+  }
+  Signature(Scheme(sig.scheme.params, ty), sig.labels)
+}
+
+## The type and labels of a constructor. `owner` is the type it constructs. A constructor without
+## fields is a value, so its type is the constructed type itself.
+fn ctor_signature(x: Facts, owner: Int, ctor: Int, fields: Fields) -> Option[Signature]
+  uses { State[Findings] } {
+  self_ty(x, owner).map(|ret| {
+    params = con_id(x, owner) match {
+      Some(id) -> con_data(x, id).params
+      None     -> type_param_defs(x, owner).map(|d| ty_param(name_of(x, d)))
+    }
+    fields match {
+      NoFields -> Signature(Scheme(params, ret), [])
+      _ -> {
+        # The capability sets in the fields are the hidden set type parameters of the type.
+        (tys, _) = lower_fields(x, owner, Some(ctor), known_caps(x, owner))
+        labels = fields match {
+          Hir.NamedFields(fs) -> fs.map(|f| Some(f.name))
+          _                   -> tys.map(|_| None)
+        }
+        Signature(Scheme(params, func(tys, ret, EMPTY_ROW, EMPTY_ROW)), labels)
+      }
+    }
+  })
+}
+
+## The parameters of a handler's init or of a layer. Their types MUST be written (E3006). A
+## capability set in a parameter type is decided by each item that runs the init or opens the layer.
+fn init_params(
+  x: Facts,
+  params: List[Param],
+  r: Reading,
+  missing: fn(String) -> String,
+) -> InitParams uses { State[Findings] } {
+  start = Reading(omitted: OmitFields, fields: finding(None, 0), ..r)
+  (tys, last) = read_params(x, params, start, missing)
+  found = last.fields.found.reverse()
+  InitParams(
+    tys,
+    param_labels(x, params),
+    found.map(|(tags, _)| tags),
+    found.map(|(_, name)| cap_param_name(name)),
+  )
 }

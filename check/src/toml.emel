@@ -1,0 +1,195 @@
+## A reader of TOML for `Pome.toml` and `Pome.lock`, which keeps the place of each key and value.
+##
+## Reads headers, keys (bare or quoted), strings, booleans, arrays and inline tables. Anything else, such as a
+## number, is `Other`, and an entry that cannot be read is skipped.
+import Std.Bytes
+import Std.Bytes.{Bytes}
+import Syntax.Source.{byte, slice}
+
+pub enum Value {
+  Str(text: String)
+  Flag(on: Bool)
+  Array(items: List[Value])
+  Table(entries: List[(String, Value)])
+  Other
+}
+
+## `key = value`, with the ranges of both in bytes. `section` is the header above it: `pome` for `[pome]` and for
+## `[[pome]]`.
+pub type Entry(
+  section: String,
+  key: String,
+  key_start: Int,
+  key_end: Int,
+  value: Value,
+  start: Int,
+  end: Int,
+)
+
+pub fn read(text: String) -> List[Entry] {
+  read_from(Bytes.encode_utf8(text), 0, "", []).reverse()
+}
+
+fn read_from(src: Bytes, from: Int, section: String, out: List[Entry]) -> List[Entry] {
+  i = skip_space(src, from)
+  byte(src, i) match {
+    -1 -> out
+    0x5B -> {
+      # `[` or `[[`.
+      start = if byte(src, i + 1) == 0x5B { i + 2 } else { i + 1 }
+      end = find_end(src, start, |c| c == 0x5D || c == 0x0A)
+      read_from(src, skip_line(src, end), slice(src, start, end).trim(), out)
+    }
+    _ -> key(src, i) match {
+      None -> read_from(src, skip_line(src, i), section, out)
+      Some((name, key_end)) -> {
+        equals = skip_blank(src, key_end)
+        if byte(src, equals) != 0x3D {
+          read_from(src, skip_line(src, equals), section, out)
+        } else {
+          start = skip_blank(src, equals + 1)
+          (v, end) = value(src, start)
+          entry = Entry(section, name, i, key_end, v, start, end)
+          read_from(src, skip_line(src, end), section, [entry, ..out])
+        }
+      }
+    }
+  }
+}
+
+## A key and the end of it.
+fn key(src: Bytes, i: Int) -> Option[(String, Int)] {
+  byte(src, i) match {
+    0x22 -> Some(basic(src, i + 1))
+    0x27 -> Some(literal(src, i + 1))
+    _ -> {
+      end = find_end(src, i, |c| !is_bare(c))
+      if end == i { None } else { Some((slice(src, i, end), end)) }
+    }
+  }
+}
+
+fn is_bare(c: Int) -> Bool {
+  (
+    (c >= 0x61 && c <= 0x7A)
+      || (c >= 0x41 && c <= 0x5A)
+      || (c >= 0x30 && c <= 0x39)
+      || c == 0x5F
+      || c == 0x2D
+  )
+}
+
+## The value at `i` and the end of it.
+fn value(src: Bytes, i: Int) -> (Value, Int) {
+  text = |(s, end): (String, Int)| (Str(s), end)
+  byte(src, i) match {
+    0x22 -> text(basic(src, i + 1))
+    0x27 -> text(literal(src, i + 1))
+    0x5B -> array(src, i + 1, [])
+    0x7B -> table(src, i + 1, [])
+    _ -> {
+      end = find_end(
+        src,
+        i,
+        |c| c == 0x2C || c == 0x5D || c == 0x7D || c == 0x23 || is_blank(c) || c == 0x0A,
+      )
+      v = slice(src, i, end) match {
+        "true"  -> Flag(True)
+        "false" -> Flag(False)
+        _       -> Other
+      }
+      (v, end)
+    }
+  }
+}
+
+fn array(src: Bytes, from: Int, items: List[Value]) -> (Value, Int) {
+  i = skip_space(src, from)
+  byte(src, i) match {
+    0x5D -> (Array(items.reverse()), i + 1)
+    0x2C -> array(src, i + 1, items)
+    _ -> {
+      (v, end) = value(src, i)
+      if end == i { (Array(items.reverse()), i) } else { array(src, end, [v, ..items]) }
+    }
+  }
+}
+
+fn table(src: Bytes, from: Int, entries: List[(String, Value)]) -> (Value, Int) {
+  i = skip_space(src, from)
+  byte(src, i) match {
+    0x7D -> (Table(entries.reverse()), i + 1)
+    0x2C -> table(src, i + 1, entries)
+    _ -> key(src, i) match {
+      None -> (Table(entries.reverse()), i)
+      Some((name, key_end)) -> {
+        equals = skip_blank(src, key_end)
+        if byte(src, equals) != 0x3D {
+          (Table(entries.reverse()), equals)
+        } else {
+          (v, end) = value(src, skip_blank(src, equals + 1))
+          table(src, end, [(name, v), ..entries])
+        }
+      }
+    }
+  }
+}
+
+## The text of a basic string whose first character is at `i`, and the end after its quote.
+fn basic(src: Bytes, i: Int) -> (String, Int) {
+  pieces(src, i, i, [])
+}
+
+fn pieces(src: Bytes, start: Int, i: Int, out: List[String]) -> (String, Int) {
+  before = || [slice(src, start, i), ..out]
+  byte(src, i) match {
+    0x22                         -> (String.concat(before().reverse()), i + 1)
+    0x5C -> {
+      c = byte(src, i + 1)
+      escaped = c match {
+        0x6E -> "\n"
+        0x74 -> "\t"
+        _    -> slice(src, i + 1, i + 2)
+      }
+      pieces(src, i + 2, i + 2, [escaped, ..before()])
+    }
+    c where c == -1 || c == 0x0A -> (String.concat(before().reverse()), i)
+    _                            -> pieces(src, start, i + 1, out)
+  }
+}
+
+fn literal(src: Bytes, i: Int) -> (String, Int) {
+  end = find_end(src, i, |c| c == 0x27 || c == 0x0A)
+  (slice(src, i, end), if byte(src, end) == 0x27 { end + 1 } else { end })
+}
+
+## The first place from `i` whose byte is one of `stops`, or the end of the text.
+fn find_end(src: Bytes, i: Int, stops: fn(Int) -> Bool) -> Int {
+  c = byte(src, i)
+  if c == -1 || stops(c) { i } else { find_end(src, i + 1, stops) }
+}
+
+fn is_blank(c: Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0D
+}
+
+fn skip_blank(src: Bytes, i: Int) -> Int {
+  if is_blank(byte(src, i)) { skip_blank(src, i + 1) } else { i }
+}
+
+## The end of the line of `i`.
+fn skip_line(src: Bytes, i: Int) -> Int {
+  find_end(src, i, |c| c == 0x0A)
+}
+
+## Skips spaces, line breaks and comments.
+fn skip_space(src: Bytes, i: Int) -> Int {
+  c = byte(src, i)
+  if is_blank(c) || c == 0x0A {
+    skip_space(src, i + 1)
+  } else if c == 0x23 {
+    skip_space(src, skip_line(src, i))
+  } else {
+    i
+  }
+}

@@ -1,0 +1,409 @@
+## Calls and references to what can be called. Follows `lower/call.rs` of emela-core.
+import Std.State.{State}
+import Check.Facts.{def_of, expr_of, item_of, kind_of, name_of}
+import Check.Hir.{
+  ECall,
+  EField,
+  EPath,
+  IConst,
+  ICtor,
+  IError,
+  IFn,
+  ResDef,
+  ResLocal,
+  Span,
+  TraitFnKind,
+}
+import Check.Layer.{CapProvider, EffectProvider}
+import Check.Signature.{sig_of}
+import Check.Ty.{RTag, TyCap, TyFn, is_empty_row}
+import Cx.{
+  Build,
+  Cx,
+  Frame,
+  Lifted,
+  call_made,
+  callee_sets,
+  effect_key,
+  ev_arg,
+  expr_ty,
+  frame,
+  fresh,
+  full_name,
+  here,
+  known,
+  local,
+  ty_args,
+  type_of,
+  unsupported,
+  wait_of,
+  with_ev,
+}
+import Derive
+import Fiber.{raise_cause, start, without_ev}
+import Intrinsics.{runtime_name}
+import Ir.{
+  Expr,
+  MayWait,
+  NoWait,
+  UNIT,
+  XCall,
+  XCapture,
+  XCtor,
+  XHandler,
+  XLambda,
+  XLet,
+  XProvide,
+  XRuntime,
+  XStop,
+  XTuple,
+  XUse,
+  XVar,
+  is_atomic,
+  lets,
+}
+import Member.{open_in_init, provider, table_of}
+import Mono.{MFn, MUNIT, NO_SETS}
+import Ops.{BSpawn, BTasks, builtin_effect, call_op}
+
+## What a call calls: what is evaluated before the arguments, and the call for them.
+type Target(
+  before: List[(String, Expr)],
+  apply: fn(List[Expr]) -> Expr fails {} uses { State[Build] },
+)
+
+fn plain(apply: fn(List[Expr]) -> Expr fails {} uses { State[Build] }) -> Target {
+  Target([], apply)
+}
+
+## The call `id` of `callee` with the arguments `written`, which are evaluated as they are written.
+pub fn lower_call(c: Cx, id: Int, callee: Int, written: List[Int]) -> Expr
+  uses { State[Build], State[Frame] } {
+  slots = c.types.typed.calls.get(id).or([])
+  target = target_of(c, callee)
+  args = written.map(|a| {
+    (slots.find_index(|s| s == Some(a)).or(0), (c.expr)(c, a))
+  })
+  (binds, given) = in_written_order(args)
+  call = (target.apply)(given)
+  opened = c.types.typed.opens.get(callee) match {
+    Some(member) -> open_in_init(c, call, callee, member)
+    None         -> call
+  }
+  lets(target.before.append(binds), opened)
+}
+
+## The arguments by position. Those that are not in the order they are written are bound to variables first.
+pub fn in_written_order(args: List[(Int, Expr)]) -> (List[(String, Expr)], List[Expr])
+  uses { State[Build] } {
+  if args.enumerate().all(|(i, (p, _))| i == p) {
+    ([], args.map(|(_, e)| e))
+  } else {
+    begin: (List[(String, Expr)], List[(Int, Expr)]) = ([], [])
+    (binds, placed) = args.fold(begin, |(ls, ps), (p, e)| {
+      if is_atomic(e) {
+        (ls, [(p, e), ..ps])
+      } else {
+        name = fresh("arg")
+        ([(name, e), ..ls], [(p, XVar(name)), ..ps])
+      }
+    })
+    (binds.reverse(), placed.sort_by(|(a, _), (b, _)| Ord.compare(a, b)).map(|(_, e)| e))
+  }
+}
+
+## A reference to what is called in its own way, as a function value.
+pub fn as_lambda(c: Cx, id: Int) -> Expr uses { State[Build], State[Frame] } {
+  expr_ty(c, id) match {
+    TyFn(f) -> {
+      sets = callee_sets(c, id)
+      ev = if sets.ev { Some(fresh("ev")) } else { None }
+      inside = if ev.is_some() { ev } else { frame().ev }
+      params = f.params.map(|_| fresh("x"))
+      body = with_ev(inside, || {
+        t = target_of(c, id)
+        lets(t.before, (t.apply)(params.map(XVar)))
+      })
+      XLambda(params.append(ev.map(|e| [e]).or([])), body, sets.suspends)
+    }
+    _ -> unsupported(Some(expr_of(c.x, id).span), "a reference to this definition")
+  }
+}
+
+## A local fn as a function value.
+pub fn lifted_value(c: Cx, id: Int, f: Lifted) -> Expr uses { State[Build], State[Frame] } {
+  n = expr_ty(c, id) match {
+    TyFn(t) -> t.params.length()
+    _       -> 0
+  }
+  params = List.range(0, n).map(|_| fresh("x"))
+  ev = fresh("ev")
+  args = captured(c, f).append(params.map(XVar))
+  XLambda(params.append([ev]), call_lifted(f, args, XVar(ev)), f.sets.suspends)
+}
+
+fn captured(c: Cx, f: Lifted) -> List[Expr] uses { State[Build], State[Frame] } {
+  f.captures.map(|l| XVar(local(c, l)))
+}
+
+fn call_lifted(f: Lifted, args: List[Expr], ev: Expr) -> Expr {
+  call_made(Cx.Made(f.name, f.sets), args, ev)
+}
+
+fn target_of(c: Cx, callee: Int) -> Target uses { State[Build], State[Frame] } {
+  typed = c.types.typed
+  e = expr_of(c.x, callee)
+  lifted = e.kind match {
+    EPath(ResLocal(l)) -> frame().local_fns.get(l)
+    _                  -> None
+  }
+  if lifted.is_some() {
+    f = lifted.or(Lifted("", [], NO_SETS))
+    (before, ev) = (captured(c, f), ev_arg())
+    plain(|args| call_lifted(f, before.append(args), ev))
+  } else {
+    typed.opens.get(callee) match {
+      Some(member) -> member_target(c, callee, member)
+      None -> typed.ops.get(callee) match {
+        Some(op) -> op_target(c, callee, op)
+        None -> {
+          def = e.kind match {
+            EPath(ResDef(d)) -> Some(d)
+            _                -> typed.methods.get(callee)
+          }
+          def match {
+            Some(d) -> def_target(c, callee, d, e.span)
+            None    -> value_target(c, callee)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn value_target(c: Cx, callee: Int) -> Target uses { State[Build], State[Frame] } {
+  sets = callee_sets(c, callee)
+  value = (c.expr)(c, callee)
+  ev = if sets.ev { [ev_arg()] } else { [] }
+  wait = if sets.suspends { MayWait } else { NoWait }
+  value match {
+    XVar(_) -> plain(|args| XCall(value, args.append(ev), sets.fails, wait))
+    _ -> {
+      name = fresh("f")
+      Target([(name, value)], |args| XCall(XVar(name), args.append(ev), sets.fails, wait))
+    }
+  }
+}
+
+## `apply` on the handler `h`, which is evaluated before the arguments.
+fn on_handler(h: Expr, apply: fn(Expr, List[Expr]) -> Expr fails {} uses { State[Build] }) -> Target
+  uses { State[Build] } {
+  h match {
+    XVar(_)    -> plain(|args| apply(h, args))
+    XUse(_, _) -> plain(|args| apply(h, args))
+    _ -> {
+      name = fresh("h")
+      Target([(name, h)], |args| apply(XVar(name), args))
+    }
+  }
+}
+
+fn member_target(c: Cx, callee: Int, member: Int) -> Target uses { State[Build], State[Frame] } {
+  e = expr_of(c.x, callee)
+  by = e.kind match {
+    EField(base, _) -> Some(CapProvider(base))
+    _ -> expr_ty(c, callee) match {
+      TyFn(f) -> f.uses.elems.filter_map(|r| {
+        r match {
+          RTag(t) -> Some(EffectProvider(t))
+          _       -> None
+        }
+      }).head()
+      _ -> None
+    }
+  }
+  by.and_then(|p| provider(c, member, p, [], None)) match {
+    Some(h) -> {
+      fails = sig_of(c.sigs, member).map(|s| s.scheme.ty) match {
+        Some(TyFn(f)) -> !is_empty_row(f.fails)
+        _             -> False
+      }
+      on_handler(h, |v, args| call_op(c, member, v, args, fails))
+    }
+    None -> {
+      done = unsupported(Some(e.span), "handler member without a provider")
+      plain(|_| done)
+    }
+  }
+}
+
+fn op_target(c: Cx, callee: Int, op: Int) -> Target uses { State[Build], State[Frame] } {
+  handler_of(c, callee, op) match {
+    Some(h) -> op_on(c, callee, op, h)
+    None -> {
+      done = unsupported(Some(expr_of(c.x, callee).span), "effect operation")
+      plain(|_| done)
+    }
+  }
+}
+
+## The handler of `op` in the capability that the reference `id` takes it from.
+fn handler_of(c: Cx, id: Int, op: Int) -> Option[Expr] uses { State[Build], State[Frame] } {
+  expr_of(c.x, id).kind match {
+    EField(base, _) -> expr_ty(c, base) match {
+      TyCap(tags, _) -> {
+        value = (c.expr)(c, base)
+        table_of(c, value, tags, op).map(|(h, _)| h)
+      }
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+fn op_on(c: Cx, id: Int, op: Int, h: Expr) -> Target uses { State[Build], State[Frame] } {
+  owner = def_of(c.x, op).parent.and_then(|e| builtin_effect(c, e))
+  if owner == Some(BTasks) || owner == Some(BSpawn) {
+    sets = here(c, expr_ty(c, id)) match {
+      MFn(f) -> f.params.head() match {
+        Some(MFn(g)) -> g.sets
+        _            -> NO_SETS
+      }
+      _ -> NO_SETS
+    }
+    on_handler(h, |v, args| start(v, args.head().or(UNIT), sets))
+  } else {
+    fails = callee_sets(c, id).fails
+    on_handler(h, |v, args| call_op(c, op, v, args, fails))
+  }
+}
+
+## An operation of a capability as a function value. That of an effect alias looks its handler up when it is
+## called.
+pub fn op_value(c: Cx, id: Int, op: Int) -> Expr uses { State[Build], State[Frame] } {
+  sets = callee_sets(c, id)
+  n = expr_ty(c, id) match {
+    TyFn(f) -> f.params.length()
+    _       -> 0
+  }
+  base = expr_of(c.x, id).kind match {
+    EField(b, _) -> b
+    _            -> id
+  }
+  params = List.range(0, n).map(|_| fresh("x"))
+  ev = if sets.ev { Some(fresh("ev")) } else { None }
+  at_call = ev.is_some() && c.x.program.alias_uses.contains(base)
+  found = if at_call {
+    with_ev(ev, || handler_of(c, id, op))
+  } else {
+    handler_of(c, id, op)
+  }
+  found match {
+    None -> unsupported(Some(expr_of(c.x, id).span), "effect operation")
+    Some(value) -> {
+      h = fresh("h")
+      target = op_on(c, id, op, XVar(h))
+      call = (target.apply)(params.map(XVar))
+      all = params.append(ev.map(|e| [e]).or([]))
+      suspends = sets.suspends && Ir.waits(call)
+      if at_call {
+        XLambda(all, XLet(h, value, call), suspends)
+      } else {
+        XLet(h, value, XLambda(all, call, suspends))
+      }
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Definitions
+
+fn def_target(c: Cx, callee: Int, def: Int, span: Span) -> Target
+  uses { State[Build], State[Frame] } {
+  made = |d: Int| {
+    made = Derive.target(c, d, ty_args(c, d, callee))
+    ev = ev_arg()
+    plain(|args| call_made(made, args, ev))
+  }
+  item_of(c.x, def) match {
+    Some(IFn(f)) where f.is_intrinsic -> intrinsic(c, callee, def, span)
+    Some(IFn(_)) -> made(def)
+    Some(ICtor(_)) -> {
+      k = Cx.ctor(c, def)
+      plain(|args| XCtor(k, args))
+    }
+    Some(IError(_)) -> {
+      k = Cx.ctor(c, def)
+      plain(|args| XCtor(k, args))
+    }
+    Some(IConst(_)) -> value_target(c, callee)
+    _ -> if kind_of(c.x, def) == TraitFnKind { made(def) } else { value_target(c, callee) }
+  }
+}
+
+## A function that the compiler implements.
+fn intrinsic(c: Cx, callee: Int, def: Int, span: Span) -> Target
+  uses { State[Build], State[Frame] } {
+  name = full_name(c, def)
+  scheduled = |f: String| {
+    made = Derive.target(c, known(c, "Rootstock.Scheduler.#{f}"), ty_args(c, def, callee))
+    ev = ev_arg()
+    plain(|args| call_made(made, args, ev))
+  }
+  param = |i: Int| {
+    type_of(c, callee) match {
+      MFn(f) -> f.params.get(i).or(MUNIT)
+      _      -> MUNIT
+    }
+  }
+  first = |args: List[Expr]| args.head().or(UNIT)
+  name match {
+    "Std.Task.join"           -> scheduled("join")
+    "Std.Exit.attempt"        -> scheduled("attempt")
+    "Std.Clock.sleep_until"   -> scheduled("sleep_until")
+    "Std.Cause.raise" -> {
+      fails = callee_sets(c, callee).fails
+      plain(|args| raise_cause(first(args), fails))
+    }
+    "Rootstock.Kernel.stop"   -> plain(|_| XStop)
+    "Rootstock.Kernel.recast" -> plain(first)
+    "Rootstock.Kernel.capture" -> {
+      (ty, ev) = (param(0), ev_arg())
+      suspends = ty match {
+        MFn(f) -> f.sets.suspends
+        _      -> False
+      }
+      plain(|args| XCapture(first(without_ev([(first(args), ty)], ev)), suspends))
+    }
+    "Rootstock.Repr.show_nested" -> {
+      ty = param(0)
+      plain(|args| Derive.show_nested(c, ty, first(args)))
+    }
+    "Prelude.inspect" -> {
+      ty = param(0)
+      plain(|args| Derive.show_nested(c, ty, first(args)))
+    }
+    "Prelude.dbg" -> {
+      ty = param(0)
+      plain(|args| {
+        x = fresh("x")
+        shown = XRuntime("$debugPrint", [Derive.show_nested(c, ty, XVar(x))])
+        XLet(x, first(args), XLet(fresh("_"), shown, XVar(x)))
+      })
+    }
+    _ -> runtime_name(name) match {
+      Some(f) -> {
+        ev = ev_arg()
+        tys = type_of(c, callee) match {
+          MFn(t) -> t.params
+          _      -> []
+        }
+        plain(|args| XRuntime(f, without_ev(args.zip(tys), ev)))
+      }
+      None -> {
+        done = unsupported(Some(span), name)
+        plain(|_| done)
+      }
+    }
+  }
+}

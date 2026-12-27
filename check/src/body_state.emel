@@ -1,0 +1,862 @@
+## The state of inferring one group of mutually referring definitions, and the helpers that do not
+## infer expressions themselves. Follows `body.rs` of the reference type checker.
+##
+## Three states are at work: `State[Infer]` has the type and set variables, `State[Findings]` the
+## diagnostics, and `State[Body]` what is found about the expressions of the group and what is left
+## to check once its types are settled. `Env` has what does not change while a group is inferred.
+import IntMap
+import IntMap.{IntMap}
+import Std.State.{State}
+import Builtin.{Builtins}
+import Facts.{
+  Facts,
+  Findings,
+  PureForm,
+  TyDiag,
+  con_data,
+  con_id,
+  core_def,
+  def_of,
+  expr_of,
+  item_of,
+  kind_of,
+  local_of,
+  name_of,
+  prelude_def,
+  problem,
+  report,
+  show,
+  with_help,
+  with_note,
+}
+import Hir.{
+  Arm,
+  DefModule,
+  EWith,
+  Expr,
+  FnSig,
+  HandlerKind,
+  IFn,
+  IImpl,
+  ITraitFn,
+  ImplFn,
+  Item,
+  Label,
+  Param,
+  ResDef,
+  SourceModule,
+  BuiltinPrelude,
+  Span,
+  WithItem,
+}
+import Infer
+import Infer.{Infer, InfiniteType, Mismatch, TypeError}
+import Layer.{Entry, Insts, LayerInst, OpenedMember, WithInfo, with_entries}
+import Signature.{Signatures, sig_of}
+import Traits.{Traits}
+import Ty.{
+  CapElem,
+  CapId,
+  EMPTY_ROW,
+  ParamKind,
+  Row,
+  RowElem,
+  SetKind,
+  Tag,
+  Ty,
+  TyError,
+  TyParam,
+  TyVar,
+  is_empty_row,
+  var_row,
+}
+import Tylower.{OmitFresh, Reading, read, reading}
+
+# ---------------------------------------------------------------------------------------------
+# What does not change
+
+## Where the R of a body has to be empty apart from what the context provides, for E4301.
+pub enum EffectContext {
+  InDeclared
+  InConst
+  InLayerArg(arg: LayerArgOf)
+  InMain
+  ## An `@export` fn. `hosts` are the host kinds that its entry adapter declares.
+  InExport(name: String, hosts: List[String])
+  InTest(name: String)
+}
+
+## An item of a layer with arguments, where E and R must be empty: the layer, how an item of `with`
+## opens it, and the handler.
+pub type LayerArgOf(owner: String, item: String, handler_name: String)
+
+## The host effects the entry of a launch provides.
+pub fn provided_hosts(context: EffectContext) -> List[String] {
+  context match {
+    InMain             -> ["Async", "Io", "ProcessHost"]
+    InTest(_)          -> ["Async", "Io", "ProcessHost"]
+    InExport(_, hosts) -> ["Async", "Io"].append(hosts)
+    _                  -> []
+  }
+}
+
+## Definitions of the bundled sources that type checking gives a meaning of their own.
+pub type Known(
+  ## The named types Option and Result.
+  option: Option[Int],
+  result: Option[Int],
+  yields: Option[Int],
+  breaks: Option[Int],
+  tasks: Option[Int],
+  spawn: Option[Int],
+)
+
+pub fn known_of(x: Facts) -> Known {
+  Known(
+    prelude_def(x, "Option").and_then(|d| con_id(x, d)),
+    prelude_def(x, "Result").and_then(|d| con_id(x, d)),
+    core_def(x, ["Std", "Generator"], "Yield"),
+    core_def(x, ["Std", "Generator"], "Break"),
+    core_def(x, ["Std", "Task"], "Tasks"),
+    core_def(x, ["Std", "Task"], "Spawn"),
+  )
+}
+
+pub type Env(
+  x: Facts,
+  known: Known,
+  sigs: Signatures,
+  traits: Traits,
+  builtins: Builtins,
+  ## The definitions whose R must be empty (`main`, test functions, exports).
+  closed: IntMap[EffectContext],
+  ## Of the handlers of earlier groups: their dependencies (the union of the R of init, release and
+  ## the operation bodies), and the E of init.
+  handler_uses: IntMap[Row],
+  handler_fails: IntMap[Row],
+  ## The source text of a range, to quote it.
+  text: fn(Span) -> String,
+)
+
+# ---------------------------------------------------------------------------------------------
+# What a group has
+
+## The definition being inferred, and where in it the expression being inferred is.
+pub type Here(
+  def: Int,
+  module: DefModule,
+  ## The type parameters that can be named, with their kinds.
+  type_params: List[Int],
+  kinds: List[ParamKind],
+  ## What `Self` stands for: the type of an impl in its functions, `TyBound(0)` in a trait's default
+  ## implementation.
+  self_ty: Option[Ty],
+  ## The lambdas and the bodies of local fns around the expression, innermost first.
+  binders: List[Int],
+  ## The handler whose init is being inferred.
+  in_init: Option[Int],
+  ## The `with`s inside that init, innermost first.
+  init_withs: List[Int],
+  ## The callee being typed, where a handler member may be opened inside an init.
+  callee: Int,
+  ## The `with`s around the expression, innermost first, with the effects they provide by name. None
+  ## is the body of a lambda or a local fn, whose R the `with`s around it do not provide.
+  providers: List[Option[(Int, List[Tag])]],
+)
+
+## What inference finds about expressions, patterns and locals, as lowering needs it.
+pub type Typed(
+  exprs: IntMap[Ty],
+  pats: IntMap[Ty],
+  locals: IntMap[Ty],
+  ## The definition whose body a local belongs to.
+  owners: IntMap[Int],
+  ## The binder a local is bound in; -1 outside lambdas and local fns.
+  binders: IntMap[Int],
+  ## Binders → the locals they capture, newest first.
+  captured: IntMap[List[Int]],
+  ## Field accesses → the index of the field.
+  fields: IntMap[Int],
+  ## Calls, pipes and updates → the arguments in the order of the parameters.
+  calls: IntMap[List[Option[Int]]],
+  ## References to generic definitions → the types and sets put for the type parameters.
+  type_args: IntMap[List[Ty]],
+  type_rows: IntMap[List[Row]],
+  ## Constructor patterns → the patterns in the order of the fields.
+  pat_fields: IntMap[List[Option[Int]]],
+  ## References to operations of a capability → the operation.
+  ops: IntMap[Int],
+  ## Openings of handler members → the member, and the `with` inside the init that they end with.
+  opens: IntMap[Int],
+  open_withs: IntMap[Int],
+  ## Method calls (the callee `x.f`) → the function they call.
+  methods: IntMap[Int],
+  ## Arguments whose capability is passed as fewer effects → the effects of the parameter.
+  narrowings: IntMap[List[Tag]],
+  ## `self` passed as the capability of its handler.
+  self_caps: IntMap[Bool],
+  ## `with`s and layers → per item, the arguments of init in the order of its parameters.
+  with_args: IntMap[List[List[Option[Int]]]],
+  layer_args: IntMap[List[List[Option[Int]]]],
+)
+
+## A definition without a declared type: the type it has within the group, and its type parameters
+## (written, and invisible sets).
+pub type Pending(def: Int, ty: Ty, params: List[TyParam])
+
+## The set variables of the dependencies and the init E of a handler of the group.
+pub type PendingHandler(def: Int, uses: Int, fails: Int)
+
+pub type HandlerBody(
+  owner: Int,
+  ## The index of the operation in the handler.
+  index: Int,
+  body: Int,
+  ## The E of the declared operation.
+  fails: Row,
+  is_suspend: Bool,
+)
+
+## An init, or a release.
+pub type HandlerPart(owner: Int, body: Int, is_release: Bool)
+
+pub type LocalFnInfo(
+  labels: List[Option[String]],
+  body: Int,
+  ## The E and R of its type, which contain those of the body.
+  fails: Row,
+  uses: Row,
+  ## Whether its E is declared (`-> T` is written). Otherwise it is a set variable.
+  fails_declared: Bool,
+  fails_written: Bool,
+  uses_written: Bool,
+)
+
+## A reference from another definition of the group to one without a declared type but with type
+## parameters. The reference replaces the parameters, and the parts not known yet, with fresh
+## variables; it is checked against the final type once the group is inferred.
+pub type DeferredRef(def: Int, args: List[Ty], rows: List[Row], instance: Ty, span: Span)
+
+## Once solved, the set `inferred` of a definition of the group, with `args` and `rows` placed, is
+## contained in the set variable `instance` of a reference to it.
+pub type InstanceSet(inferred: Row, instance: Int, kind: SetKind, args: List[Ty], rows: List[Row])
+
+## The set variable `dst` receives the solution of `src` without `minus`: the tags that an `escape`
+## catches or a `with` provides, and the capabilities that end. A tag removes only the same tag, not a
+## capability of that effect. With `known_only`, quantified sets and skolems are left out too, for the
+## capability sets inside the parameters of a function type in the type of a captured value.
+pub type RowDiff(dst: Int, src: Int, minus: List[RowElem], known_only: Bool)
+
+## The type arguments that an item of a `with` or a layer gives a handler with type parameters.
+pub type ItemInst(
+  ## Variables of the group. Empty for an item that does not name such a handler.
+  args: List[Ty],
+  handler_def: Option[Int],
+  span: Option[Span],
+  ## Whether they are written or determined by the arguments of init. Only such an item takes part in
+  ## overriding another item of the same `with`.
+  determined: Bool,
+  owner: Int,
+  in_layer: Bool,
+  ## Whether a `for` made it.
+  of_for: Bool,
+  ## Whether E4107 has been reported for it.
+  reported: Bool,
+  ## The handler member that the item opens, once it is found.
+  member: Option[OpenedMember],
+)
+
+## A `with` whose initialization order is decided once the sets are solved.
+pub type PendingWith(
+  expr: Int,
+  body: Int,
+  entries: List[Entry],
+  deps: List[Row],
+  ## Labels declared `default` that it provides, with the index of the entry of their base.
+  defaults: List[(Tag, Int)],
+  initialized: List[Bool],
+)
+
+pub type Group(
+  pending: List[Pending],
+  handlers: List[PendingHandler],
+  ## The definitions inferred, newest first.
+  defs: List[Int],
+  ## Lambdas → the set variables of their E and R.
+  lambdas: IntMap[(Int, Int)],
+  ## Lambdas and operation bodies that receive unknown capability sets, which are removed from R at
+  ## their end.
+  rigid: IntMap[List[CapElem]],
+  local_fns: IntMap[LocalFnInfo],
+  ## Newest first.
+  bodies: List[HandlerBody],
+  parts: List[HandlerPart],
+  deferred: List[DeferredRef],
+  instances: List[InstanceSet],
+  diffs: List[RowDiff],
+)
+
+## What the items of the `with`s and layers of the group are.
+pub type Items(
+  insts: IntMap[List[ItemInst]],
+  ## The set variables that are set type arguments of a built-in handler at an item → the `with` and
+  ## the index of the item.
+  set_vars: IntMap[(Int, Int)],
+  ## `with`s → the items that open handler members, with the types of opening them.
+  members: IntMap[List[(Int, Ty.FnTy)]],
+  ## `with`s → per item, the capability sets it gives the parameters of the init it runs.
+  cap_rows: IntMap[List[List[Row]]],
+  ## Layers of the group → their items, and all layers inferred so far.
+  layer_insts: IntMap[List[ItemInst]],
+  layers: IntMap[LayerInst],
+  ## The providers of the `with`s whose items are known.
+  entries: IntMap[List[Entry]],
+)
+
+pub enum NumKind {
+  ## An integer type, for integer literals.
+  Integer
+  ## An integer type or Float, for arithmetic.
+  Numeric
+  ## Int, Int64 or Float, for unary minus.
+  Negate
+} derive Eq
+
+## `literal` is the text of an integer literal.
+pub type NumConstraint(ty: Ty, span: Span, kind: NumKind, literal: Option[String])
+
+pub enum CoverageSite {
+  MatchSite(scrutinee: Int, ty: Ty, arms: List[Arm])
+  ## A pattern of a binding, which must always match.
+  BindingSite(pat: Int, ty: Ty)
+  ## The arms of an `escape` by the error they catch, of which only redundant ones are reported.
+  EscapeSite(groups: List[(Ty, List[Arm])])
+}
+
+## A type that must satisfy a trait. `owner` is the definition with the reference, whose type
+## parameters `TyBound` stands for.
+pub type TraitObligation(ty: Ty, trait_def: Int, span: Span, owner: Int, float_ok: Bool)
+
+## The `Self` of a trait function that only the result type determines (E3307).
+pub type SelfObligation(ty: Ty, trait_def: Int, span: Span)
+
+## What requires a set to be Immediate or Pure: the bound of a type parameter, or a callback of an
+## external function (`form` when it is a pure fn).
+pub enum Required {
+  ByBound(param: String, callee: String)
+  ByCallback(callee: String, form: Option[PureForm])
+}
+
+## A set required to be Immediate or Pure, checked once the sets are solved.
+pub type SetObligation(
+  row: Row,
+  span: Span,
+  ## `RBound` in `row` is a type parameter of `owner`, or in an init, a set of the init's parameters.
+  owner: Int,
+  in_init: Bool,
+  required: Required,
+  ## Whether it also has to be Pure, which reports the sets alone.
+  also_pure: Bool,
+  ## For a callback: whether its parameter is `@borrowed`, and the External of the module that
+  ## declares the function, which may be in its R.
+  borrowed: Bool,
+  external_allowed: Option[Int],
+)
+
+## A postfix `!` whose operand's type was not known where it was inferred. `result` is the variable it
+## was given.
+pub type PendingDivert(expr: Int, operand: Int, result: Ty)
+
+## What is left to check once the types of the group are settled. Newest first.
+pub type Later(
+  numbers: List[NumConstraint],
+  coverage: List[CoverageSite],
+  diverts: List[PendingDivert],
+  ## Postfix `?`: the expression and its operand.
+  rejoins: List[(Int, Int)],
+  traits: List[TraitObligation],
+  ## The constraints of the type parameters of handlers at items, checked after the R of the group is
+  ## found: it may be what determines the type arguments.
+  item_traits: List[TraitObligation],
+  selves: List[SelfObligation],
+  immediate: List[SetObligation],
+  pures: List[SetObligation],
+  withs: List[PendingWith],
+)
+
+## An `escape`, for the errors that its arms catch without need (W3201): the inner expression, the arms
+## above the first `_` that catch an error, as pattern and error, and that `_`.
+pub type EscapeOf(inner: Int, caught: List[(Int, Int)], wildcard: Option[Int])
+
+## An init or a release whose R is not Immediate. It may suspend because of a call in it, or because of
+## one of the `with`s in it, which is known only once every handler is inferred.
+pub type WaitingPart(owner: Int, is_release: Bool, waits: Bool, withs: List[Int])
+
+## A body that must not suspend, with the `with`s in it. `report` gives the diagnostic for the item at a
+## span whose handler (by name) may suspend in its init, or its release.
+pub type NonSuspending(withs: List[Int], report: fn(Span, String, Bool) -> TyDiag)
+
+## What is found from the E and R of expressions.
+pub type Rows(
+  ## The E and the R of each expression, except the empty ones.
+  fails: IntMap[Row],
+  uses_: IntMap[Row],
+  escapes: List[EscapeOf],
+  ## `e?T?`: the operand, where T is written, and T.
+  named_rejoins: List[(Int, Span, Int)],
+  ## Set variables → where each capability first entered.
+  entered: IntMap[List[(CapId, Option[Span])]],
+  ## The capabilities reported as leaving (E4405), by name and where they were made; and the mismatches
+  ## of sets reported, by place and message.
+  leaks: List[(String, Option[Span])],
+  mismatches: List[(Option[Span], String)],
+  ## Set variables of tasks whose own effect has been reported as leaving.
+  leaked: List[Int],
+  ## Set variables that must be Immediate or Pure if they become type parameters.
+  immediate: IntMap[Bool],
+  pures: IntMap[Bool],
+  waiting: List[WaitingPart],
+  non_suspending: List[NonSuspending],
+  ## The `use E` for which a bound item would send other uses of E elsewhere.
+  redirects: List[Span],
+)
+
+pub type Body(here: Here, typed: Typed, group: Group, items: Items, later: Later, rows: Rows)
+
+const NOWHERE = Here(-1, BuiltinPrelude, [], [], None, [], None, [], -1, [])
+
+const NO_TYPED = Typed(
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+)
+const NO_GROUP = Group(
+  [],
+  [],
+  [],
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  [],
+  [],
+  [],
+  [],
+  [],
+)
+const NO_ITEMS = Items(
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+)
+const NO_LATER = Later([], [], [], [], [], [], [], [], [], [])
+const NO_ROWS = Rows(
+  IntMap.empty(),
+  IntMap.empty(),
+  [],
+  [],
+  IntMap.empty(),
+  [],
+  [],
+  [],
+  IntMap.empty(),
+  IntMap.empty(),
+  [],
+  [],
+  [],
+)
+const NO_BODY = Body(NOWHERE, NO_TYPED, NO_GROUP, NO_ITEMS, NO_LATER, NO_ROWS)
+
+pub fn new_body(layers: IntMap[LayerInst]) -> Body {
+  Body(items: Items(layers:, ..NO_ITEMS), ..NO_BODY)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Reading and changing the state
+
+pub fn body() -> Body uses { State[Body] } {
+  state <- State[Body]
+  state.get()
+}
+
+## Changes the state. A part to change is taken out of what holds it first (`..` keeps a reference to each
+## field, so a table in a field would be copied for every change): nothing else holds it then, and its
+## tables are changed in place.
+fn upd(f: fn(Body) -> Body) -> () uses { State[Body] } {
+  state <- State[Body]
+  b = state.get()
+  state.set(NO_BODY)
+  state.set(f(b))
+}
+
+pub fn here() -> Here uses { State[Body] } {
+  body().here
+}
+
+pub fn upd_here(f: fn(Here) -> Here) -> () uses { State[Body] } {
+  upd(|b| Body(here: f(b.here), ..b))
+}
+
+pub fn typed() -> Typed uses { State[Body] } {
+  body().typed
+}
+
+pub fn upd_typed(f: fn(Typed) -> Typed) -> () uses { State[Body] } {
+  upd(|b| {
+    part = b.typed
+    rest = Body(typed: NO_TYPED, ..b)
+    Body(typed: f(part), ..rest)
+  })
+}
+
+pub fn group() -> Group uses { State[Body] } {
+  body().group
+}
+
+pub fn upd_group(f: fn(Group) -> Group) -> () uses { State[Body] } {
+  upd(|b| {
+    part = b.group
+    rest = Body(group: NO_GROUP, ..b)
+    Body(group: f(part), ..rest)
+  })
+}
+
+pub fn items() -> Items uses { State[Body] } {
+  body().items
+}
+
+pub fn upd_items(f: fn(Items) -> Items) -> () uses { State[Body] } {
+  upd(|b| {
+    part = b.items
+    rest = Body(items: NO_ITEMS, ..b)
+    Body(items: f(part), ..rest)
+  })
+}
+
+pub fn later() -> Later uses { State[Body] } {
+  body().later
+}
+
+pub fn upd_later(f: fn(Later) -> Later) -> () uses { State[Body] } {
+  upd(|b| {
+    part = b.later
+    rest = Body(later: NO_LATER, ..b)
+    Body(later: f(part), ..rest)
+  })
+}
+
+pub fn rows() -> Rows uses { State[Body] } {
+  body().rows
+}
+
+pub fn upd_rows(f: fn(Rows) -> Rows) -> () uses { State[Body] } {
+  upd(|b| {
+    part = b.rows
+    rest = Body(rows: NO_ROWS, ..b)
+    Body(rows: f(part), ..rest)
+  })
+}
+
+pub fn record(expr: Int, ty: Ty) -> () uses { State[Body] } {
+  upd_typed(|t| {
+    exprs = t.exprs
+    rest = Typed(exprs: IntMap.empty(), ..t)
+    Typed(exprs: exprs.insert(expr, ty), ..rest)
+  })
+}
+
+## The type found for an expression. Broken for one that was not inferred.
+pub fn type_of(expr: Int) -> Ty uses { State[Body] } {
+  typed().exprs.get(expr).or(TyError)
+}
+
+## Also records which definition and which binder the local belongs to.
+pub fn set_local(local: Int, ty: Ty) -> () uses { State[Body] } {
+  at = here()
+  upd_typed(|t| {
+    (locals, owners, binders) = (t.locals, t.owners, t.binders)
+    rest = Typed(locals: IntMap.empty(), owners: IntMap.empty(), binders: IntMap.empty(), ..t)
+    Typed(
+      locals: locals.insert(local, ty),
+      owners: owners.insert(local, at.def),
+      binders: binders.insert(local, at.binders.head().or(-1)),
+      ..rest,
+    )
+  })
+}
+
+## Records a reference to a local: the binders inside the one that the local is bound in capture it.
+pub fn refer_local(local: Int) -> () uses { State[Body] } {
+  binders = here().binders
+  if !binders.is_empty() {
+    t = typed()
+    # Every binder, for a local bound outside all of them.
+    outside = binders.find_index(|b| Some(b) == t.binders.get(local)).map(|i| binders.take(i)).or(
+      binders,
+    )
+    upd_typed(
+      |_| Typed(
+        captured: outside.fold(t.captured, |m, b| {
+          known = m.get(b).or([])
+          if known.any(|l| l == local) { m } else { m.insert(b, [local, ..known]) }
+        }),
+        ..t,
+      ),
+    )
+  }
+}
+
+## Runs `f` with `Here` changed by `inside`, and puts back what was there before.
+pub fn with_here[A, E, R](inside: fn(Here) -> Here, f: fn() -> A fails E uses { R }) -> A
+  fails E
+  uses { State[Body], R } {
+  before = here()
+  upd_here(inside)
+  out = f()
+  upd_here(|_| before)
+  out
+}
+
+pub fn span_of(g: Env, expr: Int) -> Span {
+  expr_of(g.x, expr).span
+}
+
+# ---------------------------------------------------------------------------------------------
+# Definitions of the group
+
+## The type a definition without a declared type has within the group.
+pub fn pending_of(def: Int) -> Option[Pending] uses { State[Body] } {
+  group().pending.find(|p| p.def == def)
+}
+
+## The declared type, or the type within the group.
+pub fn def_ty(g: Env, def: Int) -> Option[Ty] uses { State[Body] } {
+  sig_of(g.sigs, def) match {
+    Some(sig) -> Some(sig.scheme.ty)
+    None      -> pending_of(def).map(|p| p.ty)
+  }
+}
+
+## The type parameters of a definition, which `TyBound` in its types refers to. For a handler, those
+## of its declaration (of the outer handler for an inner one).
+pub fn def_params(g: Env, def: Int) -> List[TyParam] uses { State[Body] } {
+  if kind_of(g.x, def) == HandlerKind {
+    con_id(g.x, def).map(|id| con_data(g.x, id).params).or([])
+  } else {
+    sig_of(g.sigs, def) match {
+      Some(sig) -> sig.scheme.params
+      None      -> pending_of(def).map(|p| p.params).or([])
+    }
+  }
+}
+
+## Whether the definition being inferred is a handler.
+pub fn in_handler(g: Env) -> Bool uses { State[Body] } {
+  kind_of(g.x, here().def) == HandlerKind
+}
+
+## The dependencies of a handler: known for an earlier group, a set variable within this one. Empty
+## for a handler that is not inferred.
+pub fn handler_deps(g: Env, handler_def: Int) -> Row uses { State[Body] } {
+  g.handler_uses.get(handler_def) match {
+    Some(row) -> row
+    None -> group().handlers.find(|h| h.def == handler_def).map(|h| var_row(h.uses)).or(EMPTY_ROW)
+  }
+}
+
+## The E of a handler's init, which goes into the E of a `with`.
+pub fn init_fails(g: Env, handler_def: Int) -> Row uses { State[Body] } {
+  g.handler_fails.get(handler_def) match {
+    Some(row) -> row
+    None -> group().handlers.find(|h| h.def == handler_def).map(|h| var_row(h.fails)).or(EMPTY_ROW)
+  }
+}
+
+## The parameters and body of a function: a top-level fn, a trait's function or an impl's. `sig` is
+## the declaration the type comes from, None for the Prelude's traits.
+pub type FnParts(params: List[Param], body: Option[Int], sig: Option[FnSig])
+
+pub fn fn_parts(x: Facts, def: Int) -> Option[FnParts] {
+  item_of(x, def) match {
+    Some(IFn(f))      -> Some(FnParts(f.sig.params, f.body, Some(f.sig)))
+    Some(ITraitFn(f)) -> Some(FnParts(f.sig.params, f.body, Some(f.sig)))
+    Some(_)           -> None
+    None -> impl_fn(x, def).map(|(_, f)| {
+      sig = f.trait_fn match {
+        ResDef(t) -> item_of(x, t) match {
+          Some(ITraitFn(item)) -> Some(item.sig)
+          _                    -> None
+        }
+        _ -> None
+      }
+      FnParts(f.params, f.body, sig)
+    })
+  }
+}
+
+## The impl and the function of it that `def` is.
+pub fn impl_fn(x: Facts, def: Int) -> Option[(Int, ImplFn)] {
+  def_of(x, def).parent.and_then(|owner| {
+    item_of(x, owner) match {
+      Some(IImpl(i)) -> i.fns.find(|f| f.def == def).map(|f| (owner, f))
+      _              -> None
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# The items of a `with`
+
+## What is known of the items of the `with` expression `site`. The type arguments are read without
+## following unification: those that are determined are already the types they resolve to, so that
+## whether an item overrides another compares them as types.
+pub fn insts_of(site: Int) -> Insts uses { State[Body] } {
+  at = items()
+  insts = at.insts.get(site).or([])
+  Insts(insts.map(|i| i.args), insts.map(|i| i.member), at.cap_rows.get(site).or([]), at.layers)
+}
+
+## The providers of the `with` expression `site`, whose items have been inferred.
+pub fn entries_of(g: Env, site: Int) -> List[Entry] uses { State[Body] } {
+  items().entries.get(site) match {
+    Some(found) -> found
+    None -> {
+      found = expr_of(g.x, site).kind match {
+        EWith(listed, _) -> with_entries(g.x, g.sigs, listed, insts_of(site))
+        _                -> []
+      }
+      upd_items(|i| Items(entries: i.entries.insert(site, found), ..i))
+      found
+    }
+  }
+}
+
+## Forgets the providers found so far. A layer of the same group may have been inferred since.
+pub fn forget_entries() -> () uses { State[Body] } {
+  upd_items(|i| Items(entries: IntMap.empty(), ..i))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Types
+
+## E3001 or E3002 for a failed unification.
+pub fn mismatch(x: Facts, span: Span, e: TypeError) -> TyDiag {
+  shown = |ty: Ty| "`#{show(x, [], ty)}`"
+  e.kind match {
+    Mismatch(expected, actual) -> {
+      found = problem(
+        Some(span),
+        "E3001",
+        "type mismatch: expected #{shown(e.expected)}, found #{shown(e.actual)}",
+      )
+      if expected == e.expected && actual == e.actual {
+        found
+      } else {
+        with_note(found, "the mismatch is between #{shown(expected)} and #{shown(actual)}")
+      }
+    }
+    InfiniteType(v, ty) -> with_note(
+      problem(Some(span), "E3002", "infinite type: #{shown(TyVar(v))} occurs in #{shown(ty)}"),
+      "expected #{shown(e.expected)}, found #{shown(e.actual)}",
+    )
+  }
+}
+
+fn at_span(g: Env, span: Span, f: fn() -> Option[TypeError] uses { State[Infer] }) -> Bool
+  uses { State[Body], State[Infer], State[Findings] } {
+  Infer.set_site(Some(span), Some(here().def))
+  failed = f()
+  Infer.set_site(None, Some(here().def))
+  failed match {
+    Some(e) -> {
+      report(mismatch(g.x, span, e))
+      False
+    }
+    None -> True
+  }
+}
+
+## Places `actual` where `expected` is expected; reports a mismatch at `span`.
+pub fn coerce_at(g: Env, span: Span, expected: Ty, actual: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  _ = at_span(g, span, || Infer.coerce(expected, actual))
+}
+
+## Places a written parameter type against the expected one, in the contravariant direction.
+pub fn contra_at(g: Env, span: Span, expected: Ty, actual: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  _ = at_span(g, span, || Infer.unify_contra(expected, actual))
+}
+
+## Checks that a type written on a parameter of a function of an impl or a handler is the one that the
+## declaration gives. It is not a value: `Never` is no special case, and sets are equal both ways.
+pub fn written_at(g: Env, span: Span, declared: Ty, written: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  _ = at_span(g, span, || Infer.unify_exact(declared, written))
+}
+
+## The common type of two branches; `a` after a mismatch.
+pub fn join_at(g: Env, span: Span, a: Ty, b: Ty) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  Infer.set_site(Some(span), Some(here().def))
+  (joined, failed) = Infer.join(a, b)
+  Infer.set_site(None, Some(here().def))
+  failed match {
+    Some(e) -> {
+      report(mismatch(g.x, span, e))
+      a
+    }
+    None -> joined
+  }
+}
+
+## The context of the types written in the body being inferred.
+pub fn written_here(omitted: Tylower.Omitted) -> Reading uses { State[Body] } {
+  at = here()
+  Reading(self_ty: at.self_ty, ..reading(at.type_params, at.kinds, omitted, True))
+}
+
+## A type annotation inside a body. Omitted `fails` and `uses` are inferred.
+pub fn lower_type(g: Env, ty: Int) -> Ty uses { State[Body], State[Infer], State[Findings] } {
+  read(g.x, written_here(OmitFresh), ty)
+}
+
+pub fn fresh_row() -> Row uses { State[Infer] } {
+  var_row(Infer.new_row_var())
+}
+
+## Reports at a name, and gives the broken type.
+pub fn broken(name: Label, code: String, message: String) -> Ty uses { State[Findings] } {
+  report(problem(Some(name.span), code, message))
+  TyError
+}
+
+pub fn broken_with(name: Label, code: String, message: String, help: String) -> Ty
+  uses { State[Findings] } {
+  report(with_help(problem(Some(name.span), code, message), help))
+  TyError
+}
+
+## The effects of a capability type as named in a diagnostic: `Query + Execute`.
+pub fn effects_name(x: Facts, tags: List[Tag]) -> String {
+  String.join(tags.map(|t| name_of(x, t.def)), " + ")
+}

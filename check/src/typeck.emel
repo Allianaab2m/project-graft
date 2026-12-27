@@ -1,282 +1,295 @@
-## Type checking of a resolved program. Follows `check.rs` of the reference type checker: builds
-## the table of named types, collects the declared signatures and the impls, then infers the
-## bodies group by group, callees first.
+## Type checking of a resolved program. Follows `check.rs` of the reference type checker: collects the declared
+## types, the traits and the impls, then infers the bodies group by group, callees first.
+import IntMap
+import IntMap.{IntMap}
+import Std.Bytes.{Bytes}
+import Std.Map
 import Std.Map.{Map}
+import Std.State
 import Std.State.{State}
-import Hir.{Program}
-import Body
-import Body.{BodyTypes, empty_body_types, merge_body_types}
-import Bodystate.{HandlerFacts, Closed, ClosedMain, ClosedExport, Fibers}
-import Cycles
-import Groups
-import Layer
-import Capture
-import Export
-import Signature.{Signatures, insert_sig}
-import Traits
-import Tylower.{TyDiag, TyLower, TyTable, con_def, def_of, new_lower, new_table}
-import Hir.{SourceModule, FnKind, IFn, IEffect, IOp, TFn, TPath, ResDef}
-import Ty.{TyFn, TyPrim, TyNever, TyError, TyBound, TyVar, TyNamed}
-
-## The diagnostics of type checking, sorted by module and start position (stable), as the
-## reference reports them. Those without a location come first.
-## `entry` is the entry module, if there is one; with `library_only`, it has no `main`.
-pub fn check(given: Program, entry_module: Option[Int], library_only: Bool) -> List[TyDiag] {
-  check_program(given, entry_module, library_only).diags
+import Syntax.Source.{slice}
+import Body.{declare, infer_def}
+import BodyState.{
+  EffectContext,
+  Env,
+  InExport,
+  InMain,
+  InTest,
+  Known,
+  NonSuspending,
+  Typed,
+  WaitingPart,
+  known_of,
+  new_body,
 }
+import Builtin.{Builtins, builtins_of}
+import Cycles
+import Export
+import Export.{EntryExport, adapter_hosts}
+import Facts.{Facts, Findings, NO_FINDINGS, TyDiag, con_id, def_of, facts_of, name_of}
+import Finish.{GroupTypes, finish}
+import Groups.{groups, is_left}
+import Hir.{FnKind, IError, IFn, Program, Span}
+import Infer.{new_infer}
+import Layer.{LayerInfo, LayerInst, WithInfo, check_layers}
+import Program.{
+  check_host_use,
+  check_main,
+  check_public_absence,
+  check_unused_type_params,
+  check_waiting,
+}
+import Signature
+import Signature.{Signatures, insert_sig, sig_of}
+import Traits
+import Traits.{Traits, unused_derives}
+import Ty.{Row, Ty}
+import Tylower.{with_table}
 
-## Everything type checking learns, for lowering: the program with the fns `@entry` makes, the
-## table of named types, the signatures, the traits and impls, the bodies' types, the
-## dependencies and init E of handlers, the fns `@entry` makes, and the diagnostics.
-pub type Checked(
-  program: Program,
-  table: TyTable,
-  sigs: Signatures,
-  traits: Traits.Traits,
-  types: BodyTypes,
-  facts: HandlerFacts,
-  entry_exports: List[Export.EntryExport],
-  diags: List[TyDiag],
+## What type checking finds about the bodies, as lowering needs it. Types and sets have their variables
+## replaced; in the body of a definition without a declared type, a variable left is a type parameter
+## (`generalized_rows`, `generalized_tys`).
+pub type Types(
+  typed: Typed,
+  ## The E and the R of each expression.
+  fails: IntMap[Row],
+  uses_: IntMap[Row],
+  generalized_rows: IntMap[List[(Int, Int)]],
+  generalized_tys: IntMap[List[(Int, Int)]],
+  ## Handlers → requires(H), and the E of the init.
+  handler_uses: IntMap[Row],
+  handler_fails: IntMap[Row],
+  ## `with`s → the providers in initialization order, and per item the type arguments of its handler.
+  withs: IntMap[WithInfo],
+  with_ty_args: IntMap[List[List[Ty]]],
+  layers: IntMap[LayerInst],
 )
 
-pub fn check_program(given: Program, entry_module: Option[Int], library_only: Bool) -> Checked {
-  (program, made, entry_diags) = Export.add_entry_exports(given, entry_module)
-  entry = if library_only { None } else { entry_module }
-  table = new_table(program)
-  (declared, sig_diags) = Signature.collect(program, table)
-  (traits, sigs, trait_diags, collect_used) = Traits.collect(program, table, declared)
-  groups = Groups.groups(program, sigs)
-  closed = closed_defs(program, entry, made)
-  fibers = fibers_of(program)
-  (inferred, lowered) = State.run(new_lower(program, table, []), || {
-    groups.fold(
-      (
-        sigs,
-        collect_used.fold(Map.empty(), |m, k| m.insert(k, True)),
-        HandlerFacts(Map.empty(), Map.empty()),
-        Map.empty(),
-        [],
-        empty_body_types(),
-      ),
-      |(known, used, facts, summaries, captures, all_types), group| {
-        (inferred, group_used, next_facts, types) = Body.infer_group(
-          program,
-          table,
-          traits,
-          known,
-          facts,
-          closed,
-          fibers,
-          group,
-        )
-        next = inferred.fold(known, |acc, (def, sig)| insert_sig(acc, def, sig))
-        input = Capture.CaptureInput(
-          program,
-          table,
-          next,
-          fibers,
-          types.exprs,
-          types.locals,
-          types.calls,
-          types.ops,
-          types.methods,
-        )
-        (next_summaries, escapes) = Capture.check_group(input, summaries, group)
-        (
-          next,
-          group_used.fold(used, |m, k, v| m.insert(k, v)),
-          next_facts,
-          next_summaries,
-          captures.append(escapes),
-          merge_body_types(all_types, types),
-        )
-      },
-    )
-  })
-  (final_sigs, used, facts, _, captures, all_types) = inferred
-  diags = sig_diags.append(trait_diags).append(Cycles.check(program)).append(
-    lowered.diags.reverse(),
-  ).append(Traits.unused_derives(program, traits, used)).append(
-    main_value(program, table, final_sigs, entry),
-  ).append(Layer.check_layers(program, sigs, facts.uses)).append(captures)
-  main = entry_main(program, entry).and_then(|d| if is_test(program, d) { None } else { Some(d) })
-  checked = Export.check(program, table, final_sigs, entry, main, made, diags).append(entry_diags)
-  sorted = checked.sort_by(|a, b| Ord.compare(position(a), position(b)))
-  Checked(program, table, final_sigs, traits, all_types, facts, made, sorted)
-}
+## What inferring the bodies left for later (`is_left`) needs.
+type Rest(env: Env, error_tags: IntMap[Int])
 
-fn position(d: TyDiag) -> (Int, Int, Int) {
-  d.span match {
-    Some(s) -> (1, s.module, s.start)
-    None    -> (0, 0, 0)
-  }
-}
-
-## W0304: the entry's `main` returns a type other than `()`, `ExitCode` of `Std.Process` and Never,
-## whose value would be discarded. Reported at the written return type, or at `main`.
-fn main_value(
-  program: Program,
-  table: TyTable,
+## Everything type checking learns.
+pub type Checked(
+  ## With the table of named types and the fns `@entry` makes.
+  facts: Facts,
   sigs: Signatures,
+  traits: Traits,
+  types: Types,
+  ## The parts of handlers that may suspend, by the handler and whether the part is its release.
+  waiting: Map[(Int, Bool), Bool],
+  layer_infos: IntMap[LayerInfo],
+  entry_exports: List[EntryExport],
+  main: Option[Int],
+  ## The `use E` whose help must not suggest a bound item.
+  redirects: List[Span],
+  diags: List[TyDiag],
+  rest: Rest,
+)
+
+type Progress(
+  sigs: Signatures,
+  types: Types,
+  redirects: List[Span],
+  waiting: List[WaitingPart],
+  non_suspending: List[NonSuspending],
+)
+
+const NO_TYPES = Types(
+  Typed(
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+  ),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+)
+
+## `entry` is the entry module, if there is one; with `library_only` it has no `main`. `tests` are the test
+## functions, and `sources` the text of each module.
+pub fn check(
+  given: Program,
   entry: Option[Int],
-) -> List[TyDiag] {
-  main = entry.and_then(|m| program.modules.get(m)).and_then(|items| {
-    items.items.find(|d| def_of(program, d).name == "main" && def_of(program, d).kind == FnKind)
-  })
-  main.and_then(|def| {
-    Signature.get(sigs, def).map(|s| s.scheme.ty).and_then(|ty| {
-      ty match {
-        TyFn(f) -> {
-          ignored = f.ret match {
-            TyPrim(Ty.PUnit) -> True
-            TyNever          -> True
-            TyError          -> True
-            TyBound(_)       -> True
-            TyVar(_)         -> True
-            r                -> is_exit_code(program, table, r)
-          }
-          if ignored {
-            None
-          } else {
-            written = program.items.get(def) match {
-              Some(IFn(item)) -> item.sig.ret.and_then(|t| program.types.get(t)).and_then(
-                |r| r.span,
-              )
-              _ -> None
-            }
-            span = written match {
-              Some(s) -> Some(s)
-              None    -> def_of(program, def).span
-            }
-            Some(TyDiag(span, "W0304", "the value `main` returns is discarded", True))
-          }
-        }
-        _ -> None
+  library_only: Bool,
+  tests: List[Int],
+  sources: IntMap[Bytes],
+) -> Checked {
+  text = |at: Span| sources.get(at.module).map(|src| slice(src, at.start, at.end)).or("")
+  (checked, found) = State.run(NO_FINDINGS, || {
+    (program, made) = Export.add_entry_exports(given, entry)
+    x = with_table(facts_of(program))
+    launched = if library_only { None } else { entry }
+    # A `@test fn main` is a test, not the entry's main.
+    main = entry_main(x, launched).and_then(
+      |def| if tests.any(|t| t == def) { None } else { Some(def) },
+    )
+    declared = Signature.collect(x)
+    (traits, sigs) = Traits.collect(x, declared)
+    Cycles.check(x)
+    check_host_use(x)
+    closed = closed_defs(x, main, tests, made)
+    known = known_of(x)
+    builtins = builtins_of(x)
+    error_tags = x.program.items.fold(IntMap.empty(), |m, def, item| {
+      (item, con_id(x, def)) match {
+        (IError(_), Some(con)) -> m.insert(con, def)
+        _                      -> m
       }
     })
-  }).map(|d| [d]).or([])
+    start = Progress(sigs, NO_TYPES, [], [], [])
+    env = |p: Progress| Env(
+      x,
+      known,
+      p.sigs,
+      traits,
+      builtins,
+      closed,
+      p.types.handler_uses,
+      p.types.handler_fails,
+      text,
+    )
+    last = groups(x, sigs).fold(start, |p, group| {
+      add_group(p, infer_group(env(p), group, error_tags, p.types.layers))
+    })
+    t = last.types
+    waiting = check_waiting(x, last.sigs, t.withs, last.waiting, last.non_suspending)
+    Export.check(x, last.sigs, launched, main, made)
+    unused_derives(x, traits)
+    check_main(x, last.sigs, main)
+    check_unused_type_params(x, last.sigs)
+    check_public_absence(x, last.sigs)
+    infos = check_layers(x, last.sigs, t.handler_uses, t.handler_fails, t.layers)
+    rest = Rest(env(last), error_tags)
+    Checked(x, last.sigs, traits, t, waiting, infos, made, main, last.redirects, [], rest)
+  })
+  Checked(diags: found.diags.reverse(), ..checked)
 }
 
-## Whether `ty` is `ExitCode` of the bundled `Std.Process`.
-fn is_exit_code(program: Program, table: TyTable, ty: Ty.Ty) -> Bool {
-  ty match {
-    TyNamed(con, args) -> {
-      data = def_of(program, con_def(table, con))
-      std_process = data.module match {
-        SourceModule(m) -> program.modules.get(m).map(|items| items.name == ["Std", "Process"]).or(
-          False,
-        )
-        _ -> False
-      }
-      args.is_empty() && data.name == "ExitCode" && std_process
-    }
-    _ -> False
+## `types`, with what inferring the body of `def` finds if it was left for later.
+pub fn with_body(c: Checked, types: Types, def: Int) -> Types {
+  if is_left(c.facts, c.sigs, def) {
+    (new, _) = State.run(NO_FINDINGS, || {
+      infer_group(c.rest.env, [def], c.rest.error_tags, types.layers)
+    })
+    add_group(Progress(c.sigs, types, [], [], []), new).types
+  } else {
+    types
   }
 }
 
-## The definitions whose R must be empty apart from the host effects the entry provides: the
-## entry's `main` and the tests (spec 8.3, 13.3), and `@export` fns and the fns `@entry` makes
-## (`[ext.export]`).
+fn infer_group(
+  g: Env,
+  group: List[Int],
+  error_tags: IntMap[Int],
+  layers: IntMap[LayerInst],
+) -> GroupTypes uses { State[Findings] } {
+  ((out, _), _) = State.run(new_infer(error_tags), || {
+    State.run(new_body(layers), || {
+      group.filter(|def| sig_of(g.sigs, def).is_none()).each(|def| declare(g, def))
+      group.each(|def| infer_def(g, def))
+      finish(g)
+    })
+  })
+  out
+}
+
+fn entry_main(x: Facts, entry: Option[Int]) -> Option[Int] {
+  entry.and_then(|m| x.program.modules.get(m)).and_then(
+    |m| m.items.find(|d| name_of(x, d) == "main" && def_of(x, d).kind == FnKind),
+  )
+}
+
+## The definitions whose R must be empty apart from what the launch provides: `main`, the test functions,
+## the `@export` fns, and the fns made by `@entry`, given what their adapters declare.
 fn closed_defs(
-  program: Program,
-  entry: Option[Int],
-  made: List[Export.EntryExport],
-) -> Map[Int, Closed] {
-  fns = program.items.fold([], |acc, def, item| {
+  x: Facts,
+  main: Option[Int],
+  tests: List[Int],
+  made: List[EntryExport],
+) -> IntMap[EffectContext] {
+  none: IntMap[EffectContext] = IntMap.empty()
+  with_main = main.map(|def| none.insert(def, InMain)).or(none)
+  with_tests = tests.fold(with_main, |m, def| m.insert(def, InTest(name_of(x, def))))
+  hosts = |def: Int| adapter_hosts(x, def).map(|d| name_of(x, d))
+  exports = x.program.items.fold(with_tests, |m, def, item| {
     item match {
-      IFn(f) -> acc.append([(def, f)])
-      _      -> acc
+      IFn(f) where !f.exports.is_empty() && f.body.is_some() -> m.insert(
+        def,
+        InExport(name_of(x, def), hosts(def)),
+      )
+      _ -> m
     }
   })
-  tests = fns.filter(|(def, _)| is_test(program, def)).map(|(def, _)| def)
-  exports = fns.filter(|(_, f)| !f.exports.is_empty() && f.body.is_some()).fold(
-    Map.empty(),
-    |m, (def, _)| m.insert(def, ClosedExport(Export.adapter_hosts(program, def))),
+  made.fold(exports, |m, e| m.insert(e.def, InExport(name_of(x, e.entry_fn), hosts(e.adapter))))
+}
+
+fn add_all[A](into: IntMap[A], entries: List[(Int, A)]) -> IntMap[A] {
+  entries.fold(into, |m, (k, v)| m.insert(k, v))
+}
+
+fn add_group(p: Progress, new: GroupTypes) -> Progress {
+  t = p.types
+  a = t.typed
+  b = new.typed
+  typed = Typed(
+    IntMap.union(a.exprs, b.exprs),
+    IntMap.union(a.pats, b.pats),
+    IntMap.union(a.locals, b.locals),
+    IntMap.union(a.owners, b.owners),
+    IntMap.union(a.binders, b.binders),
+    IntMap.union(a.captured, b.captured),
+    IntMap.union(a.fields, b.fields),
+    IntMap.union(a.calls, b.calls),
+    IntMap.union(a.type_args, b.type_args),
+    IntMap.union(a.type_rows, b.type_rows),
+    IntMap.union(a.pat_fields, b.pat_fields),
+    IntMap.union(a.ops, b.ops),
+    IntMap.union(a.opens, b.opens),
+    IntMap.union(a.open_withs, b.open_withs),
+    IntMap.union(a.methods, b.methods),
+    IntMap.union(a.narrowings, b.narrowings),
+    IntMap.union(a.self_caps, b.self_caps),
+    IntMap.union(a.with_args, b.with_args),
+    IntMap.union(a.layer_args, b.layer_args),
   )
-  entries = made.fold(
-    exports,
-    |m, e| m.insert(e.def, ClosedExport(Export.adapter_hosts(program, e.adapter))),
+  Progress(
+    new.inferred.fold(p.sigs, |sigs, (def, sig)| insert_sig(sigs, def, sig)),
+    Types(
+      typed,
+      IntMap.union(t.fails, new.fails),
+      IntMap.union(t.uses_, new.uses_),
+      add_all(t.generalized_rows, new.generalized_rows),
+      add_all(t.generalized_tys, new.generalized_tys),
+      add_all(t.handler_uses, new.handler_uses),
+      add_all(t.handler_fails, new.handler_fails),
+      add_all(t.withs, new.withs),
+      IntMap.union(t.with_ty_args, new.with_ty_args),
+      IntMap.union(t.layers, new.layers),
+    ),
+    p.redirects.append(new.redirects),
+    p.waiting.append(new.waiting),
+    p.non_suspending.append(new.non_suspending),
   )
-  with_tests = tests.fold(entries, |m, def| m.insert(def, ClosedMain))
-  entry_main(program, entry).and_then(|d| if tests.any(|t| t == d) { None } else { Some(d) }).map(
-    |d| with_tests.insert(d, ClosedMain),
-  ).or(with_tests)
-}
-
-## Whether `def` is a test of the project (not of the bundled modules).
-fn is_test(program: Program, def: Int) -> Bool {
-  in_project = def_of(program, def).module match {
-    SourceModule(m) -> program.modules.get(m).map(|items| !items.is_core).or(False)
-    _               -> False
-  }
-  test = program.items.get(def) match {
-    Some(IFn(f)) -> f.is_test
-    _            -> False
-  }
-  test && in_project
-}
-
-fn entry_main(program: Program, entry: Option[Int]) -> Option[Int] {
-  entry.and_then(|m| program.modules.get(m)).and_then(|items| {
-    items.items.find(|d| def_of(program, d).name == "main" && def_of(program, d).kind == FnKind)
-  })
-}
-
-## The built-in effects' scope functions and handle types (`fiber.rs`). A built-in effect is an
-## `@intrinsic effect`; its provider is the `@intrinsic` fn of the same module whose parameter's
-## function type names the effect in `uses`. The named types its operations return are handles.
-fn fibers_of(program: Program) -> Fibers {
-  effects = program.items.fold([], |acc, def, item| {
-    item match {
-      IEffect(e) if e.is_intrinsic -> acc.append([(def, e)])
-      _                            -> acc
-    }
-  })
-  handles = effects.fold([], |acc, (_, e)| {
-    e.ops.fold(acc, |a, op| {
-      ret = program.items.get(op) match {
-        Some(IOp(o)) -> o.sig.ret.and_then(|r| program.types.get(r)).map(|r| r.kind)
-        _            -> None
-      }
-      ret match {
-        Some(TPath(ResDef(t), _)) if def_of(program, t).kind == Hir.TypeKind
-          && !a.any(|x| x == t) -> a.append([t])
-        _ -> a
-      }
-    })
-  })
-  effect_defs = effects.map(|(d, _)| d)
-  names_effect = |ty: Int| {
-    program.types.get(ty).map(|r| r.kind) match {
-      Some(TFn(_, _, _, Some(set))) -> set.items.fold(None, |found, u| {
-        (found, u.res) match {
-          (Some(_), _)                                     -> found
-          (None, ResDef(d)) if effect_defs.any(|e| e == d) -> Some(d)
-          _                                                -> None
-        }
-      })
-      _ -> None
-    }
-  }
-  provides = program.items.fold(Map.empty(), |acc, def, item| {
-    item match {
-      IFn(f) if f.is_intrinsic -> {
-        module = def_of(program, def).module
-        same = effect_defs.any(|e| def_of(program, e).module == module)
-        provided = f.sig.params.filter_map(|p| p.ty).fold(None, |found, t| {
-          found match {
-            Some(_) -> found
-            None    -> names_effect(t)
-          }
-        })
-        provided match {
-          Some(eff) if same -> acc.insert(def, eff)
-          _                 -> acc
-        }
-      }
-      _ -> acc
-    }
-  })
-  scope_fns = provides.fold([], |acc, def, _| acc.append([def]))
-  Fibers(scope_fns, handles, provides)
 }

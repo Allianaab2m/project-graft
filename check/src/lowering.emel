@@ -1,0 +1,3415 @@
+## The third phase of name resolution: the contents of a declaration become HIR, in which every
+## name points to its definition. Follows `resolve/lower.rs` and the modules under it of the
+## reference implementation (emela-resolve), which call each other; modules cannot, so they are all
+## here.
+import IntMap
+import IntMap.{IntMap}
+import Std.Bytes
+import Std.Bytes.{Bytes}
+import Std.State.{State}
+import Syntax.Cst.{
+  Node,
+  NodeElement,
+  TokenElement,
+  parent,
+  src,
+  text,
+  token_text,
+  children,
+  children_with_tokens,
+  child_tokens,
+  child_kind,
+  has_child,
+  has_children,
+  tokens,
+  first_significant_token,
+  child_token,
+  has_token,
+}
+import Syntax.Source.{slice}
+import Syntax.Token.{Kind, Token, is_trivia}
+import Syntax.Tree
+import Syntax.Tree.{NodeKind}
+import Syntax.Validation.{delegation}
+import Collect.{
+  Pending,
+  children_of,
+  body_items,
+  body_item,
+  item_block,
+  declares_only,
+  decl_name,
+  check_intrinsic,
+}
+import Hir
+import Hir.{
+  Span,
+  SourceModule,
+  BuiltinPrelude,
+  DefKind,
+  TypeKind,
+  EnumKind,
+  CtorKind,
+  ErrorKind,
+  ConstKind,
+  EffectKind,
+  MemberKind,
+  HandlerKind,
+  LayerKind,
+  TraitKind,
+  ImplFnKind,
+  TypeParamKind,
+  BuiltinTypeKind,
+  describe,
+  LocalKind,
+  ParamLocal,
+  SelfLocal,
+  LambdaParamLocal,
+  PatParamLocal,
+  BindingLocal,
+  LocalFnLocal,
+  ArmBindingLocal,
+  ForSourceLocal,
+  LoopLocal,
+  EffectAliasLocal,
+  LocalData,
+  Res,
+  ResDef,
+  ResLocal,
+  ResErr,
+  Label,
+  TypeRef,
+  TPath,
+  TSelf,
+  TUnit,
+  TTuple,
+  TFn,
+  TCap,
+  TErrorSet,
+  TEffectSet,
+  TMissing,
+  ErrorSet,
+  EffectSet,
+  EffectRef,
+  Pat,
+  PatKind,
+  PWild,
+  PBind,
+  PLit,
+  PConst,
+  PCtor,
+  PUnit,
+  PTuple,
+  PList,
+  PMissing,
+  PatArg,
+  ListRest,
+  LInt,
+  LFloat,
+  LString,
+  Expr,
+  BinaryOp,
+  OpAdd,
+  OpSub,
+  OpMul,
+  OpDiv,
+  OpRem,
+  OpEq,
+  OpNe,
+  OpLt,
+  OpLe,
+  OpGt,
+  OpGe,
+  OpAnd,
+  OpOr,
+  OpPipe,
+  OpNot,
+  OpNeg,
+  StrPart,
+  SText,
+  SInterp,
+  ExprKind,
+  EMissing,
+  ELit,
+  EInterpolated,
+  EPath,
+  EField,
+  ECall,
+  EUnary,
+  EBinary,
+  EUnit,
+  ETuple,
+  EList,
+  EBlock,
+  EIf,
+  EMatch,
+  EEscape,
+  EFail,
+  EAssert,
+  EDivert,
+  ERejoin,
+  EUpdate,
+  EUse,
+  EWith,
+  ELambda,
+  WithItem,
+  Supplier,
+  SupplyArgs,
+  Arg,
+  Block,
+  Stmt,
+  SLet,
+  SLocalFn,
+  SExpr,
+  LocalFn,
+  Arm,
+  Param,
+  FnSig,
+  TypeParam,
+  FieldDef,
+  Fields,
+  NoFields,
+  NamedFields,
+  PositionalFields,
+  FnItem,
+  EntryAttr,
+  ExternalAttr,
+  TypeItem,
+  EnumItem,
+  CtorItem,
+  ErrorItem,
+  ConstItem,
+  EffectItem,
+  LabelOf,
+  OpItem,
+  MemberItem,
+  HandlerItem,
+  HandlerOp,
+  LayerItem,
+  LayerMember,
+  TraitItem,
+  ImplItem,
+  ImplFn,
+  Item,
+  IFn,
+  IType,
+  IEnum,
+  ICtor,
+  IError,
+  IConst,
+  IEffect,
+  IOp,
+  IMember,
+  IHandler,
+  ILayer,
+  ITrait,
+  ITraitFn,
+  IImpl,
+  Program,
+  OPTION_ERROR_OPERATORS,
+}
+import Modules
+import Names.{
+  Ns,
+  NsType,
+  NsCtor,
+  NsValue,
+  Diag,
+  DotLeft,
+  LeftModule,
+  LeftTrait,
+  LeftEffect,
+  LeftEnum,
+  LeftModuleOrEffect,
+  World,
+  keep,
+  world,
+  update_world,
+  program,
+  update_program,
+  def_of,
+  kind_of,
+  alloc_def,
+  set_item,
+  is_core_module,
+  add_diagnostic,
+  report,
+  report_help,
+  undefined_name,
+  undefined_member,
+  duplicate,
+  wrong_kind,
+  check_old_name,
+  entry_of,
+  lookup_name,
+  module_in_scope,
+  candidates,
+  eponymous_type,
+  member,
+  member_names,
+  visible_variants,
+  variant,
+  variant_names,
+  ambiguous_variant,
+  label_base,
+  dot_left_def,
+  lookup_dot_left,
+  module_member,
+  module_name,
+}
+import Strings.{
+  annotations,
+  annotation,
+  has_annotation,
+  is_named,
+  annotation_args,
+  attrs,
+  string_attr,
+  whole_text,
+  string_text,
+}
+import Table
+
+# ---------------------------------------------------------------------------------------------
+# State
+
+## The lowering of one declaration.
+type Cx(
+  module: Int,
+  src: Bytes,
+  ## The names in scope, innermost first.
+  locals: List[(String, Int)],
+  ## `locals` as it was at each open scope.
+  outer: List[List[(String, Int)]],
+  ## Innermost first.
+  type_params: List[(String, Int)],
+  ## The names bound by the pattern or parameter list being lowered, newest first.
+  binder: List[(String, Int)],
+  ## Whether `Self` may be written as a type, and `self` as a parameter (in traits and impls).
+  self_type: Bool,
+  ## The handler being lowered and its constructor, if it has one.
+  current: Option[(Int, Option[Int])],
+  ## The handler whose init is being lowered.
+  init_of: Option[InitOf],
+  ## The names of the inner handlers around.
+  inner_names: List[String],
+  ## The type parameters written on the local fns being lowered (E1212).
+  ignored_type_params: List[String],
+  ## The label through which the last handler member was named (`Audit.Open`).
+  member_label: Option[Int],
+  ## What `break` finds around it, innermost first.
+  fors: List[ForScope],
+  ## The effect aliases in the declaration, by their locals.
+  aliases: IntMap[(Res, List[Int])],
+  uses: Uses,
+)
+
+type InitOf(ctor: Int, inner: Bool, name: String, fields: List[String])
+
+enum ForScope {
+  ## The body of a `for`, and whether a `break` leaves it.
+  ForBody(breaks: Bool)
+  ## The body of an anonymous function or a local fn, or the right side of `<-`, which is the body
+  ## of a generator. A `break` in it does not reach the `for` outside.
+  FunctionBody
+} derive Eq
+
+## The `use E` written as expressions, which are deprecated (W4401), and what the help needs to
+## know about them.
+type Uses(
+  ## Newest first.
+  written: List[DeprecatedUse],
+  ## The locals bound to one: the region of the binding, and whether the local has only been a
+  ## receiver in that region.
+  binds: IntMap[(Int, Bool)],
+  ## The function body or `with` body being lowered.
+  region: Int,
+  regions: Int,
+)
+
+type DeprecatedUse(expr: Int, span: Span, target: String, form: UseForm)
+
+enum UseForm {
+  ## `(use E).op`.
+  InPlace(op: String)
+  ## `x = use E`.
+  Bound(local: Int)
+  AsValue
+}
+
+fn cx() -> Cx uses { State[Cx] } {
+  state <- State[Cx]
+  state.get()
+}
+
+fn upd(f: fn(Cx) -> Cx) -> () uses { State[Cx] } {
+  state <- State[Cx]
+  state.set(f(state.get()))
+}
+
+fn text_of(t: Token) -> String uses { State[Cx] } {
+  slice(cx().src, t.start, t.end)
+}
+
+fn node_text(n: Node) -> String uses { State[Cx] } {
+  slice(cx().src, n.start, n.end)
+}
+
+fn at_token(t: Token) -> Span uses { State[Cx] } {
+  Span(cx().module, t.start, t.end)
+}
+
+fn at_node(n: Node) -> Span uses { State[Cx] } {
+  Span(cx().module, n.start, n.end)
+}
+
+fn local_of(id: Int) -> LocalData uses { State[Program] } {
+  program().locals.get(id).or(LocalData("", BindingLocal, Span(0, 0, 0)))
+}
+
+fn alloc_local(name: String, kind: LocalKind, at: Span) -> Int uses { State[Program] } {
+  id = program().locals.size()
+  update_program(|p| Program(locals: p.locals.push(LocalData(name, kind, at)), ..p))
+  id
+}
+
+fn alloc_expr(kind: ExprKind, at: Span) -> Int uses { State[Program] } {
+  id = program().exprs.size()
+  update_program(|p| Program(exprs: p.exprs.push(Expr(kind, at)), ..p))
+  id
+}
+
+fn alloc_pat(kind: PatKind, at: Span) -> Int uses { State[Program] } {
+  id = program().pats.size()
+  update_program(|p| Program(pats: p.pats.push(Pat(kind, at)), ..p))
+  id
+}
+
+fn alloc_type(kind: Hir.TypeKind, at: Span) -> Int uses { State[Program] } {
+  id = program().types.size()
+  update_program(|p| Program(types: p.types.push(TypeRef(kind, Some(at))), ..p))
+  id
+}
+
+fn expr_of(id: Int) -> Expr uses { State[Program] } {
+  program().exprs.get(id).or(Expr(EMissing, Span(0, 0, 0)))
+}
+
+fn is_expr(kind: NodeKind) -> Bool {
+  kind match {
+    Tree.Literal            -> True
+    NodeKind.String         -> True
+    NodeKind.NameRef        -> True
+    NodeKind.PathExpr       -> True
+    NodeKind.UnderscoreExpr -> True
+    NodeKind.UnitExpr       -> True
+    NodeKind.ParenExpr      -> True
+    NodeKind.TupleExpr      -> True
+    NodeKind.ListExpr       -> True
+    NodeKind.CallExpr       -> True
+    NodeKind.FieldExpr      -> True
+    NodeKind.PrefixExpr     -> True
+    NodeKind.DivertExpr     -> True
+    NodeKind.RejoinExpr     -> True
+    NodeKind.BinExpr        -> True
+    NodeKind.UseExpr        -> True
+    NodeKind.FailExpr       -> True
+    NodeKind.AssertExpr     -> True
+    NodeKind.BlockExpr      -> True
+    NodeKind.IfExpr         -> True
+    NodeKind.MatchExpr      -> True
+    NodeKind.WithExpr       -> True
+    NodeKind.EscapeExpr     -> True
+    NodeKind.LambdaExpr     -> True
+    NodeKind.LoopExpr       -> True
+    NodeKind.ForExpr        -> True
+    NodeKind.BreakExpr      -> True
+    _                       -> False
+  }
+}
+
+## The reference's `Expr::cast`, which also takes `..expr`.
+fn casts_to_expr(kind: NodeKind) -> Bool {
+  is_expr(kind) || kind == NodeKind.RestExpr
+}
+
+fn is_pat(kind: NodeKind) -> Bool {
+  kind match {
+    NodeKind.WildcardPat -> True
+    NodeKind.IdentPat    -> True
+    NodeKind.LiteralPat  -> True
+    NodeKind.ConstPat    -> True
+    NodeKind.VariantPat  -> True
+    NodeKind.UnitPat     -> True
+    NodeKind.TuplePat    -> True
+    NodeKind.ListPat     -> True
+    _                    -> False
+  }
+}
+
+fn is_supply(kind: NodeKind) -> Bool {
+  kind == NodeKind.Path || kind == NodeKind.Supply
+}
+
+fn first_expr(n: Node) -> Option[Node] {
+  children(n).find(|c| is_expr(c.kind))
+}
+
+## The type name tokens of a path.
+fn segments(path: Node) -> List[Token] {
+  child_tokens(path).filter(|t| t.kind == Kind.TypeName)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Scopes
+
+fn push_scope() -> () uses { State[Cx] } {
+  upd(|c| Cx(outer: [c.locals, ..c.outer], ..c))
+}
+
+fn pop_scope() -> () uses { State[Cx] } {
+  upd(|c| Cx(locals: c.outer.head().or([]), outer: c.outer.tail(), ..c))
+}
+
+## Starts a binder for a pattern or parameter list; returns the outer one to restore.
+fn start_binder() -> List[(String, Int)] uses { State[Cx] } {
+  outer = cx().binder
+  upd(|c| Cx(binder: [], ..c))
+  outer
+}
+
+## Ends the binder, restoring `outer`, and returns the names it bound, newest first.
+fn end_binder(outer: List[(String, Int)]) -> List[(String, Int)] uses { State[Cx] } {
+  bound = cx().binder
+  upd(|c| Cx(binder: outer, ..c))
+  bound
+}
+
+## Puts names in the innermost scope. Of two with the same name, the newer hides the older.
+fn bind_all(names: List[(String, Int)]) -> () uses { State[Cx] } {
+  if !names.is_empty() { upd(|c| Cx(locals: names.append(c.locals), ..c)) }
+}
+
+## Binds `name` in the current binder; binding it twice is E2109.
+fn bind(name: String, kind: LocalKind, at: Span) -> Int
+  uses { State[Cx], State[World], State[Program] } {
+  cx().binder.reverse().find(|(n, _)| n == name) match {
+    Some((_, first)) -> {
+      label = (local_of(first).span, "`#{name}` is first bound here")
+      message = "`#{name}` is bound more than once in the same pattern"
+      add_diagnostic(Diag(at, "E2109", message, "", Some(label), ""))
+    }
+    None -> ()
+  }
+  local = alloc_local(name, kind, at)
+  upd(|c| Cx(binder: [(name, local), ..c.binder], ..c))
+  local
+}
+
+fn lookup_in(names: List[(String, Int)], name: String) -> Option[Int] {
+  names match {
+    []                            -> None
+    [(n, id), ..] where n == name -> Some(id)
+    [_, ..rest]                   -> lookup_in(rest, name)
+  }
+}
+
+fn lookup_local(name: String) -> Option[Int] uses { State[Cx] } {
+  lookup_in(cx().locals, name)
+}
+
+fn lookup_type_param(name: String) -> Option[Int] uses { State[Cx] } {
+  lookup_in(cx().type_params, name)
+}
+
+fn set_type_params(outer: List[(String, Int)]) -> () uses { State[Cx] } {
+  upd(|c| Cx(type_params: outer, ..c))
+}
+
+fn type_params(owner: Int, list: Option[Node]) -> List[TypeParam]
+  uses { State[Cx], State[World], State[Program] } {
+  (params, _) = type_params_in(owner, list, False)
+  params
+}
+
+## Reads `[A: Ord, Item]` and puts the type parameters in scope; the caller restores the scope
+## (`set_type_params`). In an impl head a repeated name or the name of a type makes the head
+## malformed (E3303), not E2103 or W2101; the second value tells whether it is.
+fn type_params_in(owner: Int, list: Option[Node], impl_head: Bool) -> (List[TypeParam], Bool)
+  uses { State[Cx], State[World], State[Program] } {
+  nodes = list.map(|l| children_of(l, Tree.TypeParam)).or([])
+  start: (List[(Int, Node)], Bool, List[(String, Span)]) = ([], False, [])
+  (params, malformed, _) = nodes.fold(start, |(acc, bad, seen), param| {
+    child_tokens(param).find(|t| t.kind == Kind.UpperName || t.kind == Kind.TypeName) match {
+      None -> (acc, bad, seen)
+      Some(t) -> {
+        name = text_of(t)
+        at = at_token(t)
+        first = seen.find(|(n, _)| n == name).map(|(_, s)| s)
+        if first.is_some() && !impl_head {
+          duplicate(at, name, first)
+          (acc, bad, seen)
+        } else {
+          # A type-name type parameter hides an outer type, effect or error of the same name.
+          shadows = (t.kind == Kind.TypeName
+            && (
+              lookup_name(cx().module, NsType, name).is_some() || lookup_type_param(name).is_some()
+            ))
+          if shadows && !impl_head {
+            report(at, "W2101", "type parameter `#{name}` shadows an outer definition")
+          }
+          def = alloc_def(name, at, TypeParamKind, Some(owner))
+          upd(|c| Cx(type_params: [(name, def), ..c.type_params], ..c))
+          worse = bad || first.is_some() || (shadows && impl_head)
+          ([(def, param), ..acc], worse, [(name, at), ..seen])
+        }
+      }
+    }
+  })
+  # Constraints are looked up after every type parameter is in scope.
+  lowered = params.reverse().map(|(def, param)| TypeParam(def, traits_in(param)))
+  (lowered, malformed)
+}
+
+## The PATHs of a node, looked up as traits.
+fn traits_in(n: Node) -> List[(Res, Span)] uses { State[Cx], State[World], State[Program] } {
+  children_of(n, NodeKind.Path).map(|p| (resolve_type(p, ExpectTrait), at_node(p)))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Types and paths
+
+## What a name was looked up as.
+enum Expected {
+  ExpectType
+  ExpectEffect
+  ExpectHandlerOrLayer
+  ExpectWithItem
+  ExpectLabel
+  ExpectHandlerOrEffect
+  ExpectError
+  ExpectTrait
+} derive Eq
+
+fn expected_text(e: Expected) -> String {
+  e match {
+    ExpectType            -> "type"
+    ExpectEffect          -> "effect"
+    ExpectHandlerOrLayer  -> "handler or layer"
+    ExpectWithItem        -> "handler, layer or label"
+    ExpectLabel           -> "label"
+    ExpectHandlerOrEffect -> "handler or effect"
+    ExpectError           -> "error"
+    ExpectTrait           -> "trait"
+  }
+}
+
+fn lower_type(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  lower_type_in(n, False)
+}
+
+## `is_arg` for a type argument of a named type, where an effect can be written.
+fn lower_type_in(n: Node, is_arg: Bool) -> Int
+  uses { State[Cx], State[World], State[Program] } {
+  n.kind match {
+    # The parentheses of `(fn(A) -> B)` do not change the type.
+    NodeKind.ParenType -> children(n).head() match {
+      Some(inner) -> lower_type(inner)
+      None        -> alloc_type(TMissing, at_node(n))
+    }
+    _ -> {
+      kind = type_kind(n, is_arg)
+      alloc_type(kind, at_node(n))
+    }
+  }
+}
+
+fn type_kind(n: Node, is_arg: Bool) -> Hir.TypeKind
+  uses { State[Cx], State[World], State[Program] } {
+  n.kind match {
+    NodeKind.PathType -> {
+      res = child_kind(n, NodeKind.Path) match {
+        Some(path) -> resolve_type_in(path, ExpectType, is_arg)
+        None       -> ResErr
+      }
+      args = child_kind(n, NodeKind.TypeArgList).map(children).or([])
+      TPath(res, args.map(|t| lower_type_in(t, True)))
+    }
+    NodeKind.TypeVar   -> TPath(type_var(n), [])
+    NodeKind.SelfType -> {
+      if cx().self_type {
+        TSelf
+      } else {
+        report(at_node(n), "E2108", "`Self` can only be used in traits and impls")
+        TMissing
+      }
+    }
+    NodeKind.UnitType  -> TUnit
+    Tree.ErrorSet      -> TErrorSet(ErrorSet(error_items(n), at_node(n)))
+    Tree.EffectSet     -> TEffectSet(EffectSet(effect_items(n), at_node(n)))
+    NodeKind.TupleType -> TTuple(children(n).map(lower_type))
+    NodeKind.FnType -> {
+      params = child_kind(n, NodeKind.ParamTypeList).map(children).or([]).map(lower_type)
+      ret = ret_type(n)
+      fails = child_kind(n, NodeKind.FailsClause).map(error_set)
+      uses = child_kind(n, NodeKind.UsesClause).map(effect_set)
+      TFn(params, ret, fails, uses)
+    }
+    NodeKind.CapType   -> cap_type(n)
+    _                  -> TMissing
+  }
+}
+
+fn ret_type(n: Node) -> Option[Int] uses { State[Cx], State[World], State[Program] } {
+  child_kind(n, NodeKind.RetType).and_then(|r| children(r).head()).map(lower_type)
+}
+
+## `use E1 + ... + En`: each effect is read as in an effect set.
+fn cap_type(n: Node) -> Hir.TypeKind uses { State[Cx], State[World], State[Program] } {
+  effects = effect_items(n)
+  bad = effects.filter_map(|e| {
+    e.res match {
+      ResDef(d) where kind_of(d) == TypeParamKind -> Some((e, def_of(d).name))
+      _                                           -> None
+    }
+  })
+  bad.each(|(e, name)| {
+    typed = children_of(n, NodeKind.TypeVar).find(
+      |v| v.start <= e.span.start && e.span.end <= v.end,
+    )
+    wrong_kind(typed.map(at_node).or(at_node(n)), name, "effect", "type parameter")
+  })
+  if effects.is_empty() || !bad.is_empty() { TMissing } else { TCap(effects) }
+}
+
+## Uppercase names in type positions. Only type parameters are looked up.
+fn type_var(n: Node) -> Res uses { State[Cx], State[World] } {
+  child_token(n, Kind.UpperName) match {
+    None -> ResErr
+    Some(t) -> {
+      name = text_of(t)
+      lookup_type_param(name) match {
+        Some(d) -> ResDef(d)
+        None -> {
+          if !cx().ignored_type_params.any(|i| i == name) {
+            undefined_name(at_token(t), name, "type parameter", names_in(cx().type_params))
+          }
+          ResErr
+        }
+      }
+    }
+  }
+}
+
+fn names_in(names: List[(String, Int)]) -> List[String] {
+  names.map(|(n, _)| n)
+}
+
+## A `fails` clause.
+fn error_set(clause: Node) -> ErrorSet uses { State[Cx], State[World], State[Program] } {
+  set = children(clause).find(|n| n.kind == Tree.ErrorSet || n.kind == Tree.EffectSet)
+  ErrorSet(set.map(error_items).or([]), at_node(clause))
+}
+
+fn error_items(set: Node) -> List[(Res, Span)]
+  uses { State[Cx], State[World], State[Program] } {
+  children(set).filter_map(|n| {
+    n.kind match {
+      NodeKind.Path    -> Some((resolve_type(n, ExpectError), at_node(n)))
+      NodeKind.TypeVar -> Some((type_var(n), at_node(n)))
+      _                -> None
+    }
+  })
+}
+
+## A `uses` clause.
+fn effect_set(clause: Node) -> EffectSet uses { State[Cx], State[World], State[Program] } {
+  EffectSet(child_kind(clause, Tree.EffectSet).map(effect_items).or([]), at_node(clause))
+}
+
+## The elements of an EFFECT_SET or a CAP_TYPE. An effect with type arguments is a PATH_TYPE.
+fn effect_items(set: Node) -> List[EffectRef] uses { State[Cx], State[World], State[Program] } {
+  children(set).filter_map(|n| {
+    n.kind match {
+      NodeKind.Path     -> Some(EffectRef(resolve_type(n, ExpectEffect), [], at_node(n)))
+      NodeKind.PathType -> child_kind(n, NodeKind.Path).map(|path| effect_at(n, path))
+      NodeKind.TypeVar  -> Some(EffectRef(type_var(n), [], at_node(n)))
+      _                 -> None
+    }
+  })
+}
+
+## The effect `path` with the type arguments in `n`.
+fn effect_at(n: Node, path: Node) -> EffectRef
+  uses { State[Cx], State[World], State[Program] } {
+  res = resolve_type(path, ExpectEffect)
+  EffectRef(res, type_args(n), at_node(n))
+}
+
+## The types in the TYPE_ARG_LIST of a node.
+fn type_args(n: Node) -> List[Int] uses { State[Cx], State[World], State[Program] } {
+  child_kind(n, NodeKind.TypeArgList).map(children).or([]).map(lower_type)
+}
+
+fn resolve_type(path: Node, expected: Expected) -> Res
+  uses { State[Cx], State[World], State[Program] } {
+  resolve_type_in(path, expected, False)
+}
+
+## Looks up a path in the type namespace and checks its kind. A single segment is looked up as a
+## type parameter, then a module definition, then the Prelude, then a core module's eponymous type;
+## `A.B` is the pub type of module `A`.
+fn resolve_type_in(path: Node, expected: Expected, is_arg: Bool) -> Res
+  uses { State[Cx], State[World], State[Program] } {
+  (prefix, last) = split_last(segments(path))
+  last match {
+    None -> ResErr
+    Some(last) -> {
+      name = text_of(last)
+      at = at_token(last)
+      found = if prefix.is_empty() {
+        lookup_type(name, at, expected)
+      } else {
+        resolve_prefix(prefix).and_then(|left| member_of_left(left, NsType, name, at))
+      }
+      found match {
+        None      -> ResErr
+        Some(def) -> check_kind(def, name, at, path, expected, is_arg)
+      }
+    }
+  }
+}
+
+fn split_last[A](xs: List[A]) -> (List[A], Option[A]) {
+  xs.reverse() match {
+    []             -> ([], None)
+    [last]         -> ([], Some(last))
+    [last, ..rest] -> (rest.reverse(), Some(last))
+  }
+}
+
+fn lookup_type(name: String, at: Span, expected: Expected) -> Option[Int]
+  uses { State[Cx], State[World], State[Program] } {
+  lookup_type_param(name) match {
+    Some(d) -> Some(d)
+    None -> lookup_name(at.module, NsType, name) match {
+      Some(d) -> Some(d)
+      None -> eponymous_type(name) match {
+        Some(d) -> Some(d)
+        None -> {
+          if module_in_scope(at.module, name) {
+            wrong_kind(at, name, expected_text(expected), "module")
+          } else {
+            names = candidates(at.module, NsType).append(names_in(cx().type_params))
+            undefined_name(at, name, expected_text(expected), names)
+          }
+          None
+        }
+      }
+    }
+  }
+}
+
+fn check_kind(
+  found: Int,
+  name: String,
+  at: Span,
+  path: Node,
+  expected: Expected,
+  is_arg: Bool,
+) -> Res
+  uses { State[World], State[Program] } {
+  # A built-in handler with the name of its effect is named where a handler is expected. On the right
+  # of `by`, where an effect fits too, the parentheses decide (`supplied`).
+  def = expected match {
+    ExpectWithItem       -> twin_of(found)
+    ExpectHandlerOrLayer -> twin_of(found)
+    _                    -> found
+  }
+  kind = kind_of(def)
+  fits = (expected, kind) match {
+    (ExpectType, TypeKind)               -> True
+    (ExpectType, EnumKind)               -> True
+    (ExpectType, ErrorKind)              -> True
+    (ExpectType, BuiltinTypeKind)        -> True
+    (ExpectType, TypeParamKind)          -> True
+    (ExpectType, EffectKind)             -> is_arg
+    (ExpectEffect, EffectKind)           -> True
+    # `use X` cannot take a type parameter.
+    (ExpectEffect, TypeParamKind)        -> !in_use(path)
+    (ExpectError, ErrorKind)             -> True
+    (ExpectError, TypeParamKind)         -> True
+    (ExpectHandlerOrLayer, HandlerKind)  -> True
+    (ExpectHandlerOrLayer, LayerKind)    -> True
+    (ExpectHandlerOrLayer, MemberKind)   -> True
+    (ExpectWithItem, HandlerKind)        -> True
+    (ExpectWithItem, LayerKind)          -> True
+    (ExpectWithItem, EffectKind)         -> True
+    (ExpectWithItem, MemberKind)         -> True
+    (ExpectLabel, EffectKind)            -> True
+    (ExpectHandlerOrEffect, HandlerKind) -> True
+    (ExpectHandlerOrEffect, EffectKind)  -> True
+    (ExpectHandlerOrEffect, MemberKind)  -> True
+    (ExpectTrait, TraitKind)             -> True
+    _                                    -> False
+  }
+  if fits {
+    check_old_name(at, name, def)
+    ResDef(def)
+  } else {
+    if expected == ExpectType && kind == EffectKind {
+      help = "write `use #{name}` for the type of a capability of `#{name}`"
+      report_help(at, "E2110", "effect `#{name}` cannot be used as a type", help)
+    } else {
+      wrong_kind(at, name, expected_text(expected), describe(kind))
+    }
+    ResErr
+  }
+}
+
+fn twin_of(def: Int) -> Int uses { State[Program] } {
+  program().twin_handlers.get(def).or(def)
+}
+
+## Whether the path names the effect of `use X` or of the type `use X`.
+fn in_use(path: Node) -> Bool {
+  parent(path) match {
+    None -> False
+    Some(p) -> p.kind match {
+      NodeKind.UseExpr  -> True
+      NodeKind.CapType  -> True
+      NodeKind.PathType -> parent(p).map(|g| g.kind == NodeKind.CapType).or(False)
+      _                 -> False
+    }
+  }
+}
+
+## The `A.B` of `A.B.f`. The first segment is looked up as left of `.`, the rest as traits, effects
+## or enums inside the module.
+fn resolve_prefix(prefix: List[Token]) -> Option[DotLeft]
+  uses { State[Cx], State[World], State[Program] } {
+  prefix match {
+    [] -> None
+    [first, ..rest] -> {
+      name = text_of(first)
+      lookup_dot_left(name, at_token(first)).and_then(|left| {
+        left match {
+          LeftEffect(def, at) -> check_old_name(at, name, def)
+          _                   -> ()
+        }
+        prefix_rest(left, rest)
+      })
+    }
+  }
+}
+
+fn prefix_rest(left: DotLeft, rest: List[Token]) -> Option[DotLeft]
+  uses { State[Cx], State[World], State[Program] } {
+  rest match {
+    [] -> Some(left)
+    [segment, ..more] -> {
+      name = text_of(segment)
+      at = at_token(segment)
+      member_of_left(left, NsType, name, at) match {
+        None -> None
+        Some(def) -> {
+          kind = kind_of(def)
+          if kind == TraitKind || kind == EffectKind || kind == EnumKind {
+            check_old_name(at, name, def)
+            prefix_rest(dot_left_def(def, at), more)
+          } else {
+            wrong_kind(at, name, "module or trait", describe(kind))
+            None
+          }
+        }
+      }
+    }
+  }
+}
+
+## A name inside the left of `.`: a definition in namespace `ns` of a module, a function of a
+## trait, a variant of an enum, or a handler member of an effect.
+fn member_of_left(left: DotLeft, ns: Ns, name: String, at: Span) -> Option[Int]
+  uses { State[Cx], State[World], State[Program] } {
+  is_member = |d: Int| kind_of(d) == MemberKind
+  left match {
+    LeftModule(m) -> module_member(m, ns, name, at)
+    LeftModuleOrEffect(m, e, effect_at) -> {
+      found = if ns == NsValue { None } else { keep(member(e, name), is_member) }
+      found match {
+        Some(d) -> {
+          check_old_name(effect_at, def_of(e).name, e)
+          Some(d)
+        }
+        None -> module_member(m, ns, name, at)
+      }
+    }
+    LeftTrait(t) -> {
+      found = if ns == NsValue { member(t, name) } else { None }
+      if found.is_none() {
+        undefined_member(at, name, "trait `#{def_of(t).name}`", member_names(t, |_| True))
+      }
+      found
+    }
+    # Only variants are named on an enum; anything else after it is the enum written where a module
+    # or a trait is expected.
+    LeftEnum(e, enum_at) -> {
+      if ns != NsCtor {
+        wrong_kind(enum_at, def_of(e).name, "module or trait", "enum")
+        None
+      } else {
+        found = variant(e, name, at.module)
+        if found.is_none() {
+          undefined_member(at, name, "enum `#{def_of(e).name}`", variant_names(e, at.module))
+        }
+        found
+      }
+    }
+    # Only handler members are named on an effect; its operations are called through a capability.
+    LeftEffect(e, effect_at) -> {
+      if ns == NsValue {
+        wrong_kind(effect_at, def_of(e).name, "module or trait", "effect")
+        None
+      } else {
+        # A label has the handler members of its base.
+        owner = label_base(e).or(e)
+        found = keep(member(owner, name), is_member)
+        if found.is_some() {
+          if owner != e { upd(|c| Cx(member_label: Some(e), ..c)) }
+        } else {
+          names = member_names(owner, |k| k == MemberKind)
+          undefined_member(at, name, "effect `#{def_of(e).name}`", names)
+        }
+        found
+      }
+    }
+  }
+}
+
+## The label the last looked up path went through, which is forgotten.
+fn take_member_label() -> Option[Int] uses { State[Cx] } {
+  label = cx().member_label
+  if label.is_some() { upd(|c| Cx(member_label: None, ..c)) }
+  label
+}
+
+# ---------------------------------------------------------------------------------------------
+# Expressions
+
+fn opt_expr(n: Option[Node], at: Span) -> Int uses { State[Cx], State[World], State[Program] } {
+  n match {
+    Some(e) -> lower_expr(e)
+    None    -> alloc_expr(EMissing, at)
+  }
+}
+
+## The first expression child of `n`, or Missing.
+fn child_expr(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  opt_expr(first_expr(n), at_node(n))
+}
+
+fn lower_expr(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  n.kind match {
+    NodeKind.NameRef   -> name_expr(n, False)
+    NodeKind.PathExpr  -> path_expr(n)
+    NodeKind.ParenExpr -> child_expr(n)
+    NodeKind.UseExpr   -> use_expr(n)
+    NodeKind.LoopExpr  -> loop_expr(n)
+    NodeKind.ForExpr   -> for_expr(n)
+    NodeKind.BreakExpr -> break_expr(at)
+    _ -> {
+      kind = expr_kind(n)
+      alloc_expr(kind, at)
+    }
+  }
+}
+
+fn expr_kind(n: Node) -> ExprKind uses { State[Cx], State[World], State[Program] } {
+  n.kind match {
+    Tree.Literal -> first_significant_token(n) match {
+      Some(t) where t.kind == Kind.IntLit   -> ELit(LInt(digits_of(t)))
+      Some(t) where t.kind == Kind.FloatLit -> ELit(LFloat(digits_of(t)))
+      _                                     -> EMissing
+    }
+    NodeKind.String     -> string_expr(n)
+    NodeKind.UnitExpr   -> EUnit
+    NodeKind.TupleExpr  -> ETuple(children(n).filter(|c| is_expr(c.kind)).map(lower_expr))
+    NodeKind.ListExpr -> {
+      start: (List[Int], Option[Int]) = ([], None)
+      (elems, rest) = children(n).fold(start, |(es, rest), c| {
+        if c.kind == NodeKind.RestExpr {
+          (es, first_expr(c).map(lower_expr))
+        } else if is_expr(c.kind) {
+          ([lower_expr(c), ..es], rest)
+        } else {
+          (es, rest)
+        }
+      })
+      EList(elems.reverse(), rest)
+    }
+    NodeKind.CallExpr   -> call(n)
+    NodeKind.FieldExpr  -> field(n)
+    NodeKind.PrefixExpr -> {
+      op = if has_token(n, Kind.Bang) { OpNot } else { OpNeg }
+      EUnary(op, child_expr(n))
+    }
+    NodeKind.BinExpr    -> binary(n)
+    NodeKind.FailExpr   -> EFail(child_expr(n))
+    NodeKind.AssertExpr -> EAssert(child_expr(n))
+    NodeKind.DivertExpr -> {
+      check_operator_enabled(n, Kind.Bang, "!")
+      EDivert(child_expr(n))
+    }
+    NodeKind.RejoinExpr -> {
+      check_operator_enabled(n, Kind.Question, "?")
+      e = child_expr(n)
+      ERejoin(e, rejoin_error(n))
+    }
+    NodeKind.BlockExpr -> {
+      push_scope()
+      block = block_body(n)
+      pop_scope()
+      EBlock(block)
+    }
+    NodeKind.IfExpr -> {
+      at = at_node(n)
+      parts = children(n).filter(|c| is_expr(c.kind))
+      cond = opt_expr(parts.get(0), at)
+      then_branch = opt_expr(parts.get(1), at)
+      EIf(cond, then_branch, parts.get(2).map(lower_expr))
+    }
+    NodeKind.MatchExpr -> {
+      scrutinee = child_expr(n)
+      EMatch(scrutinee, arms(n, False))
+    }
+    NodeKind.EscapeExpr -> escape_expr(n)
+    NodeKind.WithExpr   -> with_expr(n)
+    NodeKind.LambdaExpr -> lambda(n)
+    _                   -> EMissing
+  }
+}
+
+## A numeric literal without its `_`.
+fn digits_of(t: Token) -> String uses { State[Cx] } {
+  text = text_of(t)
+  if text.contains("_") { String.concat(text.split("_")) } else { text }
+}
+
+fn string_expr(n: Node) -> ExprKind uses { State[Cx], State[World], State[Program] } {
+  start: List[StrPart] = []
+  parts = children_with_tokens(n).fold(start, |acc, e| {
+    e match {
+      TokenElement(t) where t.kind == Kind.StringText -> {
+        text = string_text(n, t)
+        acc match {
+          [SText(prev), ..rest] -> [SText("#{prev}#{text}"), ..rest]
+          _                     -> [SText(text), ..acc]
+        }
+      }
+      NodeElement(i) where i.kind == NodeKind.Interp -> [SInterp(child_expr(i)), ..acc]
+      _                                              -> acc
+    }
+  }).reverse()
+  parts match {
+    []         -> ELit(LString(""))
+    [SText(t)] -> ELit(LString(t))
+    _          -> EInterpolated(parts)
+  }
+}
+
+# Names
+
+## A name written as an expression. `receiver` when it is on the left of `.`, where alone an effect
+## alias can stand.
+fn name_expr(n: Node, receiver: Bool) -> Int uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  first_significant_token(n) match {
+    None    -> alloc_expr(EPath(ResErr), at)
+    Some(t) -> named_expr(value(text_of(t), at_token(t), t.kind), at, receiver)
+  }
+}
+
+fn named_expr(res: Res, at: Span, receiver: Bool) -> Int
+  uses { State[Cx], State[World], State[Program] } {
+  res match {
+    ResLocal(local) -> cx().aliases.get(local) match {
+      Some((eff, args)) -> {
+        if !receiver {
+          name = local_of(local).name
+          report_help(
+            at,
+            "E4404",
+            "`#{name}` is an effect alias, not a value: only `#{name}.op(...)` and `#{name}.op` can be written",
+            "for a fixed value, use a named item `with x = H`",
+          )
+        }
+        id = alloc_expr(EUse(eff, args), at)
+        update_program(|p| Program(alias_uses: p.alias_uses.insert(id, Some(local)), ..p))
+        id
+      }
+      None -> {
+        note_use_bound(local, receiver)
+        alloc_expr(EPath(res), at)
+      }
+    }
+    _ -> alloc_expr(EPath(res), at)
+  }
+}
+
+## Lowercase and uppercase names, and `self` and `Self`.
+fn value(name: String, at: Span, kind: Kind) -> Res
+  uses { State[Cx], State[World], State[Program] } {
+  kind match {
+    Kind.SelfKw -> lookup_local("self") match {
+      Some(l) -> ResLocal(l)
+      None -> {
+        report(at, "E2108", "`self` can only be used in handlers, impls, and traits")
+        ResErr
+      }
+    }
+    # `Self` as an expression is the constructor of the enclosing handler.
+    Kind.SelfTypeKw -> cx().current match {
+      Some((_, Some(ctor))) -> ResDef(ctor)
+      Some((_, None))       -> ResErr
+      None -> {
+        message = "`Self` can only be used as a value in the `init` of a handler"
+        help = "inside a handler's `init`, `Self(...)` constructs that handler"
+        report_help(at, "E2108", message, help)
+        ResErr
+      }
+    }
+    _ -> lookup_local(name) match {
+      Some(l) -> ResLocal(l)
+      None -> lookup_name(at.module, NsValue, name) match {
+        Some(d) -> ResDef(d)
+        None -> {
+          # Uppercase-name type parameters are usable only in type positions.
+          if lookup_type_param(name).is_some() {
+            wrong_kind(at, name, "value", "type parameter")
+          } else {
+            names = names_in(cx().locals).append(candidates(at.module, NsValue))
+            undefined_name(at, name, "value", names)
+          }
+          ResErr
+        }
+      }
+    }
+  }
+}
+
+fn path_expr(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  child_kind(n, NodeKind.Path) match {
+    None -> alloc_expr(EMissing, at)
+    Some(path) -> {
+      take_member_label()
+      res = ctor_path(path, False)
+      res match {
+        ResDef(def) -> handler_name_as_value(def, path)
+        _           -> ()
+      }
+      id = alloc_expr(EPath(res), at)
+      take_member_label() match {
+        Some(label) -> update_program(
+          |p| Program(member_labels: p.member_labels.insert(id, label), ..p),
+        )
+        None -> ()
+      }
+      id
+    }
+  }
+}
+
+## A type-name path in an expression or pattern; looks up a constructor. Using an opaque type's
+## constructor outside its module is reported.
+fn ctor_path(path: Node, in_pattern: Bool) -> Res
+  uses { State[Cx], State[World], State[Program] } {
+  (prefix, last) = split_last(segments(path))
+  last match {
+    None -> ResErr
+    Some(last) -> {
+      name = text_of(last)
+      at = at_token(last)
+      if prefix.is_empty() {
+        lookup_name(at.module, NsCtor, name) match {
+          Some(def) -> {
+            own = entry_of(at.module, NsCtor, name).map(|e| !e.imported).or(False)
+            variants = if own { visible_variants(at.module, at.module, name) } else { [] }
+            variants match {
+              [_, _, ..] -> ambiguous_variant(at, name, variants, "")
+              _          -> ()
+            }
+            found_ctor(def, name, at, path, in_pattern)
+          }
+          None -> inner_handler_name(path, name, at, in_pattern) match {
+            Some(res) -> res
+            None -> {
+              undefined_ctor(path, name, at, in_pattern)
+              ResErr
+            }
+          }
+        }
+      } else {
+        resolve_prefix(prefix).and_then(|left| member_of_left(left, NsCtor, name, at)) match {
+          Some(def) -> found_ctor(def, name, at, path, in_pattern)
+          None      -> ResErr
+        }
+      }
+    }
+  }
+}
+
+fn found_ctor(def: Int, name: String, at: Span, path: Node, in_pattern: Bool) -> Res
+  uses { State[World], State[Program] } {
+  d = def_of(def)
+  if d.is_opaque && d.module != SourceModule(at.module) {
+    module = d.module match {
+      SourceModule(m) -> module_name(m)
+      BuiltinPrelude  -> "Prelude"
+    }
+    if in_pattern {
+      report(at, "E2105", "cannot match on opaque `#{name}` outside module `#{module}`")
+    } else {
+      message = "cannot construct opaque `#{name}` outside module `#{module}`"
+      help = "`#{name}` is opaque: use the functions of module `#{module}` to make one"
+      report_help(at, "E2105", message, help)
+    }
+  }
+  is_handler = d.kind == CtorKind && d.parent.map(|p| kind_of(p) == HandlerKind).or(False)
+  if in_pattern && is_handler { handler_pattern(at, name, path, True) }
+  ResDef(def)
+}
+
+## A pattern with the name of a handler: W4002, or E4015 for an inner handler and one without a
+## constructor.
+fn handler_pattern(at: Span, name: String, path: Node, deprecated: Bool) -> ()
+  uses { State[World] } {
+  help = "read the fields with `.`, as in `self.#{pattern_field(path)}`"
+  if deprecated {
+    report_help(at, "W4002", "matching `#{name}` by its name is deprecated", help)
+  } else {
+    report_help(at, "E4015", "handler `#{name}` cannot be matched by its name", help)
+  }
+}
+
+## The first field a constructor pattern names, or `n`.
+fn pattern_field(path: Node) -> String {
+  node = parent(path) match {
+    Some(p) where p.kind == NodeKind.PathExpr -> parent(p)
+    p                                         -> p
+  }
+  node.map(children).or([]).filter(
+    |c| c.kind == NodeKind.PatArgList || c.kind == NodeKind.ArgList,
+  ).flat_map(children).filter(
+    |a| a.kind == NodeKind.FieldPat || a.kind == NodeKind.NamedArg,
+  ).filter_map(|a| child_token(a, Kind.LowerName).map(|t| token_text(a, t))).head().or("n")
+}
+
+## The name of an inner handler, which is in no scope: an error in a pattern, and inside its own
+## init the constructor (reported by `handler_name_as_value`).
+fn inner_handler_name(path: Node, name: String, at: Span, in_pattern: Bool) -> Option[Res]
+  uses { State[Cx], State[World] } {
+  if in_pattern {
+    if cx().inner_names.any(|n| n == name) {
+      handler_pattern(at, name, path, False)
+      Some(ResErr)
+    } else {
+      None
+    }
+  } else {
+    cx().init_of match {
+      Some(init) where init.inner && init.name == name -> Some(ResDef(init.ctor))
+      _                                                -> None
+    }
+  }
+}
+
+## The name of a handler written for its value inside its own init: W4001, or E4014 for an inner
+## handler. The help of a record update writes every field.
+fn handler_name_as_value(def: Int, path: Node) -> () uses { State[Cx], State[World] } {
+  cx().init_of match {
+    Some(init) where init.ctor == def -> {
+      (_, last) = split_last(segments(path))
+      last match {
+        None -> ()
+        Some(t) -> {
+          name = text_of(t)
+          help = parent(path).and_then(|e| self_update(e, init)) match {
+            Some(update) -> "write `Self` with every field, as in `#{update}`"
+            None         -> "write `Self` in place of `#{name}`"
+          }
+          if init.inner {
+            message = "the value of `#{name}` is made with `Self`"
+            report_help(at_token(t), "E4014", message, help)
+          } else {
+            message = "constructing `#{name}` by its name is deprecated"
+            report_help(at_token(t), "W4001", message, help)
+          }
+        }
+      }
+    }
+    _ -> ()
+  }
+}
+
+## The `Self(...)` that means the record update whose target is `callee`.
+fn self_update(callee: Node, init: InitOf) -> Option[String] uses { State[Cx] } {
+  call = keep(parent(callee), |p| {
+    p.kind == NodeKind.CallExpr && first_expr(p).map(|c| c.index) == Some(callee.index)
+  })
+  args = call.and_then(|c| child_kind(c, NodeKind.ArgList)).map(children).or([])
+  base = args.filter(|a| a.kind == NodeKind.SpreadArg).last().and_then(first_expr)
+  base.map(|b| {
+    written = args.filter_map(|a| {
+      if a.kind == NodeKind.NamedArg {
+        Some((child_token(a, Kind.LowerName).map(text_of), node_text(a)))
+      } else if is_expr(a.kind) {
+        Some((None, node_text(a)))
+      } else {
+        None
+      }
+    })
+    of = if b.kind == NodeKind.NameRef { node_text(b) } else { "(#{node_text(b)})" }
+    kept = init.fields.filter(|f| !written.any(|(label, _)| label == Some(f)))
+    all = written.map(|(_, text)| text).append(kept.map(|f| "#{f}: #{of}.#{f}"))
+    "Self(#{String.join(all, ", ")})"
+  })
+}
+
+fn undefined_ctor(path: Node, name: String, at: Span, in_pattern: Bool) -> ()
+  uses { State[Cx], State[World], State[Program] } {
+  found = lookup_name(at.module, NsType, name).map(kind_of)
+  # A handler without a constructor: without parentheses and without init.
+  if in_pattern && found == Some(HandlerKind) {
+    handler_pattern(at, name, path, False)
+  } else {
+    # A type, effect or module name written as a value.
+    other = found match {
+      Some(kind) -> Some(describe(kind))
+      None -> if lookup_type_param(name).is_some() {
+        Some("type parameter")
+      } else if module_in_scope(at.module, name) {
+        Some("module")
+      } else {
+        None
+      }
+    }
+    other match {
+      Some(f) -> wrong_kind(at, name, "constructor", f)
+      None    -> undefined_name(at, name, "constructor", candidates(at.module, NsCtor))
+    }
+  }
+}
+
+# Experimental operators
+
+const OPTION_ERROR_OPERATORS_NOTE = "experimental feature `option-error-operators`"
+
+## Postfix `!` or `?` in a module that does not enable it: without the feature the grammar has no
+## such operator, so the end of a statement was expected before it (E1109).
+fn check_operator_enabled(n: Node, kind: Kind, op: String) -> ()
+  uses { State[Cx], State[World], State[Program] } {
+  module = cx().module
+  features = program().modules.get(module).map(|m| m.features).or([])
+  if !is_core_module(module) && !features.any(|f| f == OPTION_ERROR_OPERATORS) {
+    child_token(n, kind) match {
+      Some(t) -> add_diagnostic(
+        Diag(
+          at_token(t),
+          "E1109",
+          "postfix `#{op}` is an experimental operator",
+          "enable it with `option-error-operators = true` in the `[experimental]` of `Pome.toml`, or with `--experimental-option-error-operators`",
+          None,
+          OPTION_ERROR_OPERATORS_NOTE,
+        ),
+      )
+      None -> ()
+    }
+  }
+}
+
+## The error between the two `?` of `?T?`.
+fn rejoin_error(n: Node) -> Option[(Res, Span)]
+  uses { State[Cx], State[World], State[Program] } {
+  children(n).find(|c| c.kind == NodeKind.Path || c.kind == NodeKind.TypeVar).map(|name| {
+    at = at_node(name)
+    count = world().diagnostics.length()
+    res = if name.kind == NodeKind.Path { resolve_type(name, ExpectError) } else { type_var(name) }
+    edit_diagnostics(count, |d| {
+      if d.code == "E2106" && d.message.starts_with("expected error, ") {
+        message = "expected an error, #{after(d.message, "expected error, ")}"
+        Diag(message:, help: "", note: OPTION_ERROR_OPERATORS_NOTE, ..d)
+      } else {
+        d
+      }
+    })
+    res match {
+      ResDef(d) where kind_of(d) == TypeParamKind -> {
+        message = "expected an error, found type parameter `#{node_text(name)}`"
+        add_diagnostic(Diag(at, "E2106", message, "", None, OPTION_ERROR_OPERATORS_NOTE))
+        (ResErr, at)
+      }
+      _ -> (res, at)
+    }
+  })
+}
+
+## The text after `prefix`, which starts it.
+fn after(text: String, prefix: String) -> String {
+  slice(Bytes.encode_utf8(text), prefix.byte_size(), text.byte_size())
+}
+
+## Changes the diagnostics reported since there were `count` of them.
+fn edit_diagnostics(count: Int, f: fn(Diag) -> Diag) -> () uses { State[World] } {
+  added = world().diagnostics.length() - count
+  if added > 0 {
+    update_world(|w| {
+      kept = w.diagnostics.drop(added)
+      World(diagnostics: w.diagnostics.take(added).map(f).append(kept), ..w)
+    })
+  }
+}
+
+# Capabilities as values, and effect aliases
+
+## `use E` written as an expression.
+fn use_expr(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  eff = child_kind(n, NodeKind.Path).map(|p| resolve_type(p, ExpectEffect)).or(ResErr)
+  args = type_args(n)
+  id = alloc_expr(EUse(eff, args), at)
+  text = slice(cx().src, n.start + 3, n.end).trim()
+  written = DeprecatedUse(id, at, text, AsValue)
+  upd(|c| Cx(uses: Uses(written: [written, ..c.uses.written], ..c.uses), ..c))
+  id
+}
+
+fn set_use_form(expr: Int, form: UseForm) -> () uses { State[Cx] } {
+  upd(|c| {
+    written = c.uses.written.map(|u| if u.expr == expr { DeprecatedUse(form:, ..u) } else { u })
+    Cx(uses: Uses(written:, ..c.uses), ..c)
+  })
+}
+
+## A new region: a body in which the capability of an effect may be another one. Returns the outer
+## one to restore (`leave_region`).
+fn enter_region() -> Int uses { State[Cx] } {
+  outer = cx().uses.region
+  upd(|c| {
+    next = c.uses.regions + 1
+    Cx(uses: Uses(region: next, regions: next, ..c.uses), ..c)
+  })
+  outer
+}
+
+fn leave_region(outer: Int) -> () uses { State[Cx] } {
+  upd(|c| Cx(uses: Uses(region: outer, ..c.uses), ..c))
+}
+
+## A use of a local bound to `use E`: other than as a receiver in the same region, an effect alias
+## cannot stand for it.
+fn note_use_bound(local: Int, receiver: Bool) -> () uses { State[Cx] } {
+  uses = cx().uses
+  uses.binds.get(local) match {
+    Some((region, True)) where !receiver || region != uses.region -> upd(
+      |c| Cx(uses: Uses(binds: c.uses.binds.insert(local, (region, False)), ..c.uses), ..c),
+    )
+    _ -> ()
+  }
+}
+
+## W4401 for each `use E` written as an expression.
+fn report_deprecated_uses() -> () uses { State[Cx], State[World], State[Program] } {
+  uses = cx().uses
+  uses.written.reverse().each(|u| {
+    eff = u.target
+    help = u.form match {
+      InPlace(op) -> {
+        alias = alias_name(eff)
+        "write `#{alias} <- #{eff}` before the statement, and call `#{alias}.#{op}` here"
+      }
+      Bound(local) where uses.binds.get(local).map(|(_, only)| only).or(False) -> {
+        "write `#{local_of(local).name} <- #{eff}`"
+      }
+      _ -> "write `x <- #{eff}`, or a named item `with x = H`"
+    }
+    report_help(u.span, "W4401", "`use #{eff}` as an expression is deprecated", help)
+  })
+}
+
+## The name suggested for an alias of an effect: `Http.Client[Int]` is `client`.
+fn alias_name(eff: String) -> String {
+  name = eff.split("[").head().or(eff).split(".").last().or(eff).trim()
+  words = name.code_points().enumerate().flat_map(|(i, c)| {
+    if c >= 0x41 && c <= 0x5A {
+      if i > 0 { [0x5F, c + 0x20] } else { [c + 0x20] }
+    } else {
+      [c]
+    }
+  })
+  String.concat(words.filter_map(String.from_code_point))
+}
+
+## `x <- E`.
+fn effect_alias(n: Node) -> () uses { State[Cx], State[World], State[Program] } {
+  path = child_kind(n, NodeKind.Path)
+  eff = path match {
+    Some(p) where !has_child(n, NodeKind.Error) -> resolve_type(p, ExpectEffect)
+    _                                           -> ResErr
+  }
+  args = type_args(n)
+  path match {
+    Some(p) -> {
+      written = EffectRef(eff, args, at_node(p))
+      update_program(|pr| Program(effect_aliases: [written, ..pr.effect_aliases], ..pr))
+    }
+    None -> ()
+  }
+  child_token(n, Kind.LowerName) match {
+    Some(t) -> {
+      name = text_of(t)
+      local = alloc_local(name, EffectAliasLocal, at_token(t))
+      bind_all([(name, local)])
+      upd(|c| Cx(aliases: c.aliases.insert(local, (eff, args)), ..c))
+    }
+    None -> ()
+  }
+}
+
+## Reports a handler member opened through an effect alias. Returns whether `local` is one.
+fn member_through_alias(local: Int, at: Span, member: String) -> Bool
+  uses { State[Cx], State[World], State[Program] } {
+  cx().aliases.get(local) match {
+    None -> False
+    Some((res, _)) -> {
+      eff = res match {
+        ResDef(d) -> def_of(d).name
+        _         -> "E"
+      }
+      alias = local_of(local).name
+      message = "handler member `#{member}` cannot be opened through effect alias `#{alias}`"
+      help = "open it through the effect: `x = #{eff}.#{member}(...)`"
+      report_help(at, "E4404", message, help)
+      True
+    }
+  }
+}
+
+# Calls and fields
+
+fn call(n: Node) -> ExprKind uses { State[Cx], State[World], State[Program] } {
+  callee_node = first_expr(n)
+  callee = opt_expr(callee_node, at_node(n))
+  (args, spread) = child_kind(n, NodeKind.ArgList).map(arg_list).or(([], None))
+  spread match {
+    None -> ECall(callee, args)
+    Some(base) -> {
+      # `Self` constructs a handler with its fields only. Outside a handler it is already reported.
+      is_self = callee_node.and_then(first_significant_token) match {
+        Some(t) -> {
+          (t.kind == Kind.SelfTypeKw && callee_node.map(|c| c.kind == NodeKind.NameRef).or(False))
+        }
+        None -> False
+      }
+      if is_self && cx().current.is_some() {
+        help = "`Self` constructs a handler from its fields only"
+        report_help(expr_of(callee).span, "E2111", "cannot update `Self` with `..`", help)
+      }
+      update(callee, args, base)
+    }
+  }
+}
+
+## The arguments of an ARG_LIST, and the expression after a trailing `..`.
+fn arg_list(list: Node) -> (List[Arg], Option[Int])
+  uses { State[Cx], State[World], State[Program] } {
+  start: (List[Arg], Option[Int]) = ([], None)
+  (args, spread) = children(list).fold(start, |(args, spread), a| {
+    a.kind match {
+      # A `..` without an expression is already reported by the syntax checks.
+      NodeKind.SpreadArg -> first_expr(a) match {
+        Some(e) -> (args, Some(lower_expr(e)))
+        None    -> (args, spread)
+      }
+      NodeKind.NamedArg -> child_token(a, Kind.LowerName) match {
+        None -> (args, spread)
+        Some(t) -> {
+          name = text_of(t)
+          at = at_token(t)
+          # `NotFound(id:)` is short for `id: id`.
+          (v, punned) = first_expr(a) match {
+            Some(e) -> (lower_expr(e), False)
+            None    -> (punned_value(name, at), True)
+          }
+          ([Arg(Some(Label(name, at)), v, punned), ..args], spread)
+        }
+      }
+      kind where is_expr(kind) -> ([Arg(None, lower_expr(a), False), ..args], spread)
+      _                        -> (args, spread)
+    }
+  })
+  (args.reverse(), spread)
+}
+
+fn punned_value(name: String, at: Span) -> Int uses { State[Cx], State[World], State[Program] } {
+  named_expr(value(name, at, Kind.LowerName), at, False)
+}
+
+## A record update `C(f: e, ..base)`. `C` must have a single constructor (a type, an error, or a
+## handler with fields), and changed fields are given by name.
+fn update(ctor: Int, args: List[Arg], base: Int) -> ExprKind
+  uses { State[World], State[Program] } {
+  Expr(kind, at) = expr_of(ctor)
+  kind match {
+    EPath(ResDef(d)) -> {
+      data = def_of(d)
+      owner = data.parent.map(kind_of)
+      single = (
+        data.kind == ErrorKind
+          || (data.kind == CtorKind && (owner == Some(TypeKind) || owner == Some(HandlerKind)))
+      )
+      if !single {
+        is_variant = data.kind == CtorKind && owner == Some(EnumKind)
+        found = if is_variant { "enum variant" } else { describe(data.kind) }
+        not_updatable(at, "#{found} `#{data.name}`", found)
+      }
+    }
+    # Unresolved names are already reported.
+    EPath(ResErr) -> ()
+    EMissing      -> ()
+    EPath(ResLocal(local)) -> {
+      not_updatable(at, "local variable `#{local_of(local).name}`", "local variable")
+    }
+    _             -> not_updatable(at, "an expression", "expression")
+  }
+  args.filter(|a| a.label.is_none()).each(|a| {
+    message = "fields to update must be named: `field: value`"
+    report(expr_of(a.value).span, "E2112", message)
+  })
+  EUpdate(ctor, args.filter(|a| a.label.is_some()), base)
+}
+
+## E2111. `what` names the target, of the kind `found`.
+fn not_updatable(at: Span, what: String, found: String) -> () uses { State[World] } {
+  if found == "handler" || found == "layer" {
+    report(at, "E2111", "#{what} cannot be updated")
+  } else {
+    help = "only a type, an error, or a handler with fields (one constructor) can be updated"
+    report_help(at, "E2111", "cannot update #{what} with `..`", help)
+  }
+}
+
+## `x.name` is a field or a capability operation; `Module.f` and `Trait.f` are static references.
+fn field(n: Node) -> ExprKind uses { State[Cx], State[World], State[Program] } {
+  # A type name after `.` is a handler member of a capability (`fs.Open`).
+  name_token = child_tokens(n).find(|t| t.kind == Kind.LowerName || t.kind == Kind.TypeName)
+  base = first_expr(n)
+  name_token match {
+    None -> {
+      # `x.` without a name. The syntax diagnostic is already out.
+      opt_expr(base, at_node(n))
+      EMissing
+    }
+    Some(t) -> {
+      name = text_of(t)
+      at = at_token(t)
+      static_path = keep(base, |b| b.kind == NodeKind.PathExpr).and_then(
+        |b| child_kind(b, NodeKind.Path),
+      )
+      static_path match {
+        Some(path) -> {
+          found = resolve_prefix(segments(path)).and_then(
+            |left| member_of_left(left, NsValue, name, at),
+          )
+          EPath(found.map(ResDef).or(ResErr))
+        }
+        None -> EField(receiver(n, base, name, t.kind == Kind.LowerName), Label(name, at))
+      }
+    }
+  }
+}
+
+## The left of `.name`; `op` when the name is that of a field or an operation.
+fn receiver(n: Node, base: Option[Node], name: String, op: Bool) -> Int
+  uses { State[Cx], State[World], State[Program] } {
+  id = base match {
+    Some(b) where b.kind == NodeKind.NameRef -> name_expr(b, True)
+    _                                        -> opt_expr(base, at_node(n))
+  }
+  Expr(kind, at) = expr_of(id)
+  kind match {
+    EUse(_, _) -> program().alias_uses.get(id) match {
+      Some(Some(local)) -> {
+        if !op {
+          member_through_alias(local, at, name)
+          ()
+        }
+      }
+      None where op -> {
+        update_program(|p| Program(alias_uses: p.alias_uses.insert(id, None), ..p))
+        set_use_form(id, InPlace(name))
+      }
+      _ -> ()
+    }
+    _ -> ()
+  }
+  id
+}
+
+fn binary(n: Node) -> ExprKind uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  operands = children(n).filter(|c| is_expr(c.kind))
+  lhs = opt_expr(operands.head(), at)
+  rhs = opt_expr(operands.get(1), at)
+  EBinary(child_tokens(n).filter_map(|t| binary_op(t.kind)).head().or(OpAdd), lhs, rhs)
+}
+
+fn binary_op(kind: Kind) -> Option[BinaryOp] {
+  kind match {
+    Kind.Plus    -> Some(OpAdd)
+    Kind.Minus   -> Some(OpSub)
+    Kind.Star    -> Some(OpMul)
+    Kind.Slash   -> Some(OpDiv)
+    Kind.Percent -> Some(OpRem)
+    Kind.Eq2     -> Some(OpEq)
+    Kind.Neq     -> Some(OpNe)
+    Kind.Lt      -> Some(OpLt)
+    Kind.LtEq    -> Some(OpLe)
+    Kind.Gt      -> Some(OpGt)
+    Kind.GtEq    -> Some(OpGe)
+    Kind.Amp2    -> Some(OpAnd)
+    Kind.Pipe2   -> Some(OpOr)
+    Kind.PipeGt  -> Some(OpPipe)
+    _            -> None
+  }
+}
+
+# Blocks
+
+fn block_body(n: Node) -> Block uses { State[Cx], State[World], State[Program] } {
+  statements = children(n).filter(|c| {
+    c.kind match {
+      NodeKind.Binding     -> True
+      Tree.LocalFn         -> True
+      NodeKind.EffectAlias -> True
+      NodeKind.EnsureStmt  -> True
+      kind                 -> is_expr(kind)
+    }
+  })
+  stmts(statements, child_token(n, Kind.RBrace).map(|t| t.start).or(n.end), [])
+}
+
+## The statements of a block, which ends at `end`. `done` are the ones before, newest first.
+fn stmts(nodes: List[Node], end: Int, done: List[Stmt]) -> Block
+  uses { State[Cx], State[World], State[Program] } {
+  nodes match {
+    [] -> Block(done.reverse(), None)
+    [n, ..rest] -> n.kind match {
+      NodeKind.Binding    -> stmts(rest, end, [binding(n), ..done])
+      Tree.LocalFn        -> stmts(rest, end, [local_fn(n), ..done])
+      NodeKind.EffectAlias -> {
+        effect_alias(n)
+        stmts(rest, end, done)
+      }
+      # The rest of the block is in the arm of the `ensure`.
+      NodeKind.EnsureStmt -> Block(done.reverse(), Some(ensured(n, rest, end)))
+      _ -> {
+        e = lower_expr(n)
+        if rest.is_empty() {
+          Block(done.reverse(), Some(e))
+        } else {
+          stmts(rest, end, [SExpr(e), ..done])
+        }
+      }
+    }
+  }
+}
+
+## `ensure p = e where g instead b` is a match with the rest of the block in the arm of `p` and `b`
+## in the arm `_`; `ensure c instead b` is an `if`.
+fn ensured(n: Node, rest: List[Node], end: Int) -> Int
+  uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  type_error = children(n).find(|c| {
+    c.kind == NodeKind.Error && first_significant_token(c).map(|t| t.kind == Kind.Colon).or(False)
+  })
+  eq = child_token(n, Kind.Eq)
+  instead_token = child_tokens(n).find(|t| text_of(t) == "instead")
+  instead_start = instead_token.map(|t| t.start).or(n.end)
+  value_start = eq.map(|t| t.end).or(if type_error.is_some() { n.end } else { n.start })
+  exprs = children(n).filter(|c| casts_to_expr(c.kind))
+  value = opt_expr(exprs.find(|c| c.start >= value_start && c.end <= instead_start), at)
+  instead_node = instead_token.and_then(|t| exprs.find(|c| c.start >= t.end))
+  if eq.is_none() && type_error.is_none() {
+    other = opt_expr(instead_node, at)
+    then_branch = ensured_rest(rest, at, end)
+    alloc_expr(EIf(value, then_branch, Some(other)), at)
+  } else {
+    push_scope()
+    outer = start_binder()
+    pattern_end = type_error.map(|e| e.start).or(eq.map(|t| t.start).or(n.start))
+    pat = exprs.find(|c| c.end <= pattern_end) match {
+      Some(p) -> expr_pat(p)
+      None    -> alloc_pat(PMissing, at)
+    }
+    names = end_binder(outer)
+    names.each(|(_, local)| set_arm_binding(local))
+    bind_all(names)
+    guard = child_kind(n, NodeKind.MatchGuard).map(child_expr)
+    # `other` does not see the names of the pattern.
+    inner = cx().locals
+    upd(|c| Cx(locals: c.outer.head().or([]), ..c))
+    other = opt_expr(instead_node, at)
+    upd(|c| Cx(locals: inner, ..c))
+    wild_at = instead_token.map(|t| Span(at.module, t.start, at.end)).or(
+      Span(at.module, at.end, at.end),
+    )
+    wild = alloc_pat(PWild, wild_at)
+    update_program(|p| Program(instead_pats: p.instead_pats.insert(wild, True), ..p))
+    body = ensured_rest(rest, at, end)
+    pop_scope()
+    alloc_expr(EMatch(value, [Arm(pat, guard, body), Arm(wild, None, other)]), at)
+  }
+}
+
+fn ensured_rest(rest: List[Node], stmt: Span, end: Int) -> Int
+  uses { State[Cx], State[World], State[Program] } {
+  rest match {
+    [] -> alloc_expr(EMissing, Span(stmt.module, stmt.end, end))
+    [first, ..] -> {
+      push_scope()
+      block = stmts(rest, end, [])
+      pop_scope()
+      alloc_expr(EBlock(block), Span(stmt.module, first.start, end))
+    }
+  }
+}
+
+fn set_arm_binding(local: Int) -> () uses { State[Program] } {
+  data = LocalData(kind: ArmBindingLocal, ..local_of(local))
+  update_program(|p| Program(locals: p.locals.set(local, data), ..p))
+}
+
+## `pat: ty = value`. The right side is resolved first, so `count = count + 1` works.
+fn binding(n: Node) -> Stmt uses { State[Cx], State[World], State[Program] } {
+  kids = children(n)
+  typed = has_token(n, Kind.Colon)
+  ty = if typed { kids.get(1).map(lower_type) } else { None }
+  value_node = keep(kids.get(if typed { 2 } else { 1 }), |v| casts_to_expr(v.kind))
+  value = opt_expr(value_node, at_node(n))
+  outer = start_binder()
+  pat = keep(kids.head(), |l| casts_to_expr(l.kind)) match {
+    Some(lhs) -> expr_pat(lhs)
+    None      -> alloc_pat(PMissing, at_node(n))
+  }
+  bind_all(end_binder(outer))
+  if ty.is_none() && value_node.map(|v| v.kind == NodeKind.UseExpr).or(False) {
+    program().pats.get(pat).map(|p| p.kind) match {
+      Some(PBind(local)) -> {
+        set_use_form(value, Bound(local))
+        upd(|c| {
+          binds = c.uses.binds.insert(local, (c.uses.region, True))
+          Cx(uses: Uses(binds:, ..c.uses), ..c)
+        })
+      }
+      _ -> ()
+    }
+  }
+  SLet(pat, ty, value)
+}
+
+## A local fn. Its name is bound in the block's scope before the body is resolved, so the body can
+## call it; the parameters are in a scope of their own, inside it.
+fn local_fn(n: Node) -> Stmt uses { State[Cx], State[World], State[Program] } {
+  (name, at) = child_token(n, Kind.LowerName) match {
+    Some(t) -> (text_of(t), at_token(t))
+    None    -> ("", at_node(n))
+  }
+  local = alloc_local(name, LocalFnLocal, at)
+  if name != "" { bind_all([(name, local)]) }
+  ignored = cx().ignored_type_params
+  written = children_of(n, NodeKind.TypeParamList).flat_map(tokens).filter(
+    |t| t.kind == Kind.UpperName,
+  ).map(text_of)
+  upd(|c| Cx(ignored_type_params: ignored.append(written), ..c))
+  push_scope()
+  params = params_of(child_kind(n, NodeKind.ParamList), ParamLocal)
+  sig = signature(n, [], params, False)
+  region = enter_region()
+  body = in_function(|| opt_expr(child_kind(n, NodeKind.BlockExpr), at_node(n)))
+  leave_region(region)
+  pop_scope()
+  upd(|c| Cx(ignored_type_params: ignored, ..c))
+  SLocalFn(LocalFn(local, sig, body, at_node(n)))
+}
+
+## `|p| body` is `|t| { p = t; body }`. A body that is not a block is put in one.
+fn lambda(n: Node) -> ExprKind uses { State[Cx], State[World], State[Program] } {
+  push_scope()
+  (params, lets) = pattern_params(child_kind(n, NodeKind.ParamList), LambdaParamLocal)
+  region = enter_region()
+  body = in_function(|| child_expr(n))
+  leave_region(region)
+  pop_scope()
+  ELambda(params, with_lets(lets, body))
+}
+
+## `body` with the bindings of the patterns of its parameters at its head.
+fn with_lets(lets: List[Stmt], body: Int) -> Int uses { State[Program] } {
+  if lets.is_empty() {
+    body
+  } else {
+    expr_of(body) match {
+      Expr(EBlock(b), at) -> {
+        block = Expr(EBlock(Block(lets.append(b.stmts), b.tail)), at)
+        update_program(|p| Program(exprs: p.exprs.set(body, block), ..p))
+        body
+      }
+      Expr(_, at) -> alloc_expr(EBlock(Block(lets, Some(body))), at)
+    }
+  }
+}
+
+## Arms of match and escape. Each arm has its own scope; pattern names are visible in the guard
+## and body.
+fn arms(n: Node, is_escape: Bool) -> List[Arm] uses { State[Cx], State[World], State[Program] } {
+  child_kind(n, NodeKind.MatchArmList).map(|l| children_of(l, NodeKind.MatchArm)).or([]).map(|a| {
+    push_scope()
+    outer = start_binder()
+    pat = children(a).find(|c| is_pat(c.kind)) match {
+      Some(p) -> {
+        id = lower_pat(p)
+        if is_escape { check_escape_pat(id) }
+        id
+      }
+      None -> alloc_pat(PMissing, at_node(a))
+    }
+    names = end_binder(outer)
+    names.each(|(_, local)| set_arm_binding(local))
+    bind_all(names)
+    guard = child_kind(a, NodeKind.MatchGuard).map(child_expr)
+    body = child_expr(a)
+    pop_scope()
+    Arm(pat, guard, body)
+  })
+}
+
+## The top-level pattern of an escape arm is an error constructor.
+fn check_escape_pat(pat: Int) -> () uses { State[World], State[Program] } {
+  program().pats.get(pat) match {
+    Some(Pat(PCtor(ResDef(d), _, _), at)) where kind_of(d) != ErrorKind -> {
+      data = def_of(d)
+      wrong_kind(at, data.name, "error", describe(data.kind))
+    }
+    _ -> ()
+  }
+}
+
+# `with`
+
+fn with_expr(n: Node) -> ExprKind uses { State[Cx], State[World], State[Program] } {
+  items = children(n).filter_map(with_item)
+  # A bound name is in scope in the body only; the arguments of the items are evaluated outside.
+  push_scope()
+  outer = start_binder()
+  handlers = items.map(|(item, name)| {
+    name match {
+      Some(t) -> WithItem(bind: Some(bind(text_of(t), BindingLocal, at_token(t))), ..item)
+      None    -> item
+    }
+  })
+  bind_all(end_binder(outer))
+  region = enter_region()
+  body = child_expr(n)
+  leave_region(region)
+  pop_scope()
+  EWith(handlers, body)
+}
+
+## An item of `with`, with the name it is bound to.
+fn with_item(c: Node) -> Option[(WithItem, Option[Token])]
+  uses { State[Cx], State[World], State[Program] } {
+  c.kind match {
+    NodeKind.WithBind -> {
+      name = child_token(c, Kind.LowerName)
+      inner = children(c).find(|x| x.kind == NodeKind.WithBy || is_supply(x.kind))
+      inner.and_then(with_item).map(|(item, _)| (item, name))
+    }
+    NodeKind.WithBy -> with_by(c).map(|item| (item, None))
+    kind where is_supply(kind) -> supplied(c, ExpectWithItem).map(|s| {
+      (
+        WithItem(
+          s.res,
+          s.span,
+          None,
+          s.label,
+          s.cap,
+          s.args,
+          s.ty_args,
+          None,
+          [],
+          None,
+          None,
+          None,
+          False,
+        ),
+        None,
+      )
+    })
+    _               -> None
+  }
+}
+
+## `L by H`.
+fn with_by(c: Node) -> Option[WithItem] uses { State[Cx], State[World], State[Program] } {
+  supplies = children(c).filter(|x| is_supply(x.kind))
+  supplies.head().map(|label| {
+    res = supply_path(label).map(|p| resolve_type(p, ExpectLabel)).or(ResErr)
+    args = supply_args(label, res)
+    ty_args = supply_type_args(label)
+    # The right of `by` is read as the left of an item: a handler, an effect, or a handler member.
+    by = supplies.get(1).and_then(|s| supplied(s, ExpectHandlerOrEffect)).or(
+      Supplier(ResErr, at_node(c), None, [], None, None),
+    )
+    WithItem(
+      res,
+      at_node(c),
+      None,
+      None,
+      None,
+      args,
+      ty_args,
+      Some((by.res, by.span)),
+      by.ty_args,
+      by.args,
+      by.label,
+      by.cap,
+      False,
+    )
+  })
+}
+
+fn supply_path(s: Node) -> Option[Node] {
+  if s.kind == NodeKind.Path { Some(s) } else { child_kind(s, NodeKind.Path) }
+}
+
+fn supply_type_args(s: Node) -> List[Int] uses { State[Cx], State[World], State[Program] } {
+  if s.kind == NodeKind.Path { [] } else { type_args(s) }
+}
+
+## What an item names, with its arguments. The span of `fs.Open(path)` as an item is the whole of
+## it, and as the right of `by` without its arguments.
+fn supplied(s: Node, expected: Expected) -> Option[Supplier]
+  uses { State[Cx], State[World], State[Program] } {
+  cap = child_kind(s, NodeKind.CapMember)
+  cap.and_then(
+    |m| child_token(m, Kind.LowerName).map(|t| (t, child_token(m, Kind.TypeName))),
+  ) match {
+    # `fs.Open(path)`: the member is looked up in the capability's effect by type checking.
+    Some((cap_token, member_token)) -> {
+      at = at_token(cap_token)
+      res = value(text_of(cap_token), at, Kind.LowerName)
+      # The item is kept, so that its name is still bound.
+      res = res match {
+        ResLocal(local) -> {
+          note_use_bound(local, False)
+          through = member_token.map(|m| member_through_alias(local, at, text_of(m))).or(False)
+          if through { ResErr } else { res }
+        }
+        _ -> res
+      }
+      cap_expr = alloc_expr(EPath(res), at)
+      member_token.map(|m| {
+        label = Label(text_of(m), at_token(m))
+        args = supply_args(s, ResErr)
+        span = if expected == ExpectHandlerOrEffect {
+          Span(at.module, at.start, m.end)
+        } else {
+          at_node(s)
+        }
+        Supplier(ResErr, span, args, [], None, Some((cap_expr, label)))
+      })
+    }
+    None -> supply_path(s).map(|p| {
+      take_member_label()
+      named = resolve_type(p, expected)
+      has_args = s.kind != NodeKind.Path && child_kind(s, NodeKind.ArgList).is_some()
+      res = named match {
+        ResDef(d) where expected == ExpectHandlerOrEffect && has_args -> ResDef(twin_of(d))
+        _                                                             -> named
+      }
+      label = take_member_label()
+      args = supply_args(s, res)
+      Supplier(res, at_node(p), args, supply_type_args(s), label, None)
+    })
+  }
+}
+
+## The arguments of init written on an item of `with` or `layer`. They call init, so a trailing
+## `..` (a record update) is E2111.
+fn supply_args(s: Node, res: Res) -> Option[SupplyArgs]
+  uses { State[Cx], State[World], State[Program] } {
+  list = if s.kind == NodeKind.Path { None } else { child_kind(s, NodeKind.ArgList) }
+  list.map(|list| {
+    (args, spread) = arg_list(list)
+    spread match {
+      Some(base) -> {
+        at = expr_of(base).span
+        res match {
+          ResDef(d) -> {
+            data = def_of(d)
+            kind = describe(data.kind)
+            not_updatable(at, "#{kind} `#{data.name}`", kind)
+          }
+          _ -> not_updatable(at, "an expression", "expression")
+        }
+      }
+      None -> ()
+    }
+    SupplyArgs(args, at_node(list))
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# `loop` (`[fn.loop]`)
+
+## `loop go(p: e, ...) sig { body }` is lowered to `{ fn go(p, ...) sig { body }; go(p: e, ...) }`.
+## The initial values are resolved first, in the scope outside the loop expression. The name is
+## visible only in the body, and the parameters in a scope inside it.
+##
+## A parameter written twice is kept once; the call keeps both arguments, so that type checking
+## reports the second as an argument given twice (E3104).
+fn loop_expr(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  start: (List[Arg], List[(String, Span)]) = ([], [])
+  written = child_kind(n, NodeKind.LoopParamList).map(|l| children_of(l, NodeKind.LoopParam)).or([])
+  (args, names) = written.fold(start, |(args, names), param| {
+    value_node = children(param).find(|c| casts_to_expr(c.kind))
+    child_token(param, Kind.LowerName) match {
+      # A parameter without a name is reported by the syntax checks.
+      None -> {
+        if value_node.is_some() {
+          opt_expr(value_node, at)
+          ()
+        }
+        (args, names)
+      }
+      Some(t) -> {
+        name = text_of(t)
+        name_at = at_token(t)
+        (v, punned) = value_node match {
+          # A type with arguments written as the value is reported by the syntax checks.
+          Some(_) where has_child(param, NodeKind.Error) -> (alloc_expr(EMissing, name_at), False)
+          Some(e)                                        -> (loop_init(e, name), False)
+          None                                           -> (punned_value(name, name_at), True)
+        }
+        kept = if names.any(|(other, _)| other == name) {
+          names
+        } else {
+          [(name, name_at), ..names]
+        }
+        ([Arg(Some(Label(name, name_at)), v, punned), ..args], kept)
+      }
+    }
+  })
+  (name, name_at) = child_token(n, Kind.LowerName) match {
+    Some(t) -> (text_of(t), at_token(t))
+    None    -> ("", at)
+  }
+  local = alloc_local(name, LoopLocal, name_at)
+  push_scope()
+  if name != "" { bind_all([(name, local)]) }
+  push_scope()
+  outer = start_binder()
+  params = names.reverse().map(
+    |(param, param_at)| Param(bind(param, ParamLocal, param_at), None, None),
+  )
+  bind_all(end_binder(outer))
+  sig = signature(n, [], params, False)
+  region = enter_region()
+  body = opt_expr(child_kind(n, NodeKind.BlockExpr), at)
+  leave_region(region)
+  pop_scope()
+  pop_scope()
+  if name != "" { check_loop_uses(local, name, body) }
+  callee = alloc_expr(EPath(ResLocal(local)), name_at)
+  start_call = alloc_expr(ECall(callee, args.reverse()), at)
+  alloc_expr(EBlock(Block([SLocalFn(LocalFn(local, sig, body, at))], Some(start_call))), at)
+}
+
+## The initial value of a parameter. A type name written there (`loop go(i: Int)`) is E2106 with a
+## help that says where the type comes from.
+fn loop_init(n: Node, param: String) -> Int uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  count = world().diagnostics.length()
+  id = lower_expr(n)
+  edit_diagnostics(count, |d| {
+    is_type = ["type", "enum", "error", "type parameter"].any(
+      |kind| d.message.contains(", found #{kind} `"),
+    )
+    if d.span == at && d.code == "E2106" && is_type {
+      found = d.message.split(", ").last().or("")
+      help = "the parentheses of `loop` take initial values; the type of `#{param}` is inferred from its initial value"
+      Diag(message: "expected constructor, #{found}", help:, ..d)
+    } else {
+      d
+    }
+  })
+  id
+}
+
+## Why a position in the body of a loop is not a tail position, and where the construct that makes
+## it so is.
+type NotTail(why: String, at: Span, experimental: Bool)
+
+## Reports the uses of the name of a loop expression in its body: a call is allowed only in tail
+## position (E3111), and nothing else is (E3112).
+fn check_loop_uses(local: Int, name: String, body: Int) -> ()
+  uses { State[World], State[Program] } {
+  p = program()
+  loop_uses(p, local, body, None, []).reverse().each(|(at, not_tail)| {
+    not_tail match {
+      Some(NotTail(why, place, experimental)) -> {
+        note = if experimental { OPTION_ERROR_OPERATORS_NOTE } else { "" }
+        message = "call to `#{name}` is not in tail position"
+        add_diagnostic(Diag(at, "E3111", message, "", Some((place, why)), note))
+      }
+      None -> report(at, "E3112", "loop `#{name}` can only be called")
+    }
+  })
+}
+
+fn loop_uses(
+  p: Program,
+  local: Int,
+  id: Int,
+  pos: Option[NotTail],
+  found: List[(Span, Option[NotTail])],
+) -> List[(Span, Option[NotTail])] {
+  Expr(kind, at) = p.exprs.get(id).or(Expr(EMissing, Span(0, 0, 0)))
+  is_name = |e: Int| p.exprs.get(e).map(|x| x.kind) match {
+    Some(EPath(ResLocal(l))) -> l == local
+    _                        -> False
+  }
+  because = |why: String| Some(NotTail(why, at, False))
+  used = because("its result is used here")
+  argument = because("its result is an argument of this call")
+  in_args = |args: List[Arg], acc| args.fold(
+    acc,
+    |acc, a| loop_uses(p, local, a.value, argument, acc),
+  )
+  all_used = |ids: List[Int], acc| ids.fold(acc, |acc, e| loop_uses(p, local, e, used, acc))
+  called = |acc| pos match {
+    Some(_) -> [(at, pos), ..acc]
+    None    -> acc
+  }
+  in_arms = |arms: List[Arm], body_pos, acc| arms.fold(acc, |acc, arm| {
+    loop_uses(p, local, arm.body, body_pos, all_used(arm.guard.map(|g| [g]).or([]), acc))
+  })
+  kind match {
+    EPath(ResLocal(l)) where l == local -> [(at, None), ..found]
+    ECall(callee, args) -> {
+      after = if is_name(callee) { called(found) } else { all_used([callee], found) }
+      in_args(args, after)
+    }
+    # `x |> go` and `x |> go(a)` are calls to the name.
+    EBinary(OpPipe, lhs, rhs) -> {
+      after = loop_uses(p, local, lhs, argument, found)
+      if is_name(rhs) { called(after) } else { loop_uses(p, local, rhs, pos, after) }
+    }
+    EBinary(op, lhs, rhs) -> {
+      applied = because("`#{op_text(op)}` is applied to its result")
+      # The right side of `&&` and `||` is in the position of the whole.
+      right = if op == OpAnd || op == OpOr { pos } else { applied }
+      loop_uses(p, local, rhs, right, loop_uses(p, local, lhs, applied, found))
+    }
+    EUnary(op, operand) -> {
+      text = op match {
+        OpNot -> "!"
+        OpNeg -> "-"
+      }
+      loop_uses(p, local, operand, because("`#{text}` is applied to its result"), found)
+    }
+    EBlock(block)                       -> loop_uses_in_block(p, local, block, at, pos, found)
+    EIf(cond, then_branch, else_branch) -> {
+      after = loop_uses(p, local, then_branch, pos, all_used([cond], found))
+      else_branch match {
+        Some(e) -> loop_uses(p, local, e, pos, after)
+        None    -> after
+      }
+    }
+    EMatch(scrutinee, arms)             -> in_arms(arms, pos, all_used([scrutinee], found))
+    EEscape(target, arms) -> {
+      can_run_after = because("the arms of this `escape` can run after it")
+      after = loop_uses(p, local, target, can_run_after, found)
+      in_arms(arms, because("it is in an arm of this `escape`"), after)
+    }
+    EDivert(operand) -> {
+      why = Some(NotTail("postfix `!` matches on its result", at, True))
+      loop_uses(p, local, operand, why, found)
+    }
+    ERejoin(operand, tag) -> {
+      mark = if tag.is_some() { "?T?" } else { "?" }
+      why = "it is inside the target of the escape that this `#{mark}` stands for"
+      loop_uses(p, local, operand, Some(NotTail(why, at, True)), found)
+    }
+    EWith(handlers, body) -> {
+      after = handlers.fold(found, |acc, item| {
+        caps = [item.cap, item.by_cap].filter_map(|c| c.map(|(e, _)| e))
+        args = [item.args, item.by_init_args].filter_map(|a| a).flat_map(|a| a.args)
+        in_args(args, all_used(caps, acc))
+      })
+      loop_uses(p, local, body, because("the release of this `with` runs after it"), after)
+    }
+    ELambda(_, body) -> {
+      loop_uses(p, local, body, because("it is inside this anonymous function"), found)
+    }
+    EInterpolated(parts) -> all_used(
+      parts.filter_map(|part| {
+        part match {
+          SInterp(e) -> Some(e)
+          SText(_)   -> None
+        }
+      }),
+      found,
+    )
+    EField(base, _)                     -> all_used([base], found)
+    ETuple(elems)                       -> all_used(elems, found)
+    EList(elems, rest)                  -> all_used(elems.append(rest.map(|r| [r]).or([])), found)
+    EFail(e)                            -> all_used([e], found)
+    EAssert(e)                          -> all_used([e], found)
+    EUpdate(ctor, fields, base)         -> all_used([ctor, base, ..fields.map(|f| f.value)], found)
+    _                                   -> found
+  }
+}
+
+fn loop_uses_in_block(
+  p: Program,
+  local: Int,
+  block: Block,
+  at: Span,
+  pos: Option[NotTail],
+  found: List[(Span, Option[NotTail])],
+) -> List[(Span, Option[NotTail])] {
+  span_of = |e: Int| p.exprs.get(e).map(|x| x.span).or(at)
+  inner_loop = block.stmts match {
+    [SLocalFn(f)] -> keep(p.locals.get(f.local), |l| l.kind == LoopLocal).map(|l| (l.name, f.body))
+    _             -> None
+  }
+  call = block.tail.and_then(|t| p.exprs.get(t)).map(|e| e.kind)
+  (inner_loop, call) match {
+    # A loop expression in the body: its initial values are evaluated before it runs, and its body
+    # is the body of another function.
+    (Some((name, body)), Some(ECall(_, args))) -> {
+      init = Some(NotTail("its result is an initial value of this loop", at, False))
+      after = args.fold(found, |acc, a| loop_uses(p, local, a.value, init, acc))
+      loop_uses(p, local, body, Some(NotTail("it is inside loop `#{name}`", at, False)), after)
+    }
+    _ -> {
+      # Backwards, with the span of the statement after.
+      tail_at = block.tail.map(span_of).or(at)
+      (after, _) = block.stmts.reverse().fold((found, tail_at), |(acc, next), stmt| {
+        stmt match {
+          SLet(pat, _, value) -> {
+            pat_at = p.pats.get(pat).map(|x| x.span).or(at)
+            bound = Some(NotTail("its result is bound here", pat_at, False))
+            whole = Span(at.module, pat_at.start, Int.max(pat_at.end, span_of(value).end))
+            (loop_uses(p, local, value, bound, acc), whole)
+          }
+          SLocalFn(f) -> {
+            inside = Some(NotTail("it is inside this local function", f.span, False))
+            (loop_uses(p, local, f.body, inside, acc), f.span)
+          }
+          SExpr(e) -> {
+            later = Some(NotTail("this statement runs after it", next, False))
+            (loop_uses(p, local, e, later, acc), span_of(e))
+          }
+        }
+      })
+      block.tail match {
+        Some(t) -> loop_uses(p, local, t, pos, after)
+        None    -> after
+      }
+    }
+  }
+}
+
+fn op_text(op: BinaryOp) -> String {
+  op match {
+    OpAdd  -> "+"
+    OpSub  -> "-"
+    OpMul  -> "*"
+    OpDiv  -> "/"
+    OpRem  -> "%"
+    OpEq   -> "=="
+    OpNe   -> "!="
+    OpLt   -> "<"
+    OpLe   -> "<="
+    OpGt   -> ">"
+    OpGe   -> ">="
+    OpAnd  -> "&&"
+    OpOr   -> "||"
+    OpPipe -> "|>"
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# `for` and `break` (`[fn.for]`)
+
+## The definition `name` of `Std.Generator`. None without the bundled sources.
+fn generator_def(ns: Ns, name: String) -> Option[Int] uses { State[World] } {
+  Modules.lookup(world().map, ["Std", "Generator"]).and_then(|m| entry_of(m, ns, name)).map(
+    |e| e.target,
+  )
+}
+
+## Runs `lower` where a `break` does not reach the `for` outside.
+fn in_function(lower: fn() -> Int uses { State[Cx], State[World], State[Program] }) -> Int
+  uses { State[Cx], State[World], State[Program] } {
+  outer = cx().fors
+  upd(|c| Cx(fors: [FunctionBody, ..c.fors], ..c))
+  out = lower()
+  upd(|c| Cx(fors: outer, ..c))
+  out
+}
+
+fn break_expr(at: Span) -> Int uses { State[Cx], State[World], State[Program] } {
+  cx().fors match {
+    [ForBody(_), ..rest] -> {
+      upd(|c| Cx(fors: [ForBody(True), ..rest], ..c))
+      fail_break(at)
+    }
+    fors -> {
+      message = "`break` is only allowed inside `for`"
+      if fors.any(|f| f != FunctionBody) {
+        help = "an anonymous function, a local fn and the right side of `<-` are functions of their own; a `break` in them does not reach the `for` outside"
+        report_help(at, "E3113", message, help)
+      } else {
+        report(at, "E3113", message)
+      }
+      alloc_expr(EMissing, at)
+    }
+  }
+}
+
+fn fail_break(at: Span) -> Int uses { State[World], State[Program] } {
+  generator_def(NsCtor, "Break") match {
+    Some(ctor) -> alloc_expr(EFail(alloc_expr(EPath(ResDef(ctor)), at)), at)
+    None       -> alloc_expr(EMissing, at)
+  }
+}
+
+## `break` is not an error of the program, so an arm `_` around it does not catch it: an escape
+## with that arm and a `break` in its target gets the arm `Break -> fail Break` above it.
+fn escape_expr(n: Node) -> ExprKind uses { State[Cx], State[World], State[Program] } {
+  outer = cx().fors
+  outer match {
+    [ForBody(_), ..rest] -> upd(|c| Cx(fors: [ForBody(False), ..rest], ..c))
+    _                    -> ()
+  }
+  target = child_expr(n)
+  inner = cx().fors.head() == Some(ForBody(True))
+  if !inner { upd(|c| Cx(fors: outer, ..c)) }
+  written = arms(n, True)
+  wild = written.find_index(|arm| {
+    program().pats.get(arm.pat).map(|p| p.kind) match {
+      Some(PWild) -> True
+      _           -> False
+    }
+  })
+  passed = if inner { generator_def(NsCtor, "Break") } else { None }
+  (wild, passed) match {
+    (Some(i), Some(ctor)) -> {
+      word = child_token(n, Kind.EscapeKw).map(at_token).or(at_node(n))
+      pat = alloc_pat(PCtor(ResDef(ctor), None, False), word)
+      through = Arm(pat, None, fail_break(word))
+      EEscape(target, written.take(i).append([through, ..written.drop(i)]))
+    }
+    _ -> EEscape(target, written)
+  }
+}
+
+fn call_of(callee: Int, args: List[Int], at: Span) -> Int uses { State[Program] } {
+  alloc_expr(ECall(callee, args.map(|a| Arg(None, a, False))), at)
+}
+
+## `for p <- e { body }` is what it means in terms of `Std.Generator`, so the passes after name
+## resolution do not see it:
+##
+## ```text
+## with g = Generator(|out, _: ()| e(out)) {
+##   loop for() {
+##     g.next(()) match {
+##       Yielded(x) -> { p = x; body; for() }
+##       Done(_)    -> ()
+##     }
+##   }
+## }
+## ```
+##
+## `break` is `fail Break`: an error that no program can name, caught around the `with`, so the
+## releases on the way run and the generator is closed.
+fn for_expr(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  at = at_node(n)
+  exprs = children(n).filter(|c| is_expr(c.kind))
+  seq_at = exprs.head().map(at_node).or(at)
+  region = enter_region()
+  seq = in_function(|| opt_expr(exprs.head(), at))
+  leave_region(region)
+  generator = generator_of(seq, seq_at)
+  # The body.
+  region = enter_region()
+  push_scope()
+  outer = start_binder()
+  pat = children(n).find(|c| is_pat(c.kind)) match {
+    Some(p) -> lower_pat(p)
+    None    -> alloc_pat(PMissing, at)
+  }
+  bind_all(end_binder(outer))
+  fors = cx().fors
+  upd(|c| Cx(fors: [ForBody(False), ..c.fors], ..c))
+  body = opt_expr(exprs.get(1), at)
+  breaks = cx().fors.head() == Some(ForBody(True))
+  upd(|c| Cx(fors:, ..c))
+  pop_scope()
+  leave_region(region)
+  made = generator_def(NsType, "Generator").and_then(|e| program().twin_handlers.get(e))
+  yielded = generator_def(NsCtor, "Yielded")
+  done = generator_def(NsCtor, "Done")
+  (made, yielded, done, generator_def(NsCtor, "Break")) match {
+    (Some(made), Some(yielded), Some(done), Some(break_ctor)) -> {
+      word = first_significant_token(n).map(at_token).or(at)
+      g = alloc_local("_", PatParamLocal, word)
+      step = alloc_local("for", LoopLocal, word)
+      call_step = || call_of(alloc_expr(EPath(ResLocal(step)), word), [], word)
+      # `g.next(())`
+      next = alloc_expr(
+        EField(alloc_expr(EPath(ResLocal(g)), seq_at), Label("next", seq_at)),
+        seq_at,
+      )
+      next_call = call_of(next, [alloc_expr(EUnit, seq_at)], seq_at)
+      # The arms.
+      x = alloc_local("_", PatParamLocal, seq_at)
+      bind_x = alloc_pat(PBind(x), seq_at)
+      x_value = alloc_expr(EPath(ResLocal(x)), seq_at)
+      on_yield = alloc_expr(
+        EBlock(Block([SLet(pat, None, x_value), SExpr(body)], Some(call_step()))),
+        at,
+      )
+      one = |ctor: Int, arg: Int| alloc_pat(
+        PCtor(ResDef(ctor), Some([PatArg(None, arg)]), False),
+        word,
+      )
+      yielded_pat = one(yielded, bind_x)
+      done_pat = one(done, alloc_pat(PWild, word))
+      arms = [Arm(yielded_pat, None, on_yield), Arm(done_pat, None, alloc_expr(EUnit, word))]
+      step_body = alloc_expr(EMatch(next_call, arms), at)
+      f = LocalFn(step, FnSig([], [], None, None, None, False), step_body, at)
+      walk = alloc_expr(EBlock(Block([SLocalFn(f)], Some(call_step()))), at)
+      item = WithItem(
+        ResDef(made),
+        seq_at,
+        Some(g),
+        None,
+        None,
+        Some(SupplyArgs([Arg(None, generator, False)], seq_at)),
+        [],
+        None,
+        [],
+        None,
+        None,
+        None,
+        True,
+      )
+      with_all = alloc_expr(EWith([item], walk), at)
+      if breaks {
+        caught = alloc_pat(PCtor(ResDef(break_ctor), None, False), word)
+        alloc_expr(EEscape(with_all, [Arm(caught, None, alloc_expr(EUnit, word))]), at)
+      } else {
+        with_all
+      }
+    }
+    _ -> alloc_expr(EMissing, at)
+  }
+}
+
+## The body of the generator of a `for`: `|out, _: ()| e(out)`, and for an `e` written `|out| b`
+## that function with the input added.
+fn generator_of(seq: Int, at: Span) -> Int uses { State[Program] } {
+  unit = alloc_type(TUnit, at)
+  input = Param(alloc_local("_", PatParamLocal, at), Some(unit), None)
+  expr_of(seq).kind match {
+    ELambda([param], body) -> alloc_expr(ELambda([param, input], body), at)
+    _ -> {
+      out = alloc_local("out", ForSourceLocal, at)
+      body = call_of(seq, [alloc_expr(EPath(ResLocal(out)), at)], at)
+      alloc_expr(ELambda([Param(out, None, None), input], body), at)
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Patterns
+
+fn lower_pat(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  kind = n.kind match {
+    NodeKind.WildcardPat -> PWild
+    NodeKind.IdentPat -> child_token(n, Kind.LowerName) match {
+      Some(t) -> bound_pat(t)
+      None    -> PMissing
+    }
+    NodeKind.ConstPat -> child_token(n, Kind.UpperName) match {
+      Some(t) -> PConst(const_ref(t))
+      None    -> PMissing
+    }
+    NodeKind.LiteralPat  -> pat_literal(n)
+    NodeKind.VariantPat -> {
+      res = child_kind(n, NodeKind.Path).map(|p| ctor_path(p, True)).or(ResErr)
+      child_kind(n, NodeKind.PatArgList) match {
+        None -> PCtor(res, None, False)
+        Some(list) -> {
+          args = children(list).filter_map(|a| {
+            a.kind match {
+              NodeKind.FieldPat -> child_token(a, Kind.LowerName).map(
+                |t| field_pat(t, children(a).find(|c| is_pat(c.kind)), lower_pat),
+              )
+              kind where is_pat(kind) -> Some(PatArg(None, lower_pat(a)))
+              _ -> None
+            }
+          })
+          PCtor(res, Some(args), has_child(list, NodeKind.RestPat))
+        }
+      }
+    }
+    NodeKind.UnitPat     -> PUnit
+    NodeKind.TuplePat    -> PTuple(children(n).filter(|c| is_pat(c.kind)).map(lower_pat))
+    NodeKind.ListPat -> {
+      rest = child_kind(n, NodeKind.RestPat)
+      elems = children(n).filter(|c| is_pat(c.kind))
+      list_pat(elems, rest, rest.and_then(|r| child_token(r, Kind.LowerName)), lower_pat)
+    }
+    _                    -> PMissing
+  }
+  alloc_pat(kind, at_node(n))
+}
+
+fn bound_pat(t: Token) -> PatKind uses { State[Cx], State[World], State[Program] } {
+  PBind(bind(text_of(t), BindingLocal, at_token(t)))
+}
+
+## `name: pat`, or `name:` (which binds `name`).
+fn field_pat(
+  label: Token,
+  inner: Option[Node],
+  lower: fn(Node) -> Int uses { State[Cx], State[World], State[Program] },
+) -> PatArg
+  uses { State[Cx], State[World], State[Program] } {
+  at = at_token(label)
+  pat = inner match {
+    Some(p) -> lower(p)
+    None    -> alloc_pat(bound_pat(label), at)
+  }
+  PatArg(Some(Label(text_of(label), at)), pat)
+}
+
+## `[a, b, ..rest]`; `name` is the name after `..`.
+fn list_pat(
+  elems: List[Node],
+  rest: Option[Node],
+  name: Option[Token],
+  lower: fn(Node) -> Int uses { State[Cx], State[World], State[Program] },
+) -> PatKind
+  uses { State[Cx], State[World], State[Program] } {
+  # The names are bound in source order.
+  (before, after) = elems.partition(|e| rest.map(|r| e.start < r.start).or(True))
+  first = before.map(lower)
+  bound = rest.map(|r| {
+    ListRest(name.map(|t| bind(text_of(t), BindingLocal, at_token(t))), at_node(r))
+  })
+  PList(first.append(after.map(lower)), bound)
+}
+
+fn const_ref(t: Token) -> Res uses { State[Cx], State[World], State[Program] } {
+  name = text_of(t)
+  at = at_token(t)
+  value(name, at, Kind.UpperName) match {
+    ResDef(d) where kind_of(d) != ConstKind -> {
+      wrong_kind(at, name, "constant", describe(kind_of(d)))
+      ResErr
+    }
+    res -> res
+  }
+}
+
+## The left side of a binding was parsed as an expression; it is reinterpreted as a pattern. Shapes
+## that are not patterns are already reported by the syntax checks.
+fn expr_pat(n: Node) -> Int uses { State[Cx], State[World], State[Program] } {
+  if n.kind == NodeKind.ParenExpr {
+    first_expr(n) match {
+      Some(inner) -> expr_pat(inner)
+      None        -> alloc_pat(PMissing, at_node(n))
+    }
+  } else {
+    kind = expr_pat_kind(n)
+    alloc_pat(kind, at_node(n))
+  }
+}
+
+fn expr_pat_kind(n: Node) -> PatKind uses { State[Cx], State[World], State[Program] } {
+  n.kind match {
+    NodeKind.UnderscoreExpr -> PWild
+    NodeKind.NameRef -> first_significant_token(n) match {
+      Some(t) where t.kind == Kind.LowerName -> bound_pat(t)
+      Some(t) where t.kind == Kind.UpperName -> PConst(const_ref(t))
+      _                                      -> PMissing
+    }
+    Tree.Literal            -> literal_expr_pat(n)
+    NodeKind.String         -> literal_expr_pat(n)
+    NodeKind.PrefixExpr     -> pat_literal(n)
+    NodeKind.UnitExpr       -> PUnit
+    NodeKind.PathExpr -> child_kind(n, NodeKind.Path) match {
+      Some(p) -> PCtor(ctor_path(p, True), None, False)
+      None    -> PMissing
+    }
+    NodeKind.CallExpr -> {
+      callee = keep(first_expr(n), |c| c.kind == NodeKind.PathExpr)
+      res = callee.and_then(|c| child_kind(c, NodeKind.Path)).map(|p| ctor_path(p, True)).or(ResErr)
+      list = child_kind(n, NodeKind.ArgList)
+      args = list.map(children).or([]).filter_map(|a| {
+        a.kind match {
+          NodeKind.NamedArg -> child_token(a, Kind.LowerName).map(
+            |t| field_pat(t, first_expr(a), expr_pat),
+          )
+          kind where is_expr(kind) -> Some(PatArg(None, expr_pat(a)))
+          _ -> None
+        }
+      })
+      PCtor(res, Some(args), list.map(|l| has_child(l, NodeKind.SpreadArg)).or(False))
+    }
+    NodeKind.TupleExpr      -> PTuple(children(n).filter(|c| is_expr(c.kind)).map(expr_pat))
+    NodeKind.ListExpr -> {
+      rest = child_kind(n, NodeKind.RestExpr)
+      name = rest.and_then(|r| child_kind(r, NodeKind.NameRef)).and_then(first_significant_token)
+      elems = children(n).filter(|c| is_expr(c.kind))
+      list_pat(elems, rest, keep(name, |t| t.kind == Kind.LowerName), expr_pat)
+    }
+    _                       -> PMissing
+  }
+}
+
+fn literal_expr_pat(n: Node) -> PatKind uses { State[Cx], State[World], State[Program] } {
+  expr_of(lower_expr(n)).kind match {
+    ELit(lit) -> PLit(lit)
+    _         -> PMissing
+  }
+}
+
+fn pat_literal(n: Node) -> PatKind uses { State[Cx] } {
+  sign = if has_token(n, Kind.Minus) { "-" } else { "" }
+  tokens(n).find(|t| t.kind == Kind.IntLit || t.kind == Kind.FloatLit) match {
+    Some(t) where t.kind == Kind.IntLit -> PLit(LInt("#{sign}#{digits_of(t)}"))
+    Some(t)                             -> PLit(LFloat("#{sign}#{digits_of(t)}"))
+    None                                -> PLit(LString(whole_text(n)))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Parameters and signatures
+
+## `-> T fails E uses { R }` of a fn, operation or local fn.
+fn signature(n: Node, params_in: List[TypeParam], params: List[Param], is_suspend: Bool) -> FnSig
+  uses { State[Cx], State[World], State[Program] } {
+  ret = ret_type(n)
+  fails = child_kind(n, NodeKind.FailsClause).map(error_set)
+  uses = child_kind(n, NodeKind.UsesClause).map(effect_set)
+  FnSig(params_in, params, ret, fails, uses, is_suspend)
+}
+
+## The parameters of a param list, added to the current scope.
+fn params_of(list: Option[Node], kind: LocalKind) -> List[Param]
+  uses { State[Cx], State[World], State[Program] } {
+  outer = start_binder()
+  params = list.map(|l| children_of(l, Tree.Param)).or([]).filter_map(|param| {
+    # `self` of impls and traits; elsewhere it is reported here.
+    named = child_token(param, Kind.LowerName) match {
+      Some(t) -> Some((t, kind))
+      None    -> child_token(param, Kind.SelfKw).map(|t| (check_self(t), SelfLocal))
+    }
+    named.map(|(t, kind)| {
+      ty = param_type(param).map(lower_type)
+      local = bind(text_of(t), kind, at_token(t))
+      Param(local, ty, annotation(param, "borrowed").map(at_node))
+    })
+  })
+  bind_all(end_binder(outer))
+  params
+}
+
+## Reports the parameter `self` outside traits and impls.
+fn check_self(t: Token) -> Token uses { State[Cx], State[World] } {
+  if !cx().self_type {
+    report(at_token(t), "E2108", "`self` can only be used in handlers, impls, and traits")
+  }
+  t
+}
+
+## The type of a parameter: the first node after `:`.
+fn param_type(param: Node) -> Option[Node] {
+  child_token(param, Kind.Colon).and_then(|colon| children(param).find(|n| n.start >= colon.end))
+}
+
+## The pattern of a parameter that has no name: the first node before `:`.
+fn param_pattern(param: Node) -> Option[Node] {
+  end = child_token(param, Kind.Colon).map(|t| t.start).or(param.end)
+  children(param).find(|n| n.end <= end)
+}
+
+## Parameters that can be patterns. One becomes a hidden parameter and a binding `pattern =
+## parameter` at the head of the body. The names of all parameters share one binder (E2109).
+fn pattern_params(list: Option[Node], kind: LocalKind) -> (List[Param], List[Stmt])
+  uses { State[Cx], State[World], State[Program] } {
+  outer = start_binder()
+  start: (List[Param], List[Stmt]) = ([], [])
+  nodes = list.map(|l| children_of(l, Tree.Param)).or([])
+  (params, lets) = nodes.fold(start, |(ps, ls), param| {
+    ty = param_type(param).map(lower_type)
+    named = child_token(param, Kind.LowerName) match {
+      Some(t) -> Some((t, kind))
+      None    -> child_token(param, Kind.SelfKw).map(|t| (check_self(t), SelfLocal))
+    }
+    (named, param_pattern(param)) match {
+      (Some((t, kind)), _) -> ([Param(bind(text_of(t), kind, at_token(t)), ty, None), ..ps], ls)
+      (None, None)         -> (ps, ls)
+      (None, Some(node)) -> {
+        at = at_node(node)
+        pat = lower_pat(node)
+        local = alloc_local(node_text(node), PatParamLocal, at)
+        # `_` binds nothing and always matches, so it needs no binding.
+        lets = if node.kind == NodeKind.WildcardPat {
+          ls
+        } else {
+          [SLet(pat, None, alloc_expr(EPath(ResLocal(local)), at)), ..ls]
+        }
+        ([Param(local, ty, None), ..ps], lets)
+      }
+    }
+  })
+  bind_all(end_binder(outer))
+  (params.reverse(), lets.reverse())
+}
+
+## The params and the body of an fn of a handler or an impl, whose params can be patterns.
+fn op_body(f: Node) -> (List[Param], Option[Int])
+  uses { State[Cx], State[World], State[Program] } {
+  push_scope()
+  (params, lets) = pattern_params(child_kind(f, NodeKind.ParamList), ParamLocal)
+  body = child_kind(f, NodeKind.BlockExpr).map(|b| with_lets(lets, lower_expr(b)))
+  pop_scope()
+  (params, body)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Declarations
+
+pub fn lower_item(p: Pending) -> () uses { State[World], State[Program] } {
+  uses = Uses([], IntMap.empty(), 0, 0)
+  start = Cx(
+    p.module,
+    world().srcs.get(p.module).or(Bytes.empty()),
+    [],
+    [],
+    [],
+    [],
+    False,
+    None,
+    None,
+    [],
+    [],
+    None,
+    [],
+    IntMap.empty(),
+    uses,
+  )
+  State.run(start, || {
+    item = declaration(p)
+    set_item(p.def, item)
+    report_deprecated_uses()
+  })
+  ()
+}
+
+fn declaration(p: Pending) -> Item uses { State[Cx], State[World], State[Program] } {
+  n = p.item
+  n.kind match {
+    NodeKind.FnDecl -> {
+      check_intrinsic(p.module, n, !has_child(n, NodeKind.BlockExpr))
+      IFn(fn_item(p.def, n))
+    }
+    NodeKind.TypeDecl    -> type_item(p.def, p.ctor, n)
+    NodeKind.EnumDecl    -> enum_item(p.def, p.children, n)
+    NodeKind.ErrorDecl -> {
+      fields = fields_of(named_fields(child_kind(n, NodeKind.FieldList)))
+      IError(ErrorItem(fields, derives_of(n)))
+    }
+    NodeKind.ConstDecl -> {
+      ty = if has_token(n, Kind.Colon) {
+        children(n).find(|c| c.kind != NodeKind.Annotation).map(lower_type)
+      } else {
+        None
+      }
+      IConst(
+        ConstItem(ty, opt_expr(children(n).filter(|c| casts_to_expr(c.kind)).last(), at_node(n))),
+      )
+    }
+    NodeKind.EffectDecl  -> effect_item(p.def, p.children, n)
+    NodeKind.HandlerDecl -> handler_item(p.def, p.ctor, n)
+    NodeKind.LayerDecl   -> layer_item(n)
+    NodeKind.TraitDecl   -> trait_item(p.children, n)
+    _                    -> impl_item(p.def, n)
+  }
+}
+
+fn layer_item(n: Node) -> Item uses { State[Cx], State[World], State[Program] } {
+  push_scope()
+  params = params_of(child_kind(n, NodeKind.ParamList), ParamLocal)
+  supplies = child_kind(n, NodeKind.ItemList).map(children).or([]).filter(|c| is_supply(c.kind))
+  members = supplies.filter_map(|s| {
+    supplied(s, ExpectHandlerOrLayer).map(|sup| {
+      res = sup.label match {
+        Some(label) -> {
+          wrong_kind(sup.span, def_of(label).name, "handler or layer", "effect")
+          ResErr
+        }
+        None -> sup.res
+      }
+      LayerMember(res, sup.span, sup.cap, sup.args, sup.ty_args)
+    })
+  })
+  pop_scope()
+  ILayer(LayerItem(params, members))
+}
+
+fn fn_item(def: Int, f: Node) -> FnItem uses { State[Cx], State[World], State[Program] } {
+  outer = cx().type_params
+  tps = type_params(def, child_kind(f, NodeKind.TypeParamList))
+  push_scope()
+  params = params_of(child_kind(f, NodeKind.ParamList), ParamLocal)
+  sig = signature(f, tps, params, has_token(f, Kind.SuspendKw))
+  body = child_kind(f, NodeKind.BlockExpr).map(lower_expr)
+  pop_scope()
+  set_type_params(outer)
+  entries = annotations(f).filter(|a| is_named(a, "entry")).map(
+    |a| EntryAttr(entry_adapter(a), at_node(a)),
+  )
+  # A test: `@test` without arguments on a fn without parameters with a body.
+  test_attr = annotation(f, "test")
+  well_formed = test_attr.map(|a| !has_child(a, NodeKind.AnnotArgList)).or(False)
+  FnItem(
+    sig,
+    body,
+    has_annotation(f, "external"),
+    has_child(f, NodeKind.PureMark),
+    external_attrs(f, "external"),
+    has_annotation(f, "intrinsic"),
+    external_attrs(f, "export"),
+    entries,
+    well_formed && params.is_empty() && body.is_some(),
+  )
+}
+
+fn external_attrs(f: Node, name: String) -> List[ExternalAttr] uses { State[Cx] } {
+  attrs(f, name).map(|(target, args, a)| ExternalAttr(target, args, at_node(a)))
+}
+
+## What the argument of `@entry(T)` names, looked up as a value. None if the argument is not one
+## name or path.
+fn entry_adapter(a: Node) -> Option[Res] uses { State[Cx], State[World], State[Program] } {
+  annotation_args(a).filter(|n| n.kind == NodeKind.AnnotArg) match {
+    [arg] -> child_kind(arg, NodeKind.AnnotPath) match {
+      Some(path) -> {
+        names = child_tokens(path).filter(|t| t.kind == Kind.TypeName || t.kind == Kind.LowerName)
+        (prefix, last) = split_last(names)
+        last.map(|last| {
+          # `@entry(Http.)` is reported by the parser.
+          found = if last.kind == Kind.LowerName {
+            resolve_prefix(prefix).and_then(
+              |left| member_of_left(left, NsValue, text_of(last), at_token(last)),
+            )
+          } else {
+            None
+          }
+          found.map(ResDef).or(ResErr)
+        })
+      }
+      None -> child_tokens(arg).filter(|t| !is_trivia(t.kind)) match {
+        [t] where t.kind == Kind.LowerName && !has_children(arg) -> Some(
+          value(text_of(t), at_token(t), Kind.LowerName),
+        )
+        _ -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+fn named_fields(list: Option[Node]) -> Option[List[FieldDef]]
+  uses { State[Cx], State[World], State[Program] } {
+  start: (List[FieldDef], List[(String, Span)]) = ([], [])
+  list.map(|l| {
+    (fields, _) = children_of(l, NodeKind.Field).fold(start, |(acc, seen), field| {
+      child_token(field, Kind.LowerName) match {
+        None -> (acc, seen)
+        Some(t) -> {
+          name = text_of(t)
+          at = at_token(t)
+          first = seen.find(|(n, _)| n == name).map(|(_, s)| s)
+          if first.is_some() { duplicate(at, name, first) }
+          ty = children(field).find(|n| n.kind != NodeKind.Annotation) match {
+            Some(node) -> lower_type(node)
+            None       -> alloc_type(TMissing, at)
+          }
+          ([FieldDef(name, ty, at, string_attr(field, "key")), ..acc], [(name, at), ..seen])
+        }
+      }
+    })
+    fields.reverse()
+  })
+}
+
+fn fields_of(fields: Option[List[FieldDef]]) -> Fields {
+  fields.map(NamedFields).or(NoFields)
+}
+
+fn derives_of(n: Node) -> List[(Res, Span)] uses { State[Cx], State[World], State[Program] } {
+  child_kind(n, NodeKind.DeriveClause).map(traits_in).or([])
+}
+
+## The effect of `uses { E }` on a type or an enum.
+fn bound_of(n: Node) -> Option[EffectRef] uses { State[Cx], State[World], State[Program] } {
+  child_kind(n, NodeKind.UsesClause).and_then(|clause| effect_set(clause).items.head())
+}
+
+fn type_item(def: Int, ctor: Option[Int], t: Node) -> Item
+  uses { State[Cx], State[World], State[Program] } {
+  tps = type_params(def, child_kind(t, NodeKind.TypeParamList))
+  fields = fields_of(named_fields(child_kind(t, NodeKind.FieldList)))
+  derives = derives_of(t)
+  bound = bound_of(t)
+  ctor match {
+    Some(c) -> set_item(c, ICtor(CtorItem(def, fields)))
+    None    -> ()
+  }
+  # Outside the bundled sources, `@intrinsic` is E2201 and the type stays a user type.
+  IType(TypeItem(tps, ctor, fields, derives, bound, is_built_in(t)))
+}
+
+fn is_built_in(n: Node) -> Bool uses { State[Cx], State[World] } {
+  has_annotation(n, "intrinsic") && is_core_module(cx().module)
+}
+
+fn enum_item(def: Int, variants: List[Int], e: Node) -> Item
+  uses { State[Cx], State[World], State[Program] } {
+  tps = type_params(def, child_kind(e, NodeKind.TypeParamList))
+  # Variants with unreadable names were skipped during collection.
+  nodes = child_kind(e, NodeKind.VariantList).map(|l| children_of(l, NodeKind.Variant)).or(
+    [],
+  ).filter(|v| decl_name(v).is_some())
+  variants.zip(nodes).each(|(variant, node)| {
+    fields = named_fields(child_kind(node, NodeKind.FieldList)) match {
+      Some(fs) -> NamedFields(fs)
+      None -> child_kind(node, NodeKind.TupleFieldList).map(children).or([]) match {
+        []    -> NoFields
+        types -> PositionalFields(types.map(lower_type))
+      }
+    }
+    set_item(variant, ICtor(CtorItem(def, fields)))
+  })
+  derives = derives_of(e)
+  IEnum(EnumItem(tps, variants, derives, bound_of(e), nodes.map(|v| string_attr(v, "tag"))))
+}
+
+fn effect_item(def: Int, members: List[Int], e: Node) -> Item
+  uses { State[Cx], State[World], State[Program] } {
+  # An effect's type parameters are usable in its operation signatures.
+  tps = type_params(def, child_kind(e, NodeKind.TypeParamList))
+  (handler_members, ops) = members.partition(|d| kind_of(d) == MemberKind)
+  # The definition whose name is the token of `kind` in `node`.
+  defined = |defs: List[Int], node: Node, kind: Kind| child_token(node, kind).and_then(
+    |t| defs.find(|d| def_of(d).span == Some(at_token(t))),
+  )
+  body_items(e, NodeKind.MemberSig).each(|m| {
+    defined(handler_members, m, Kind.TypeName) match {
+      None -> ()
+      Some(member_def) -> {
+        push_scope()
+        params = params_of(child_kind(m, NodeKind.ParamList), ParamLocal)
+        sig = signature(m, [], params, has_token(m, Kind.SuspendKw))
+        pop_scope()
+        set_item(member_def, IMember(MemberItem(sig, handler_effects(m))))
+      }
+    }
+  })
+  body_items(e, NodeKind.OpSig).each(|op| {
+    defined(ops, op, Kind.LowerName) match {
+      None -> ()
+      Some(op_def) -> {
+        outer = cx().type_params
+        op_params = type_params(op_def, child_kind(op, NodeKind.TypeParamList))
+        push_scope()
+        params = params_of(child_kind(op, NodeKind.ParamList), ParamLocal)
+        sig = signature(op, op_params, params, has_token(op, Kind.SuspendKw))
+        pop_scope()
+        set_type_params(outer)
+        set_item(op_def, IOp(OpItem(sig)))
+      }
+    }
+  })
+  label = child_kind(e, NodeKind.EffectLabel).map(|l| {
+    base = child_kind(l, NodeKind.Path).map(|p| resolve_type(p, ExpectEffect)).or(ResErr)
+    default = child_tokens(l).any(|t| t.kind == Kind.LowerName && text_of(t) == "default")
+    LabelOf(base, at_node(l), type_args(l), default)
+  })
+  IEffect(EffectItem(tps, ops, handler_members, is_built_in(e), label))
+}
+
+fn handler_item(def: Int, ctor: Option[Int], h: Node) -> Item
+  uses { State[Cx], State[World], State[Program] } {
+  outer = cx()
+  inner = world().inner_handlers.get(def).or([]).map(|(d, _)| def_of(d).name)
+  upd(|c| Cx(current: Some((def, ctor)), inner_names: inner.append(c.inner_names), ..c))
+  item = handler_body(def, ctor, h)
+  upd(|c| {
+    Cx(current: outer.current, inner_names: outer.inner_names, type_params: outer.type_params, ..c)
+  })
+  item
+}
+
+## The inner handlers of `def`, lowered as handlers of their own. Each implements the handler
+## member of the outer handler's effect with its name.
+fn inner_handlers(def: Int, effects: List[EffectRef], h: Node) -> List[Int]
+  uses { State[Cx], State[World], State[Program] } {
+  inner = world().inner_handlers.get(def).or([])
+  nodes = body_items(h, NodeKind.HandlerDecl).filter(|it| decl_name(it).is_some())
+  inner.zip(nodes).map(|((inner_def, inner_ctor), node)| {
+    d = def_of(inner_def)
+    m = member_of_effects(effects, d.name, d.span.or(at_node(node)), True)
+    handler_item(inner_def, inner_ctor, node) match {
+      IHandler(it) -> set_item(inner_def, IHandler(HandlerItem(member: Some(m), ..it)))
+      _            -> ()
+    }
+    inner_def
+  })
+}
+
+fn handler_body(def: Int, ctor: Option[Int], h: Node) -> Item
+  uses { State[Cx], State[World], State[Program] } {
+  tps = type_params(def, child_kind(h, NodeKind.TypeParamList))
+  fields = named_fields(child_kind(h, NodeKind.FieldList))
+  ctor match {
+    Some(c) -> set_item(c, ICtor(CtorItem(def, fields_of(fields))))
+    None    -> ()
+  }
+  written = fields.or([])
+  effects = handler_effects(h)
+  is_intrinsic = declares_only(h) && is_built_in(h)
+  # `init` builds the handler value; its parameters are in scope in its body only.
+  init_params_node = body_item(h, NodeKind.HandlerInit).and_then(
+    |i| child_kind(i, NodeKind.ParamList),
+  )
+  (init_params, init) = (item_block(h, NodeKind.HandlerInit), init_params_node) match {
+    (None, None) where is_intrinsic -> ([], None)
+    (block, list) -> {
+      push_scope()
+      ps = params_of(list, ParamLocal)
+      outer = cx().init_of
+      d = def_of(def)
+      inner = d.parent.map(|p| kind_of(p) == HandlerKind).or(False)
+      init_of = ctor.map(|c| InitOf(c, inner, d.name, written.map(|f| f.name)))
+      upd(|c| Cx(init_of:, ..c))
+      body = block.map(lower_expr)
+      upd(|c| Cx(init_of: outer, ..c))
+      pop_scope()
+      (ps, body)
+    }
+  }
+  # The fields of a built-in handler are the parameters of its init, which the runtime implements
+  # (`Queue(capacity: 100)`); it has no value to hold them in.
+  moved = is_intrinsic && init_params_node.is_none()
+  init_params = if moved {
+    written.map(|f| Param(alloc_local(f.name, ParamLocal, f.span), Some(f.ty), None))
+  } else {
+    init_params
+  }
+  release = item_block(h, NodeKind.HandlerRelease).map(|b| {
+    push_scope()
+    local = implicit_self(def)
+    body = lower_expr(b)
+    pop_scope()
+    (local, body)
+  })
+  ops = body_items(h, NodeKind.FnDecl).filter_map(|f| {
+    child_token(f, Kind.LowerName).map(|t| {
+      name = text_of(t)
+      at = at_token(t)
+      op = member_of_effects(effects, name, at, False)
+      check_intrinsic(cx().module, f, False)
+      push_scope()
+      self_local = implicit_self(def)
+      (params, body) = op_body(f)
+      pop_scope()
+      HandlerOp(
+        Label(name, at),
+        op,
+        has_token(f, Kind.SuspendKw),
+        delegation(f).is_some(),
+        self_local,
+        params,
+        body,
+      )
+    })
+  })
+  inner = inner_handlers(def, effects, h)
+  IHandler(
+    HandlerItem(
+      tps,
+      effects,
+      if moved { [] } else { written },
+      ctor,
+      init,
+      init_params,
+      release,
+      ops,
+      inner,
+      None,
+      is_intrinsic,
+    ),
+  )
+}
+
+## The implicit `self` of handler operations and `release`, located at the handler's name.
+fn implicit_self(owner: Int) -> Int uses { State[Cx], State[Program] } {
+  local = alloc_local("self", SelfLocal, def_of(owner).span.or(Span(cx().module, 0, 0)))
+  bind_all([("self", local)])
+  local
+}
+
+## The effects after the `:` of a handler or a handler member.
+fn handler_effects(n: Node) -> List[EffectRef]
+  uses { State[Cx], State[World], State[Program] } {
+  children_of(n, NodeKind.HandlerEffect).map(|e| {
+    child_kind(e, NodeKind.Path) match {
+      Some(path) -> effect_at(e, path)
+      None       -> EffectRef(ResErr, type_args(e), at_node(e))
+    }
+  })
+}
+
+## The operation (or, with `members`, the handler member) `name` that a handler implements, looked
+## up in each of its effects in order. Not found is E2102. Nothing is reported when an effect did
+## not resolve or is a label.
+fn member_of_effects(effects: List[EffectRef], name: String, at: Span, members: Bool) -> Res
+  uses { State[World], State[Program] } {
+  wanted = |kind: DefKind| (kind == MemberKind) == members
+  owners = effects.filter_map(|e| {
+    e.res match {
+      ResDef(d) where !world().labels.contains(d) -> Some(d)
+      _                                           -> None
+    }
+  })
+  if owners.is_empty() || owners.length() != effects.length() {
+    ResErr
+  } else {
+    owners.filter_map(|e| keep(member(e, name), |d| wanted(kind_of(d)))).head() match {
+      Some(d) -> ResDef(d)
+      None -> {
+        owner = String.join(owners.map(|e| def_of(e).name), " + ")
+        undefined_member(
+          at,
+          name,
+          "effect `#{owner}`",
+          owners.flat_map(|e| member_names(e, wanted)),
+        )
+        ResErr
+      }
+    }
+  }
+}
+
+fn trait_item(fns: List[Int], t: Node) -> Item uses { State[Cx], State[World], State[Program] } {
+  supertraits = traits_in(t)
+  upd(|c| Cx(self_type: True, ..c))
+  body_items(t, NodeKind.FnDecl).each(|f| {
+    named = child_token(f, Kind.LowerName).and_then(
+      |t| fns.find(|d| def_of(d).span == Some(at_token(t))),
+    )
+    named match {
+      Some(def) -> {
+        check_intrinsic(cx().module, f, False)
+        item = fn_item(def, f)
+        set_item(def, ITraitFn(item))
+      }
+      None -> ()
+    }
+  })
+  ITrait(TraitItem(supertraits, fns))
+}
+
+fn impl_item(def: Int, i: Node) -> Item uses { State[Cx], State[World], State[Program] } {
+  trait_ref = child_kind(i, NodeKind.Path).map(|p| resolve_type(p, ExpectTrait)).or(ResErr)
+  head = child_kind(i, NodeKind.ImplType)
+  # `impl Map[K: Eq, V: Eq]: Eq` declares `K` and `V` for the impl.
+  (tps, malformed) = type_params_in(
+    def,
+    head.and_then(|n| child_kind(n, NodeKind.TypeParamList)),
+    True,
+  )
+  # The type is the name applied to its own type parameters (`Map[K, V]`).
+  self_ty = head.map(|node| {
+    at = at_node(node)
+    if malformed {
+      words = node_text(node).split("\n").flat_map(|l| l.split(" ")).map(String.trim)
+      text = String.join(words.filter(|w| w != ""), " ")
+      message = "impl head must be a type with distinct type parameters: `#{text}`"
+      report(at, "E3303", message)
+    }
+    res = child_kind(node, NodeKind.Path).map(|p| resolve_type(p, ExpectType)).or(ResErr)
+    args = tps.map(|p| alloc_type(TPath(ResDef(p.def), []), def_of(p.def).span.or(at)))
+    alloc_type(TPath(res, args), at)
+  })
+  upd(|c| Cx(self_type: True, ..c))
+  start: (List[ImplFn], List[(String, Span)]) = ([], [])
+  (fns, _) = body_items(i, NodeKind.FnDecl).fold(start, |(acc, seen), f| {
+    child_token(f, Kind.LowerName) match {
+      None -> (acc, seen)
+      Some(t) -> {
+        name = text_of(t)
+        at = at_token(t)
+        # Like a trait's functions, an impl's cannot repeat a name.
+        first = seen.find(|(n, _)| n == name).map(|(_, s)| s)
+        if first.is_some() { duplicate(at, name, first) }
+        trait_fn = trait_member(trait_ref, name, at)
+        check_intrinsic(cx().module, f, False)
+        fn_def = alloc_def(name, at, ImplFnKind, Some(def))
+        (params, body) = op_body(f)
+        done = ImplFn(fn_def, Label(name, at), trait_fn, delegation(f).is_some(), params, body)
+        ([done, ..acc], if first.is_some() { seen } else { [(name, at), ..seen] })
+      }
+    }
+  })
+  IImpl(ImplItem(trait_ref, tps, self_ty, malformed, fns.reverse()))
+}
+
+## A function of a trait. Reports if not found.
+fn trait_member(owner: Res, name: String, at: Span) -> Res uses { State[World], State[Program] } {
+  owner match {
+    ResDef(t) -> member(t, name) match {
+      Some(d) -> ResDef(d)
+      None -> {
+        undefined_member(at, name, "trait `#{def_of(t).name}`", member_names(t, |_| True))
+        ResErr
+      }
+    }
+    _ -> ResErr
+  }
+}

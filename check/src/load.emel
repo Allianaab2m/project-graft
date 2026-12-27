@@ -1,0 +1,620 @@
+## The modules of a check: decides the source root from the path, collects the modules, reads and
+## parses the reached ones, and checks the import graph. Follows `check` of `pipeline.rs`,
+## `project/` and `graph.rs` of the reference implementation.
+##
+## Paths stay as given (relative or absolute); `Pome.toml` is looked for in the given directory
+## and above it through `..`.
+import Std.Array
+import IntMap
+import IntMap.{IntMap}
+import Std.Bytes
+import Std.Bytes.{Bytes}
+import Std.FileSystem.{FileSystem}
+import Std.Path
+import Syntax.Cst
+import Syntax.Cst.{
+  Node,
+  children,
+  child_token,
+  descendants,
+  significant_children,
+  tokens,
+  NodeElement,
+}
+import Syntax.Parse
+import Syntax.Source.{slice}
+import Syntax.Token.{Kind}
+import Syntax.Tree.{NodeKind}
+import Dependencies
+import Manifest
+import Modules
+import Modules.{
+  CORE,
+  ModuleMap,
+  FileDiagnostic,
+  HostRoot,
+  display,
+  get,
+  lookup,
+  lookup_from,
+  is_core,
+  is_test_only,
+  is_under_rootstock,
+}
+import Table
+
+pub enum Severity {
+  Error
+  Warning
+} derive Eq
+
+## A diagnostic of a check. `range` is None for one about a whole file or directory, and `file` is
+## "" for one without a place. `help` and `note` are "" for none.
+pub type Checked(
+  severity: Severity,
+  code: String,
+  file: String,
+  range: Option[(Int, Int)],
+  message: String,
+  help: String,
+  note: String,
+)
+
+fn failure(code: String, file: String, range: Option[(Int, Int)], message: String) -> Checked {
+  Checked(Error, code, file, range, message, "", "")
+}
+
+## An import of a module: the path's segments and the range of the path.
+type ImportOf(path: List[String], start: Int, end: Int)
+
+## `library_only` for a project checked whole whose entry is `src/lib.emel`: it has no `main`.
+## `tests` is the test root, if the project has one, and `base` the project directory.
+type Input(
+  root: String,
+  entry: Option[String],
+  single_file: Bool,
+  library_only: Bool,
+  base: String,
+  tests: Option[String],
+)
+
+## Why a path cannot be checked (`Input::resolve`), with its code.
+enum Resolved {
+  Resolved(input: Input)
+  Rejected(diagnostic: Checked)
+}
+
+## Where the modules of `path` come from (`Input::resolve`): the project of the nearest
+## `Pome.toml`, whose source root is `src`, or the directory of a single file.
+fn input(path: String, here: String) -> Resolved uses { FileSystem } {
+  fs <- FileSystem
+  is_file = !fs.is_directory(path)
+  # A file without a directory is in the current one, whose files are joined with "".
+  start = if is_file { Path.parent(path).or("") } else { path }
+  project_of(start) match {
+    _ where !fs.exists(path) -> Rejected(failure("E9001", "", None, "`#{path}` not found"))
+    Some(project) -> {
+      root = Path.join(project, "src")
+      tests = Path.join(project, "test")
+      # Only the project itself, or a file or directory under its source or test root. The path is written as
+      # those under the root are: from `src`, `main.emel` is `../src/main.emel`.
+      place = absolute(path, here)
+      written = [root, tests].filter_map(|dir| below(place, absolute(dir, here), dir)).head()
+      inside = written.is_some() || (!is_file && place == absolute(project, here))
+      entry = if is_file {
+        written
+      } else if fs.exists(Path.join(root, "main.emel")) {
+        Some(Path.join(root, "main.emel"))
+      } else if fs.exists(Path.join(root, "lib.emel")) {
+        Some(Path.join(root, "lib.emel"))
+      } else {
+        None
+      }
+      library_only = !is_file && entry == Some(Path.join(root, "lib.emel"))
+      if inside {
+        test_root = if fs.is_directory(tests) { Some(tests) } else { None }
+        Resolved(Input(root, entry, False, library_only, project, test_root))
+      } else {
+        kind = if is_file { "file" } else { "directory" }
+        Rejected(
+          Checked(
+            Error,
+            "E2006",
+            "",
+            None,
+            "#{kind} `#{path}` is outside the source root `src`",
+            "",
+            "source files of a project (the directory with Pome.toml) go under src/, and those only the tests use under test/; pass the project directory, or a file or directory under one of them",
+          ),
+        )
+      }
+    }
+    None where is_file -> Resolved(Input(start, Some(path), True, False, start, None))
+    None -> Rejected(
+      Checked(
+        Error,
+        "E2301",
+        "",
+        None,
+        "no Pome.toml found in `#{path}` or its parent directories",
+        "",
+        "put a Pome.toml (it may be empty) in the project directory, or pass a single file",
+      ),
+    )
+  }
+}
+
+fn absolute(path: String, here: String) -> String {
+  Dependencies.normalize(Path.join(here, path))
+}
+
+## If `path` is `dir` or under it, `path` with `written` for `dir`.
+fn below(path: String, dir: String, written: String) -> Option[String] {
+  d = components(dir)
+  p = components(path)
+  if p.take(d.length()) == d {
+    Some(Path.join(written, String.join(p.drop(d.length()), "/")))
+  } else {
+    None
+  }
+}
+
+## The nearest directory from `dir` upwards with a `Pome.toml`: `dir`, each of its parents, and
+## for a relative path then `..`, `../..` and so on (up to 32 levels).
+fn project_of(dir: String) -> Option[String] uses { FileSystem } {
+  fs <- FileSystem
+  ancestors(dir).find(|d| fs.exists(Path.join(d, "Pome.toml")))
+}
+
+## `dir` and its ancestors, nearest first. The current directory is "".
+fn ancestors(dir: String) -> List[String] {
+  absolute = dir.starts_with("/")
+  parts = components(dir)
+  # The `..` that a relative path starts with: nothing of it is below the current directory.
+  ups = parts.find_index(|p| p != "..").or(parts.length())
+  own = List.range(ups, parts.length() + 1).reverse().map(|n| {
+    joined = String.join(parts.take(n), "/")
+    if absolute { "/#{joined}" } else { joined }
+  })
+  above = if absolute {
+    []
+  } else {
+    List.range(ups + 1, 33).map(|k| String.join(List.range(0, k).map(|_| ".."), "/"))
+  }
+  own.append(above)
+}
+
+## Reads a module's text: a core module from `core_lib` (emela-core's `lib`), a source module
+## from its file.
+fn read(map: ModuleMap, index: Int, core_lib: String) -> Option[String] uses { FileSystem } {
+  fs <- FileSystem
+  get(map, index).and_then(|data| {
+    file = if is_core(map, index) {
+      CORE.find(|(m, _)| m == display(data.name)).map(|(_, p)| Path.join(core_lib, p))
+    } else {
+      Some(data.file)
+    }
+    file.and_then(|f| Some(fs.read_text(f)) escape { _ -> None })
+  })
+}
+
+## A module that was read. `rank` is the number of its file in the reference's file table, in
+## which the files are in the order they were read.
+pub type Read(src: Bytes, parsed: Parse.Parsed, imports: List[ImportOf], rank: Int)
+
+## What the steps before name resolution give.
+pub type Loaded(
+  map: ModuleMap,
+  reads: IntMap[Read],
+  entry: Option[Int],
+  library_only: Bool,
+  diagnostics: List[Checked],
+  ## Whether the modules can be checked: not when the path is wrong or the imports are cyclic.
+  is_complete: Bool,
+  hosts: List[HostRoot],
+)
+
+## The source roots of the project and of its dependencies.
+fn host_roots(inp: Input, map: ModuleMap) -> List[HostRoot] {
+  project = HostRoot(inp.root, "emela_project", !inp.single_file)
+  tests = inp.tests match {
+    Some(root) -> [HostRoot(root, "emela_tests", True)]
+    None       -> []
+  }
+  [project, ..tests].append(map.packages.map(|p| p.hosts))
+}
+
+pub fn file_of(map: ModuleMap, module: Int) -> String {
+  get(map, module).map(|d| d.file).or("")
+}
+
+## Which modules of the bundled library to read.
+pub enum Library {
+  All
+  ## The core modules, and of the others the ones that the modules read import.
+  Used
+  ## Also what a program that suspends runs on.
+  UsedToRun
+}
+
+## Where to read what is not in the project: `core_lib` is the `lib` directory of emela-core, and `pomes` the
+## cache of `emela pome`, or "" without one. `here` is the current directory, or "" when it is not known.
+pub type Places(core_lib: String, pomes: String, here: String)
+
+pub fn load(path: String, places: Places, library: Library) -> Loaded uses { FileSystem } {
+  # `a/../b` is `b`: a `..` that is left leads above the current directory.
+  written = normalize(path)
+  has_up = written.split("/").any(|p| p == "..")
+  input(if has_up { Dependencies.normalize(written) } else { written }, places.here) match {
+    Rejected(diagnostic) -> Loaded(
+      Modules.empty(),
+      IntMap.empty(),
+      None,
+      False,
+      [diagnostic],
+      False,
+      [],
+    )
+    Resolved(inp) -> load_input(inp, places, library)
+  }
+}
+
+fn load_input(inp: Input, places: Places, library: Library) -> Loaded uses { FileSystem } {
+  (own, own_found) = Modules.collect(inp.root, inp.single_file)
+  (with_tests, test_found) = inp.tests match {
+    Some(tests) -> Modules.add_test_root(own, tests)
+    None        -> (own, [])
+  }
+  (with_core, shadowed) = Modules.add_core(with_tests)
+  added = if inp.single_file {
+    Dependencies.Added(with_core, [], True)
+  } else {
+    Dependencies.add(with_core, inp.base, inp.tests.is_some(), places.pomes)
+  }
+  about_pomes = manifest_warnings(inp, Manifest.experimental_warnings).append(
+    added.problems.map(|p| {
+      severity = if p.is_warning { Warning } else { Error }
+      Checked(severity, p.code, p.file, None, p.message, "", p.note)
+    }),
+  ).append(manifest_warnings(inp, Manifest.license_warnings))
+  if added.is_complete {
+    load_modules(
+      inp,
+      places,
+      library,
+      added.map,
+      own_found.append(test_found).append(shadowed),
+      about_pomes,
+    )
+  } else {
+    Loaded(added.map, IntMap.empty(), None, inp.library_only, about_pomes, False, [])
+  }
+}
+
+## The warnings that `find` gives about the project's own `Pome.toml`.
+fn manifest_warnings(inp: Input, find: fn(String) -> List[Manifest.Warning]) -> List[Checked]
+  uses { FileSystem } {
+  if inp.single_file {
+    []
+  } else {
+    file = Path.join(inp.base, "Pome.toml")
+    fs <- FileSystem
+    text = fs.read_text(file) escape { _ -> "" }
+    find(text).map(
+      |w| Checked(Warning, w.code, file, Some((w.start, w.end)), w.message, w.help, ""),
+    )
+  }
+}
+
+## Reads and checks the modules of `map`, which are found: `found` is about their files and `about_pomes` about
+## the manifests.
+fn load_modules(
+  inp: Input,
+  places: Places,
+  library: Library,
+  map: ModuleMap,
+  found: List[FileDiagnostic],
+  about_pomes: List[Checked],
+) -> Loaded uses { FileSystem } {
+  entry = inp.entry.and_then(
+    |e| map.modules.fold(
+      None,
+      |at: Option[Int], i, d| if at.is_none() && d.file == e { Some(i) } else { at },
+    ),
+  )
+  count = map.modules.size()
+  all = List.range(0, count)
+  is_wanted = |i: Int| {
+    name = get(map, i).map(|d| d.name).or([])
+    always = !["Std", "Rootstock"].any(|top| Some(top) == name.head())
+    library match {
+      All       -> True
+      Used      -> always
+      UsedToRun -> always || name == ["Rootstock", "Runtime"]
+    }
+  }
+  # A stack: the last module is read first.
+  work = if inp.single_file {
+    entry.map(|e| [e]).or([]).append(all.filter(|i| is_core(map, i) && is_wanted(i)))
+  } else {
+    all.filter(|i| !is_core(map, i) || is_wanted(i))
+  }
+  queued = work.fold(IntMap.empty(), |m, i| m.insert(i, True))
+  reads = read_all(map, places.core_lib, work.reverse(), queued, IntMap.empty())
+  # For a single file, only diagnostics about reached modules are reported.
+  concerns = |d: FileDiagnostic| {
+    (
+      !inp.single_file
+        || inp.entry == Some(d.path)
+        || reads.keys().any(|i| file_of(map, i) == d.path)
+    )
+  }
+  first = found.filter(concerns).map(|d| failure(d.code, d.path, None, d.message))
+  per_module = reads.to_list().flat_map(|(i, r)| {
+    file = file_of(map, i)
+    of = |severity: Severity, ds: List[Tree.Diagnostic]| ds.map(|d| {
+      # The only syntax diagnostic with a note (`DiagnosticCode::EnsureDisabled`).
+      disabled = d.code == "E1109" && d.message == "`ensure` is an experimental statement"
+      note = if disabled { "experimental feature `ensure`" } else { "" }
+      Checked(severity, d.code, file, Some((d.start, d.end)), d.message, d.help.or(""), note)
+    })
+    of(Error, r.parsed.errors).append(of(Warning, r.parsed.warnings))
+  })
+  not_module = (inp.entry, entry) match {
+    (Some(e), None) -> [failure("E2008", e, None, "the entry `#{e}` is not a module")]
+    _               -> []
+  }
+  graph_found = graph(map, reads)
+  Loaded(
+    map,
+    reads,
+    entry,
+    inp.library_only,
+    first.append(about_pomes).append(per_module).append(not_module).append(graph_found),
+    !graph_found.any(|d| d.code == "E2005"),
+    host_roots(inp, map),
+  )
+}
+
+## Reads the modules of `work` and the modules they import, by index.
+fn read_all(
+  map: ModuleMap,
+  core_lib: String,
+  work: List[Int],
+  queued: IntMap[Bool],
+  done: IntMap[Read],
+) -> IntMap[Read] uses { FileSystem } {
+  work match {
+    [] -> done
+    [index, ..rest] -> read(map, index, core_lib) match {
+      None -> read_all(map, core_lib, rest, queued, done)
+      Some(text) -> {
+        src = Bytes.encode_utf8(text)
+        ensures = is_core(map, index) || Modules.has_feature(map, index, "ensure")
+        parsed = Parse.parse_with(src, ensures)
+        imports = imports_of(src, parsed)
+        # `for` opens a Generator without an import.
+        implied = if uses_for(parsed) {
+          lookup(map, ["Std", "Generator"]).map(|t| [t]).or([])
+        } else {
+          []
+        }
+        # The reference reads the whole bundled library, so a name of a module that a broken import
+        # names is found there.
+        named = if parsed.errors.is_empty() {
+          []
+        } else {
+          written_imports(src, parsed, True).filter_map(|imp| lookup(map, imp.path)).filter(
+            |t| is_core(map, t),
+          )
+        }
+        targets = imports.filter_map(|imp| lookup(map, imp.path)).append(implied).append(named)
+        (more, marked) = targets.fold((rest, queued), |(w, q), t| {
+          if q.contains(t) { (w, q) } else { ([t, ..w], q.insert(t, True)) }
+        })
+        next = done.insert(index, Read(src, parsed, imports, done.size()))
+        read_all(map, core_lib, more, marked, next)
+      }
+    }
+  }
+}
+
+fn uses_for(parsed: Parse.Parsed) -> Bool {
+  Array.find_index(parsed.tree.nodes, |n| n.kind == NodeKind.ForExpr).is_some()
+}
+
+fn normalize(path: String) -> String {
+  if path.starts_with("./") {
+    normalize(String.concat(path.code_points().drop(2).filter_map(String.from_code_point)))
+  } else if path.ends_with("/") && path != "/" {
+    String.concat(
+      path.code_points().take(path.code_points().length() - 1).filter_map(String.from_code_point),
+    )
+  } else {
+    path
+  }
+}
+
+## The imports of a module that can be read. An import with a syntax error inside, an unclosed
+## `.{`, or an Error right after it is skipped: a syntax diagnostic was reported.
+fn imports_of(src: Bytes, parsed: Parse.Parsed) -> List[ImportOf] {
+  written_imports(src, parsed, False)
+}
+
+fn written_imports(src: Bytes, parsed: Parse.Parsed, with_broken: Bool) -> List[ImportOf] {
+  root = Cst.root(parsed.tree)
+  elements = significant_children(root)
+  elements.enumerate().filter_map(|(i, e)| {
+    e match {
+      NodeElement(n) where n.kind == NodeKind.Import
+        && (with_broken || !broken(n, elements.drop(i + 1))) -> {
+        children(n).find(|c| c.kind == NodeKind.Path).map(|p| {
+          segments = tokens(p).filter(|t| t.kind == Kind.TypeName).map(
+            |t| slice(src, t.start, t.end),
+          )
+          ImportOf(segments, p.start, p.end)
+        })
+      }
+      _ -> None
+    }
+  })
+}
+
+fn broken(node: Node, after: List[Cst.Element]) -> Bool {
+  has_error = descendants(node).any(|d| d.kind == NodeKind.Error)
+  unclosed = children(node).find(|c| c.kind == NodeKind.ImportList).map(|list| {
+    child_token(list, Kind.RBrace).is_none()
+  })
+    == Some(True)
+  trailing = after.head() match {
+    Some(NodeElement(n)) -> n.kind == NodeKind.Error
+    _                    -> False
+  }
+  has_error || unclosed || trailing
+}
+
+# ---------------------------------------------------------------------------------------------
+# The import graph (`graph.rs`)
+
+type Edge(target: Int, start: Int, end: Int)
+
+## Undefined modules and import cycles, sorted by file (stably).
+fn graph(map: ModuleMap, reads: IntMap[Read]) -> List[Checked] {
+  start: (List[Checked], IntMap[List[Edge]]) = ([], IntMap.empty())
+  (undefined, edges) = reads.fold(start, |(found, edges), i, r| {
+    begin: (List[Checked], List[Edge]) = (found, [])
+    (more, own) = r.imports.fold(begin, |(acc, es), imp| {
+      lookup_from(map, i, imp.path) match {
+        Some(t) -> (acc, [Edge(t, imp.start, imp.end), ..es])
+        None    -> ([undefined_module(map, i, imp), ..acc], es)
+      }
+    })
+    (more, edges.insert(i, own.reverse()))
+  })
+  # The modules left after taking away, again and again, those that import none of the others: in
+  # or above a cycle. Usually there are none.
+  left = prune(edges)
+  cycles = if left.is_empty() { [] } else { cycles_in(map, left) }
+  undefined.reverse().append(cycles).sort_by(
+    |a, b| Ord.compare(components(a.file), components(b.file)),
+  )
+}
+
+fn undefined_module(map: ModuleMap, importer: Int, imp: ImportOf) -> Checked {
+  name = display(imp.path)
+  at = Some((imp.start, imp.end))
+  file = file_of(map, importer)
+  undefined = "undefined module `#{name}`"
+  if name == "Std.Fiber" {
+    help = "`Std.Fiber` was replaced by `Std.Task` (`[task]`)"
+    Checked(Error, "E2004", file, at, undefined, help, "")
+  } else if name == "Std.Deferred" {
+    help = "use a `Queue(capacity: 1)`: `try_offer` for `complete` and `take` for `await`; for a stop signal, `close`, and `is_closed` at each step"
+    Checked(Error, "E2115", file, at, "Deferred was replaced by Queue", help, "")
+  } else if is_under_rootstock(imp.path) {
+    note = "the modules under `Rootstock` are only for the standard library"
+    Checked(Error, "E2004", file, at, undefined, "", note)
+  } else if is_test_only(map, importer, imp.path) {
+    note = "the test root and [dev-dependencies] are only for the tests; move the tests that use it under test/ (13.1)"
+    message = "`#{name}` can only be imported under `test/`"
+    Checked(Error, "E2010", file, at, message, "", note)
+  } else {
+    failure("E2004", file, at, undefined)
+  }
+}
+
+## The edges of the modules that reach a cycle, among themselves.
+fn prune(edges: IntMap[List[Edge]]) -> IntMap[List[Edge]] {
+  kept = edges.fold(edges, |acc, i, es| {
+    among = es.filter(|e| acc.contains(e.target))
+    if among.is_empty() { acc.remove(i) } else { acc.insert(i, among) }
+  })
+  if kept.size() == edges.size() { kept } else { prune(kept) }
+}
+
+## One diagnostic for each strongly connected component that is a cycle, at the import of the next
+## module in its first module.
+fn cycles_in(map: ModuleMap, edges: IntMap[List[Edge]]) -> List[Checked] {
+  edges_of = |i: Int| edges.get(i).or([])
+  reach = edges.fold(
+    IntMap.empty(),
+    |acc: IntMap[IntMap[Bool]], i, _| acc.insert(i, reachable(edges, [i], IntMap.empty())),
+  )
+  reaches = |a: Int, b: Int| reach.get(a).map(|r| r.contains(b)).or(False)
+  name_of = |i: Int| get(map, i).map(|d| display(d.name)).or("")
+  edges.keys().filter_map(|i| {
+    component = edges.keys().filter(|j| reaches(i, j) && reaches(j, i))
+    if component.head() != Some(i) {
+      None
+    } else {
+      cycle = component match {
+        [_] -> [i]
+        _   -> bfs(edges_of, component, i, [i], IntMap.empty())
+      }
+      next = cycle.get(1).or(i)
+      range = edges_of(i).find(|e| e.target == next).map(|e| (e.start, e.end))
+      message = cycle match {
+        [_] -> "module `#{name_of(i)}` imports itself"
+        _   -> "import cycle: #{String.join(cycle.append([i]).map(name_of), " → ")}"
+      }
+      Some(failure("E2005", file_of(map, i), range, message))
+    }
+  })
+}
+
+## The components of a path, which paths are ordered by.
+fn components(path: String) -> List[String] {
+  path.split("/").filter(|c| c != "")
+}
+
+## The modules reachable from `work` through one or more edges.
+fn reachable(edges: IntMap[List[Edge]], work: List[Int], seen: IntMap[Bool]) -> IntMap[Bool] {
+  work match {
+    [] -> seen
+    [i, ..rest] -> {
+      (more, marked) = edges.get(i).or([]).fold((rest, seen), |(w, s), e| {
+        if s.contains(e.target) { (w, s) } else { ([e.target, ..w], s.insert(e.target, True)) }
+      })
+      reachable(edges, more, marked)
+    }
+  }
+}
+
+## The shortest path from `start` back to `start` within the component, breadth first.
+fn bfs(
+  edges_of: fn(Int) -> List[Edge],
+  component: List[Int],
+  start: Int,
+  queue: List[Int],
+  parent: IntMap[Int],
+) -> List[Int] {
+  queue match {
+    [] -> [start]
+    [node, ..rest] -> {
+      targets = edges_of(node).map(|e| e.target)
+      if targets.any(|t| t == start) {
+        path_back(parent, start, node, [node])
+      } else {
+        (more, next_parent) = targets.fold(([], parent), |(q, p), t| {
+          if component.any(|c| c == t) && !p.contains(t) && t != start {
+            (q.append([t]), p.insert(t, node))
+          } else {
+            (q, p)
+          }
+        })
+        bfs(edges_of, component, start, rest.append(more), next_parent)
+      }
+    }
+  }
+}
+
+fn path_back(parent: IntMap[Int], start: Int, current: Int, path: List[Int]) -> List[Int] {
+  if current == start {
+    path
+  } else {
+    parent.get(current) match {
+      Some(p) -> path_back(parent, start, p, [p, ..path])
+      None    -> path
+    }
+  }
+}

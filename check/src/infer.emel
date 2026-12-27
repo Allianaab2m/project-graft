@@ -1,15 +1,26 @@
-## Unification, joining with `Never`, generalization and instantiation. Follows `infer.rs` and
-## `error.rs` of the reference type checker.
+## Unification, joining with `Never`, generalization and instantiation, and the scopes in which
+## variables are made. Follows `infer.rs` and `scopes.rs` of the reference type checker.
 ##
 ## Error sets and effect sets of function types are not equated by unification; they are collected
-## as inclusion constraints (`Subset`), solved after the body is inferred. A function placed where a
-## type is expected only needs its E and R to be contained in the expected E and R (spec 7.4, 9.2).
+## as inclusion constraints (`Subset`), solved after the body is inferred (`Solve`). A function
+## placed where a type is expected only needs its E and R to be contained in the expected E and R
+## (spec 7.4, 9.2).
 ##
-## The type variable table is a union-find kept in maps. The reference snapshots the table before
-## trying a unification and rolls back on failure; here the maps are values, so a snapshot is the
-## maps themselves.
-import Std.Map.{Map}
+## The type variables are a union-find in one persistent table, so the snapshot that undoes a failed
+## unification is the table itself. A cell says whether the variable stands for an integer literal
+## and in which scope it was made, which the reference keeps in lists it searches.
+##
+## # Scopes
+##
+## A capability lives inside the `with` that made it (or the lambda that received a quantified set,
+## or the function a provider by name passes it to). Each of these opens a scope; scopes nest as the
+## source does. A variable made outside a scope stands for a type fixed outside it, so it cannot
+## contain a capability of that scope: when it does, the capability leaves (E4405).
+import IntMap
+import IntMap.{IntMap}
 import Std.State.{State}
+import Table
+import Table.{Table}
 import Hir.{Span}
 import Ty.{
   Ty,
@@ -24,9 +35,6 @@ import Ty.{
   TySet,
   TyCap,
   TyError,
-  Prim,
-  PInt,
-  PInt64,
   FnTy,
   Row,
   RowElem,
@@ -35,30 +43,42 @@ import Ty.{
   ROf,
   RVar,
   RCap,
-  Tag,
   CapElem,
+  ItemCap,
+  NamedCap,
+  SelfCap,
+  RigidCap,
+  QuantCap,
+  SkolemCap,
+  Tag,
   SetKind,
   Errors,
   Effects,
+  Caps,
   TyParam,
-  ParamKind,
   TypeParamKind,
   SetParamKind,
   Scheme,
   EMPTY_ROW,
+  IMMEDIATE,
   INT,
+  PURE,
   child_types,
   flat_map_row,
   func,
   is_empty_row,
+  is_integer,
   map_args,
   map_children,
   map_tys,
+  open_quantified,
   param_name,
-  row_of,
+  quantified,
+  quantifies,
   row_vars,
   set_param,
   set_param_name,
+  substitute,
   tag_row,
   tags,
   ty_param,
@@ -75,23 +95,36 @@ pub enum TypeErrorKind {
   InfiniteType(id: Int, ty: Ty)
 } derive Eq
 
+## What two types that do not unify fail with.
+error Clash(kind: TypeErrorKind)
+
 ## Where an inclusion constraint came from; decides the diagnostic when it cannot be solved.
 pub enum Origin {
-  ## A function value placed where a function type is expected.
-  Coerce(span: Option[Span], def: Option[Int])
+  ## A function value placed where a function type is expected, or a written type compared with the
+  ## declared one. `swapped` marks a constraint whose subset is the set of the expected side, which
+  ## only comparing both ways (`unify_exact`) marks.
+  Coerce(span: Option[Span], def: Option[Int], swapped: Bool)
   ## The E (R) of a definition's body is contained in the declared E (R).
   Body(def: Int)
   ## The E of the body of a handler's `index`-th operation is contained in the operation's E.
   HandlerOp(owner: Int, index: Int)
+  ## The R of a handler's init and release bodies is contained in its dependencies, and the E of
+  ## init in init's E set variable. Always holds.
   HandlerPart
   ## The E of a handler's release body is empty.
   Release(def: Int)
+  ## The E of the init of an inner handler is contained in the `fails` of its handler member.
   MemberInit(def: Int)
   ## The R of the body of `main` or a test function is empty.
   Closed(def: Int)
+  ## Always holds.
   Lambda
+  ## The E (R) of a definition of the group is contained in that of a reference to it. Always
+  ## holds.
   Instance
+  ## The E (R) of the body of a local fn is contained in the E (R) of its type.
   LocalFnBody(local: Int)
+  ## The E (R) of an argument of the `member`-th item of a layer is empty.
   LayerArg(owner: Int, member: Int, arg: Int)
 }
 
@@ -105,7 +138,7 @@ enum Variance {
   Contra
   ## Both directions (inside type arguments of named types).
   Inv
-}
+} derive Eq
 
 fn flip(v: Variance) -> Variance {
   v match {
@@ -115,194 +148,603 @@ fn flip(v: Variance) -> Variance {
   }
 }
 
-pub type Infer(
-  ## The union-find: the parent of each variable that is not a root, and the type a root is bound
-  ## to.
-  parent: Map[Int, Int],
-  values: Map[Int, Ty],
-  next_var: Int,
-  ## Newest first.
-  errors: List[TypeError],
-  ## Type variables of integer literals, bindable only to Int or Int64.
-  int_vars: List[Int],
-  next_row_var: Int,
-  ## Oldest first.
-  subsets: List[Subset],
-  ## Constraints made during a unification, kept once it succeeds.
-  row_buffer: List[(Row, Row, SetKind)],
-  origin: (Option[Span], Option[Int]),
-  ## Named error type → its error definition.
-  error_tags: Map[Int, Int],
-  ## Solutions of set variables, once solved.
-  row_solution: Option[Map[Int, Row]],
-  solving: Bool,
+## A type variable.
+enum Cell {
+  ## `is_int` for an integer literal's, which can only be bound to an integer type.
+  Free(is_int: Bool, scope: Int)
+  Link(to: Int)
+  Fixed(ty: Ty)
+}
+
+## A set variable: the scope it was made in, where a capability it cannot have is reported, and
+## whether it receives an effect set (R), in which the name of an effect is the effect.
+type RowCell(scope: Int, span: Option[Span], is_effect: Bool)
+
+## Scope 0 is the body of the definition, outside every `with`.
+type Scopes(
+  ## The parent and the depth of each scope.
+  tree: Table[(Int, Int)],
+  ## The expression that opens each scope.
+  by_owner: IntMap[Int],
+  current: Int,
+  ## The scope each skolem was made in.
+  skolems: Table[Int],
+  ## Capabilities that a binding put into a variable made outside their scope, newest first.
+  escapes: List[(CapElem, Option[Span])],
 )
 
-pub fn new_infer() -> Infer {
-  Infer(Map.empty(), Map.empty(), 0, [], [], 0, [], [], (None, None), Map.empty(), None, False)
+## A quantified function type opened while the constraints are being solved. Solving compares the
+## same types in every round; reusing the opening keeps the rounds from adding constraints forever.
+type Opening(expected: Ty, actual: Ty, variance: Variance, opened: (Ty, Ty))
+
+## What solving the constraints adds.
+type Solving(
+  active: Bool,
+  openings: List[Opening],
+  ## The solutions of the set variables, once solved.
+  solution: Option[IntMap[Row]],
+  ## The set variables whose solutions contain themselves through the type arguments of their
+  ## elements. Such a set has no finite type, so resolving leaves the inner occurrence.
+  cyclic: List[Int],
+)
+
+pub type Infer(
+  vars: Table[Cell],
+  rows: Table[RowCell],
+  ## Newest first.
+  subsets: List[Subset],
+  subset_count: Int,
+  ## Constraints made during a unification, kept once it succeeds. Newest first; the flag is set
+  ## when the subset is the set of the expected side.
+  buffer: List[(Row, Row, SetKind, Bool)],
+  ## The span and definition for constraints collected from now on.
+  site: (Option[Span], Option[Int]),
+  ## The spans of the expressions being inferred, innermost first.
+  hints: List[Span],
+  scopes: Scopes,
+  solving: Solving,
+  ## Named error type → its error definition.
+  error_tags: IntMap[Int],
+)
+
+const NO_INFER = new_infer(IntMap.empty())
+
+pub fn new_infer(error_tags: IntMap[Int]) -> Infer {
+  scopes = Scopes(Table.empty().push((0, 0)), IntMap.empty(), 0, Table.empty(), [])
+  Infer(
+    Table.empty(),
+    Table.empty(),
+    [],
+    0,
+    [],
+    (None, None),
+    [],
+    scopes,
+    Solving(False, [], None, []),
+    error_tags,
+  )
 }
 
 fn ctx() -> Infer uses { State[Infer] } {
-  (use State[Infer]).get()
+  state <- State[Infer]
+  state.get()
 }
 
+## Changes the state. A table to change is taken out of what holds it first, so that it is changed in place
+## (see `upd` of `BodyState`).
 fn upd(f: fn(Infer) -> Infer) -> () uses { State[Infer] } {
-  s = use State[Infer]
-  s.set(f(s.get()))
+  state <- State[Infer]
+  c = state.get()
+  state.set(NO_INFER)
+  state.set(f(c))
 }
 
-pub fn new_var() -> Ty uses { State[Infer] } {
-  v = ctx().next_var
-  upd(|c| Infer(next_var: v + 1, ..c))
+fn upd_vars(f: fn(Table[Cell]) -> Table[Cell]) -> () uses { State[Infer] } {
+  upd(|c| {
+    vars = c.vars
+    rest = Infer(vars: Table.empty(), ..c)
+    Infer(vars: f(vars), ..rest)
+  })
+}
+
+fn upd_row_cells(f: fn(Table[RowCell]) -> Table[RowCell]) -> () uses { State[Infer] } {
+  upd(|c| {
+    rows = c.rows
+    rest = Infer(rows: Table.empty(), ..c)
+    Infer(rows: f(rows), ..rest)
+  })
+}
+
+fn fresh(is_int: Bool) -> Ty uses { State[Infer] } {
+  v = ctx().vars.size()
+  scope = ctx().scopes.current
+  upd_vars(|vars| vars.push(Free(is_int, scope)))
   TyVar(v)
 }
 
+pub fn new_var() -> Ty uses { State[Infer] } {
+  fresh(False)
+}
+
+## A type variable for an integer literal, bindable only to an integer type.
+pub fn new_int_var() -> Ty uses { State[Infer] } {
+  fresh(True)
+}
+
 pub fn new_row_var() -> Int uses { State[Infer] } {
-  v = ctx().next_row_var
-  upd(|c| Infer(next_row_var: v + 1, ..c))
+  c = ctx()
+  span = c.site match {
+    (Some(s), _) -> Some(s)
+    _            -> c.hints.head()
+  }
+  new_row_cell(RowCell(c.scopes.current, span, False))
+}
+
+fn new_row_cell(cell: RowCell) -> Int uses { State[Infer] } {
+  v = ctx().rows.size()
+  upd_row_cells(|rows| rows.push(cell))
   v
 }
 
-## A type variable for an integer literal, bindable only to Int or Int64.
-pub fn new_int_var() -> Ty uses { State[Infer] } {
-  t = new_var()
-  t match {
-    TyVar(v) -> upd(|c| Infer(int_vars: [v, ..c.int_vars], ..c))
-    _        -> ()
-  }
-  t
+## A new set variable that records `span`, where a capability it cannot have is reported.
+pub fn new_row_var_at(span: Span) -> Int uses { State[Infer] } {
+  new_row_cell(RowCell(ctx().scopes.current, Some(span), False))
 }
 
-pub fn set_error_tags(tags: Map[Int, Int]) -> () uses { State[Infer] } {
-  upd(|c| Infer(error_tags: tags, ..c))
+## A new set variable that receives an effect set (R).
+pub fn new_effect_row_var() -> Int uses { State[Infer] } {
+  v = new_row_var()
+  mark_effect_vars([v])
+  v
+}
+
+fn mark_effect_vars(vs: List[Int]) -> () uses { State[Infer] } {
+  vs.each(|v| {
+    ctx().rows.get(v) match {
+      Some(cell) where !cell.is_effect -> upd_row_cells(
+        |rows| rows.set(v, RowCell(is_effect: True, ..cell)),
+      )
+      _ -> ()
+    }
+  })
+}
+
+## Whether the set variable `v` receives an effect set.
+pub fn is_effect_var(v: Int) -> Bool uses { State[Infer] } {
+  ctx().rows.get(v).map(|cell| cell.is_effect).or(False)
+}
+
+## Where the set variable `v` was made.
+pub fn row_var_span(v: Int) -> Option[Span] uses { State[Infer] } {
+  ctx().rows.get(v).and_then(|cell| cell.span)
 }
 
 pub fn error_tag(con: Int) -> Option[Int] uses { State[Infer] } {
   ctx().error_tags.get(con)
 }
 
-## The span for inclusion constraints that unification collects from now on.
-pub fn set_origin(span: Option[Span], def: Option[Int]) -> () uses { State[Infer] } {
-  upd(|c| Infer(origin: (span, def), ..c))
+pub fn site() -> (Option[Span], Option[Int]) uses { State[Infer] } {
+  ctx().site
 }
 
+## The span for inclusion constraints that unification collects from now on.
+pub fn set_site(span: Option[Span], def: Option[Int]) -> () uses { State[Infer] } {
+  upd(|c| Infer(site: (span, def), ..c))
+}
+
+## Starts inferring the expression at `span`: set variables made until `pop_hint` record it.
+pub fn push_hint(span: Span) -> () uses { State[Infer] } {
+  upd(|c| Infer(hints: [span, ..c.hints], ..c))
+}
+
+pub fn pop_hint() -> () uses { State[Infer] } {
+  upd(|c| Infer(hints: c.hints.tail(), ..c))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Scopes
+
+fn upd_scopes(f: fn(Scopes) -> Scopes) -> () uses { State[Infer] } {
+  upd(|c| Infer(scopes: f(c.scopes), ..c))
+}
+
+fn parent_of(s: Scopes, scope: Int) -> (Int, Int) {
+  s.tree.get(scope).or((0, 0))
+}
+
+## Enters the scope that `owner` opens, inside the current one. Entering the same owner again (the
+## effect sets are computed after the types) reuses its scope.
+pub fn enter_scope(owner: Int) -> () uses { State[Infer] } {
+  upd_scopes(|s| {
+    s.by_owner.get(owner) match {
+      Some(id) -> Scopes(current: id, ..s)
+      None -> {
+        id = s.tree.size()
+        (_, depth) = parent_of(s, s.current)
+        Scopes(
+          tree: s.tree.push((s.current, depth + 1)),
+          by_owner: s.by_owner.insert(owner, id),
+          current: id,
+          ..s,
+        )
+      }
+    }
+  })
+}
+
+pub fn exit_scope() -> () uses { State[Infer] } {
+  upd_scopes(|s| {
+    (outer, _) = parent_of(s, s.current)
+    Scopes(current: outer, ..s)
+  })
+}
+
+## Back to the outermost scope, for the next definition.
+pub fn reset_scopes() -> () uses { State[Infer] } {
+  upd_scopes(|s| Scopes(current: 0, ..s))
+}
+
+## The nearest scope that encloses both.
+fn common(s: Scopes, a: Int, b: Int) -> Int {
+  if a == b {
+    a
+  } else {
+    (up_a, depth_a) = parent_of(s, a)
+    (up_b, depth_b) = parent_of(s, b)
+    if depth_a >= depth_b { common(s, up_a, b) } else { common(s, a, up_b) }
+  }
+}
+
+## Whether `cap` can be in something made in `scope`: the scope it lives in, if it has one in this
+## group of definitions, encloses `scope`.
+fn fits(s: Scopes, cap: CapElem, scope: Int) -> Bool {
+  home = cap.id match {
+    ItemCap(at, _)      -> s.by_owner.get(at)
+    NamedCap(at, _)     -> s.by_owner.get(at)
+    RigidCap(binder, _) -> s.by_owner.get(binder)
+    SkolemCap(i)        -> s.skolems.get(i)
+    SelfCap(_)          -> None
+    QuantCap(_)         -> None
+  }
+  home match {
+    Some(h) -> common(s, h, scope) == h
+    None    -> True
+  }
+}
+
+## Whether the set variable `v` may hold the capability `cap`: it was made inside its scope.
+pub fn may_hold(v: Int, cap: CapElem) -> Bool uses { State[Infer] } {
+  c = ctx()
+  fits(c.scopes, cap, c.rows.get(v).map(|cell| cell.scope).or(0))
+}
+
+## The capabilities that a binding put into a type variable made outside their scope, each with
+## where it happened. Empties the list.
+pub fn take_escapes() -> List[(CapElem, Option[Span])] uses { State[Infer] } {
+  found = ctx().scopes.escapes
+  if !found.is_empty() { upd_scopes(|s| Scopes(escapes: [], ..s)) }
+  found.reverse()
+}
+
+fn new_skolem(cap: CapElem) -> Row uses { State[Infer] } {
+  i = ctx().scopes.skolems.size()
+  upd_scopes(|s| Scopes(skolems: s.skolems.push(s.current), ..s))
+  Row([RCap(CapElem(id: SkolemCap(i), ..cap))])
+}
+
+## Moves the variables of `ty` out to `scope`, and records the capabilities in it that cannot be
+## there.
+fn lower_into(ty: Ty, scope: Int) -> () uses { State[Infer] } {
+  shallow_resolve(ty) match {
+    TyVar(v) -> ctx().vars.get(v) match {
+      Some(Free(is_int, at)) -> {
+        out = common(ctx().scopes, at, scope)
+        if out != at { set_cell(v, Free(is_int, out)) }
+      }
+      _ -> ()
+    }
+    TyPrim(_)     -> ()
+    TyFn(f) -> {
+      lower_row(f.fails, scope)
+      lower_row(f.uses, scope)
+      f.params.each(|p| lower_into(p, scope))
+      lower_into(f.ret, scope)
+    }
+    TySet(_, row) -> lower_row(row, scope)
+    TyCap(all, caps) -> {
+      lower_row(caps, scope)
+      all.each(|t| t.args.each(|a| lower_into(a, scope)))
+    }
+    t             -> child_types(t).each(|child| lower_into(child, scope))
+  }
+}
+
+fn lower_row(row: Row, scope: Int) -> () uses { State[Infer] } {
+  row.elems.each(|e| {
+    e match {
+      RVar(v) -> ctx().rows.get(v) match {
+        Some(cell) -> {
+          out = common(ctx().scopes, cell.scope, scope)
+          if out != cell.scope {
+            upd_row_cells(|rows| rows.set(v, RowCell(scope: out, ..cell)))
+          }
+        }
+        None -> ()
+      }
+      RCap(cap) -> {
+        c = ctx()
+        if !fits(c.scopes, cap, scope) {
+          span = c.site match {
+            (Some(s), _) -> Some(s)
+            _            -> c.hints.head()
+          }
+          upd_scopes(|s| Scopes(escapes: [(cap, span), ..s.escapes], ..s))
+        }
+      }
+      _ -> ()
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Constraints
+
+## Adds an inclusion constraint on error sets.
 pub fn add_subset(sub: Row, sup: Row, origin: Origin) -> () uses { State[Infer] } {
   add_subset_of(Errors, sub, sup, origin)
 }
 
 pub fn add_subset_of(kind: SetKind, sub: Row, sup: Row, origin: Origin) -> ()
   uses { State[Infer] } {
-  c = ctx()
-  skip = (
-    is_empty_row(sub)
-      || sub == sup
-      || (c.solving && c.subsets.any(|s| s.kind == kind && s.sub == sub && s.sup == sup))
-  )
-  if !skip {
-    upd(|x| Infer(subsets: x.subsets.append([Subset(sub, sup, origin, kind)]), ..x))
+  if !is_empty_row(sub) && sub != sup {
+    if kind == Effects { mark_effect_vars(row_vars(sup)) }
+    c = ctx()
+    # While solving, comparing tags with set type arguments adds the same constraints again in
+    # every round; one of each is kept so that the rounds end.
+    known = (c.solving.active && c.subsets.any(|s| s.kind == kind && s.sub == sub && s.sup == sup))
+    if !known {
+      upd(|x| {
+        Infer(
+          subsets: [Subset(sub, sup, origin, kind), ..x.subsets],
+          subset_count: x.subset_count + 1,
+          ..x,
+        )
+      })
+    }
   }
 }
 
-pub fn clear_row_solution() -> () uses { State[Infer] } {
-  upd(|c| Infer(row_solution: None, ..c))
-}
-
-pub fn set_solving(solving: Bool) -> () uses { State[Infer] } {
-  upd(|c| Infer(solving:, ..c))
-}
-
+## The constraints collected so far, oldest first.
 pub fn subsets() -> List[Subset] uses { State[Infer] } {
-  ctx().subsets
+  ctx().subsets.reverse()
 }
 
-pub fn set_row_solution(solution: Map[Int, Row]) -> () uses { State[Infer] } {
-  upd(|c| Infer(row_solution: Some(solution), ..c))
+## The constraints added since there were `count` of them, oldest first.
+pub fn subsets_since(count: Int) -> List[Subset] uses { State[Infer] } {
+  c = ctx()
+  c.subsets.take(c.subset_count - count).reverse()
+}
+
+pub fn subset_count() -> Int uses { State[Infer] } {
+  ctx().subset_count
+}
+
+fn upd_solving(f: fn(Solving) -> Solving) -> () uses { State[Infer] } {
+  upd(|c| Infer(solving: f(c.solving), ..c))
+}
+
+## Starts solving the constraints: until `finish_solving`, constraints already recorded are not
+## added again.
+pub fn start_solving() -> () uses { State[Infer] } {
+  upd_solving(|s| Solving(active: True, openings: [], ..s))
+}
+
+pub fn finish_solving() -> () uses { State[Infer] } {
+  upd_solving(|s| Solving(active: False, openings: [], ..s))
+}
+
+## Forgets the solution of the previous round.
+pub fn clear_row_solution() -> () uses { State[Infer] } {
+  upd_solving(|s| Solving(solution: None, ..s))
+}
+
+## After this, `resolve` replaces set variables with their solutions. Set variables without a
+## solution become empty.
+pub fn set_row_solution(solution: IntMap[Row]) -> () uses { State[Infer] } {
+  upd_solving(|s| Solving(solution: Some(solution), ..s))
+}
+
+pub fn row_solution() -> Option[IntMap[Row]] uses { State[Infer] } {
+  ctx().solving.solution
+}
+
+## Takes the set variables found so far whose solutions contain themselves, oldest first.
+pub fn take_cyclic_rows() -> List[Int] uses { State[Infer] } {
+  found = ctx().solving.cyclic
+  if !found.is_empty() { upd_solving(|s| Solving(cyclic: [], ..s)) }
+  found.reverse()
 }
 
 # ---------------------------------------------------------------------------------------------
-# The union-find
+# Type variables
 
-fn find(v: Int) -> Int uses { State[Infer] } {
-  ctx().parent.get(v) match {
-    Some(p) -> find(p)
-    None    -> v
+fn set_cell(v: Int, cell: Cell) -> () uses { State[Infer] } {
+  upd_vars(|vars| vars.set(v, cell))
+}
+
+fn root_in(vars: Table[Cell], v: Int) -> Int {
+  vars.get(v) match {
+    Some(Link(to)) -> root_in(vars, to)
+    _              -> v
   }
 }
 
-fn unioned(a: Int, b: Int) -> Bool uses { State[Infer] } {
-  find(a) == find(b)
-}
-
-## Unions two unbound variables; the root of `b` stays the root.
-fn union_vars(a: Int, b: Int) -> () uses { State[Infer] } {
-  ra = find(a)
-  rb = find(b)
-  if ra != rb {
-    upd(|c| {
-      # Keep a bound value of either side.
-      value = c.values.get(rb) match {
-        Some(v) -> Some(v)
-        None    -> c.values.get(ra)
-      }
-      values = value.map(|v| c.values.insert(rb, v)).or(c.values)
-      Infer(parent: c.parent.insert(ra, rb), values:, ..c)
-    })
-  }
-}
-
-fn probe(v: Int) -> Option[Ty] uses { State[Infer] } {
-  ctx().values.get(find(v))
-}
-
-## Whether `v` is an integer-literal type variable (or unified with one).
+## Whether `v` is an integer literal's type variable (or unified with one).
 pub fn is_int_var(v: Int) -> Bool uses { State[Infer] } {
-  ctx().int_vars.any(|w| unioned(v, w))
+  vars = ctx().vars
+  vars.get(root_in(vars, v)) match {
+    Some(Free(is_int, _)) -> is_int
+    _                     -> False
+  }
 }
 
 ## Follows bound type variables until the head is not one. Unbound type variables are normalized to
 ## their representative.
 pub fn shallow_resolve(ty: Ty) -> Ty uses { State[Infer] } {
   ty match {
-    TyVar(v) -> probe(v) match {
-      Some(bound) -> shallow_resolve(bound)
-      None        -> TyVar(find(v))
+    TyVar(_) -> followed(ctx().vars, ty)
+    _        -> ty
+  }
+}
+
+fn followed(vars: Table[Cell], ty: Ty) -> Ty {
+  ty match {
+    TyVar(v) -> vars.get(v) match {
+      Some(Link(to)) -> followed(vars, TyVar(to))
+      Some(Fixed(t)) -> followed(vars, t)
+      _              -> ty
     }
     _ -> ty
   }
 }
 
 ## Follows every bound type variable. Error types inside error sets become tags if they are named
-## error types. After set variables are solved, they are replaced by their solutions.
+## error types; anything other than type parameters and type variables is dropped there. After set
+## variables are solved, they are replaced by their solutions.
 pub fn resolve(ty: Ty) -> Ty uses { State[Infer] } {
-  shallow_resolve(ty) match {
-    TyFn(f) -> func(
-      f.params.map(resolve),
-      resolve(f.ret),
-      resolve_row(f.fails),
-      resolve_row(f.uses),
-    )
-    TySet(kind, row) -> TySet(kind, resolve_row(row))
-    t -> map_children(t, resolve)
-  }
+  resolve_in(ty, [])
 }
 
 pub fn resolve_row(row: Row) -> Row uses { State[Infer] } {
+  resolve_row_in(row, [])
+}
+
+## Whether `resolve` would give `ty` as it is, so that there is nothing to make anew: it has no type variable
+## and no error type still to become a tag, and no set variable when they are `solved`.
+fn is_settled(ty: Ty, solved: Bool) -> Bool {
+  ty match {
+    TyVar(_) -> False
+    TyList(elem) -> is_settled(elem, solved)
+    TyTuple(elems) -> elems.all(|t| is_settled(t, solved))
+    TyNamed(_, args) -> args.all(|t| is_settled(t, solved))
+    TyFn(f) -> (f.params.all(|p| is_settled(p, solved))
+      && is_settled(f.ret, solved)
+      && is_settled_row(f.fails, solved)
+      && is_settled_row(f.uses, solved))
+    TySet(_, row) -> is_settled_row(row, solved)
+    TyCap(tags, caps) -> (tags.all(|t| t.args.all(|a| is_settled(a, solved)))
+      && is_settled_row(caps, solved))
+    _ -> True
+  }
+}
+
+fn is_settled_row(row: Row, solved: Bool) -> Bool {
+  row.elems.all(|e| {
+    e match {
+      RTag(t) -> t.args.all(|a| is_settled(a, solved))
+      RCap(c) -> c.tag.args.all(|a| is_settled(a, solved))
+      RVar(_) -> !solved
+      ROf(_)  -> False
+      _       -> True
+    }
+  })
+}
+
+## `inside` is the set variables being replaced by their solutions, innermost first.
+fn resolve_in(ty: Ty, inside: List[Int]) -> Ty uses { State[Infer] } {
+  found = shallow_resolve(ty)
+  if is_settled(found, ctx().solving.solution.is_some()) { found } else { rebuilt(found, inside) }
+}
+
+## `resolve_in` of a type whose head is not a bound variable.
+fn rebuilt(ty: Ty, inside: List[Int]) -> Ty uses { State[Infer] } {
+  ty match {
+    TyFn(f) -> func(
+      f.params.map(|p| resolve_in(p, inside)),
+      resolve_in(f.ret, inside),
+      resolve_row_in(f.fails, inside),
+      resolve_row_in(f.uses, inside),
+    )
+    TySet(kind, row) -> TySet(kind, resolve_row_in(row, inside))
+    TyCap(all, caps) -> TyCap(
+      all.map(|t| map_args(t, |a| resolve_in(a, inside))),
+      resolve_row_in(caps, inside),
+    )
+    t -> map_children(t, |child| resolve_in(child, inside))
+  }
+}
+
+## The set arguments of the effect of a capability are not followed: the R of a task may hold the
+## capability of its group (E4405), whose effect has that R as an argument.
+fn resolve_cap(c: CapElem, inside: List[Int]) -> RowElem uses { State[Infer] } {
+  tag = map_args(c.tag, |a| {
+    a match {
+      TySet(_, _) -> a
+      _           -> resolve_in(a, inside)
+    }
+  })
+  RCap(CapElem(tag:, ..c))
+}
+
+fn resolve_row_in(row: Row, inside: List[Int]) -> Row uses { State[Infer] } {
+  if row.elems.is_empty() {
+    row
+  } else {
+    solving = ctx().solving
+    if is_settled_row(row, solving.solution.is_some()) {
+      row
+    } else {
+      rebuilt_row(row, inside, solving.solution)
+    }
+  }
+}
+
+fn rebuilt_row(row: Row, inside: List[Int], known: Option[IntMap[Row]]) -> Row
+  uses { State[Infer] } {
   flat_map_row(row, |e| {
     e match {
-      ROf(t) -> resolve(t) match {
-        TyNamed(con, _) -> error_tag(con).map(tag_row).or(EMPTY_ROW)
-        TyBound(i)      -> row_of([ROf(TyBound(i))])
-        TyVar(v)        -> row_of([ROf(TyVar(v))])
-        _               -> EMPTY_ROW
+      ROf(t) -> resolve_in(t, inside) match {
+        # An error whose fields record capabilities keeps their sets in its tag, so that it
+        # cannot leave the `with` that made them.
+        TyNamed(con, args) -> error_tag(con) match {
+          Some(def) -> Row([RTag(Tag(def, args))])
+          None      -> EMPTY_ROW
+        }
+        TyBound(i) -> Row([ROf(TyBound(i))])
+        TyVar(v)   -> Row([ROf(TyVar(v))])
+        _          -> EMPTY_ROW
       }
-      # Type arguments of tags in a solution may have been fixed after solving, so follow them.
-      RVar(v) -> ctx().row_solution match {
-        Some(solution) -> map_tys(solution.get(v).or(EMPTY_ROW), resolve)
-        None           -> var_row(v)
+      RVar(v) -> known match {
+        None -> Row([e])
+        Some(_) where inside.any(|i| i == v) -> {
+          if !ctx().solving.cyclic.any(|i| i == v) {
+            upd_solving(|s| Solving(cyclic: [v, ..s.cyclic], ..s))
+          }
+          Row([e])
+        }
+        # The type arguments of tags in a solution may have been fixed by unification after
+        # solving, so follow them.
+        Some(solution) -> {
+          solved = solution.get(v).or(EMPTY_ROW)
+          if is_settled_row(solved, True) {
+            solved
+          } else {
+            flat_map_row(solved, |x| {
+              within = [v, ..inside]
+              resolved = x match {
+                RCap(c) -> resolve_cap(c, within)
+                ROf(t)  -> ROf(resolve_in(t, within))
+                RTag(t) -> RTag(map_args(t, |a| resolve_in(a, within)))
+                _       -> x
+              }
+              Row([resolved])
+            })
+          }
+        }
       }
-      RTag(t) -> row_of([RTag(map_args(t, resolve))])
-      RCap(c) -> row_of([RCap(CapElem(tag: map_args(c.tag, resolve), ..c))])
-      _       -> row_of([e])
+      RTag(t) -> Row([RTag(map_args(t, |a| resolve_in(a, inside)))])
+      RCap(c) -> Row([resolve_cap(c, inside)])
+      _       -> Row([e])
     }
   })
 }
@@ -310,76 +752,120 @@ pub fn resolve_row(row: Row) -> Row uses { State[Infer] } {
 # ---------------------------------------------------------------------------------------------
 # Unification
 
-## Runs `f` on a snapshot of the table: keeps the table and the buffered constraints when it
-## succeeds, restores the table otherwise.
-fn trying(f: fn() -> Option[TypeErrorKind] uses { State[Infer] }) -> Option[TypeErrorKind]
+## Runs `f`: keeps what it did when it succeeds, with the constraints it made, and undoes all of it
+## otherwise. `exact` is for marking the constraints of comparing both ways.
+fn trying(exact: Bool, f: fn() -> () fails Clash uses { State[Infer] }) -> ()
+  fails Clash
   uses { State[Infer] } {
-  saved = ctx()
-  upd(|c| Infer(row_buffer: [], ..c))
-  result = f()
-  result match {
-    None -> {
-      c = ctx()
-      (span, def) = c.origin
-      origin = Coerce(span, def)
-      buffered = c.row_buffer
-      upd(|x| Infer(row_buffer: [], ..x))
-      buffered.reverse().each(|(sub, sup, kind)| add_subset_of(kind, sub, sup, origin))
-    }
-    Some(_) -> {
-      int_vars = ctx().int_vars
-      upd(|_| Infer(parent: saved.parent, values: saved.values, row_buffer: [], int_vars:, ..saved))
+  state <- State[Infer]
+  saved = state.get()
+  f() escape {
+    Clash(kind) -> {
+      state.set(saved)
+      fail Clash(kind)
     }
   }
-  result
+  after = state.get()
+  if !after.buffer.is_empty() {
+    state.set(Infer(buffer: [], ..after))
+    (span, def) = after.site
+    after.buffer.reverse().each(|(sub, sup, kind, expected_sub)| {
+      add_subset_of(kind, sub, sup, Coerce(span, def, exact && expected_sub))
+    })
+  }
 }
 
-## Whether two tags are the same effect (or error). If their type arguments are not determined yet,
-## tries unifying them and treats them as the same if it succeeds, binding the variables. `a` is on
-## the containing side.
+## Whether two tags are the same effect (or error) (spec 8.1). Effects with different type arguments
+## are different tags. If the arguments are not determined yet, tries unification, which decides the
+## `S` of `State[S]` in `State.run(initial, body)` from the body's R.
+##
+## `a` is on the containing side (the declared or provided set) and `b` on the contained side. Set
+## type arguments (the E and R of `Tasks[E, R]`) only need `b`'s sets to be contained in `a`'s.
 pub fn same_tag(a: Tag, b: Tag) -> Bool uses { State[Infer] } {
+  if a.def != b.def {
+    False
+  } else if a.args.is_empty() || b.args.is_empty() {
+    # The name of an effect recorded by a capability-bound type has no type arguments: it is that
+    # effect with any.
+    True
+  } else if a.args.length() != b.args.length() {
+    False
+  } else {
+    {
+      trying(False, || {
+        a.args.zip(b.args).each(|(x, y)| {
+          variance = (x, y) match {
+            (TySet(_, _), TySet(_, _)) -> Co
+            _                          -> Inv
+          }
+          unify_in(x, y, variance)
+        })
+      })
+      True
+    } escape { _ -> False }
+  }
+}
+
+## Whether `same_tag` would hold, without unifying anything.
+pub fn could_be_same_tag(a: Tag, b: Tag) -> Bool uses { State[Infer] } {
   if a.def != b.def || a.args.length() != b.args.length() {
     False
-  } else if a.args.is_empty() {
-    True
   } else {
-    result = trying(|| {
-      a.args.zip(b.args).fold(None, |err, (x, y)| {
-        err match {
-          Some(_) -> err
-          None -> {
-            variance = (x, y) match {
-              (TySet(_, _), TySet(_, _)) -> Co
-              _                          -> Inv
-            }
-            unify_inner(x, y, variance)
-          }
-        }
-      })
-    })
-    result.is_none()
+    state <- State[Infer]
+    saved = state.get()
+    ok = {
+      a.args.zip(b.args).each(|(x, y)| unify_in(x, y, Inv))
+      True
+    } escape { _ -> False }
+    state.set(saved)
+    ok
   }
 }
 
-## Whether `row` has a tag that is the same as `tag`.
+## Whether `row` has a tag that is the same as `tag`. If it has several tags of the same effect, the
+## first one that unifies is taken.
 pub fn row_has_tag(row: Row, tag: Tag) -> Bool uses { State[Infer] } {
-  ts = tags(row)
-  ts.any(|t| t == tag) || ts.any(|t| same_tag(t, tag))
+  all = tags(row).filter(|t| t.def == tag.def)
+  all.any(|t| t == tag) || all.any(|t| same_tag(t, tag))
 }
 
-## On failure, the table is restored to its state before the call.
+## Places `actual` where `expected` is expected. On failure, nothing is changed.
+##
+## Error sets of function types become constraints that the actual side is contained in the expected
+## side (reversed inside parameters, both directions inside type arguments of named types).
 pub fn unify(expected: Ty, actual: Ty) -> Option[TypeError] uses { State[Infer] } {
-  trying(|| unify_inner(expected, actual, Co)).map(|kind| {
-    k = kind match {
-      Mismatch(e, a)     -> Mismatch(resolve_for_report(e), resolve_for_report(a))
-      InfiniteType(v, t) -> InfiniteType(v, resolve_for_report(t))
+  unify_at(expected, actual, Co)
+}
+
+## `unify` with the sets of function types related both ways at every depth: the two types are the
+## same type, not one placed where the other is expected.
+pub fn unify_exact(expected: Ty, actual: Ty) -> Option[TypeError] uses { State[Infer] } {
+  unify_at(expected, actual, Inv)
+}
+
+## `unify` with the direction of set inclusion reversed, for a parameter of a function type.
+pub fn unify_contra(expected: Ty, actual: Ty) -> Option[TypeError] uses { State[Infer] } {
+  unify_at(expected, actual, Contra)
+}
+
+fn unify_at(expected: Ty, actual: Ty, variance: Variance) -> Option[TypeError]
+  uses { State[Infer] } {
+  {
+    trying(variance == Inv, || unify_in(expected, actual, variance))
+    None
+  } escape {
+    Clash(kind) -> {
+      reported = kind match {
+        Mismatch(e, a)     -> Mismatch(resolve_for_report(e), resolve_for_report(a))
+        InfiniteType(v, t) -> InfiniteType(v, resolve_for_report(t))
+      }
+      Some(TypeError(resolve_for_report(expected), resolve_for_report(actual), reported))
     }
-    TypeError(resolve_for_report(expected), resolve_for_report(actual), k)
-  })
+  }
 }
 
 fn known(row: Row) -> Row {
-  row_of(
+  Row(
     row.elems.filter(|e| {
       e match {
         RVar(_) -> False
@@ -389,11 +875,11 @@ fn known(row: Row) -> Row {
   )
 }
 
-## The form for reports: undetermined integer-literal variables are shown as Int, and unsolved set
-## variables are left out.
-fn resolve_for_report(ty: Ty) -> Ty uses { State[Infer] } {
+## The form for error reports. Undetermined integer literals are shown as `Int`, which they default
+## to. Unsolved set variables are left out, since they play no part in a type mismatch.
+pub fn resolve_for_report(ty: Ty) -> Ty uses { State[Infer] } {
   shallow_resolve(ty) match {
-    TyVar(v) if is_int_var(v) -> INT
+    TyVar(v) -> if is_int_var(v) { INT } else { TyVar(v) }
     TyFn(f) -> func(
       f.params.map(resolve_for_report),
       resolve_for_report(f.ret),
@@ -401,44 +887,37 @@ fn resolve_for_report(ty: Ty) -> Ty uses { State[Infer] } {
       map_tys(known(f.uses), resolve_for_report),
     )
     TySet(kind, row) -> TySet(kind, known(row))
+    # The capability set is not shown in the type.
+    TyCap(all, _) -> TyCap(all.map(|t| map_args(t, resolve_for_report)), EMPTY_ROW)
     t -> map_children(t, resolve_for_report)
   }
 }
 
-## Records a unify failure and continues. Whether unification succeeded.
-pub fn expect(expected: Ty, actual: Ty) -> Bool uses { State[Infer] } {
-  unify(expected, actual) match {
-    Some(e) -> {
-      report(e)
-      False
-    }
-    None -> True
-  }
-}
-
-## Places `actual` where `expected` is expected. A Never fits any type.
+## Places `actual` where `expected` is expected. A `Never` fits any type.
 pub fn coerce(expected: Ty, actual: Ty) -> Option[TypeError] uses { State[Infer] } {
   if shallow_resolve(actual) == TyNever { None } else { unify(expected, actual) }
 }
 
-## The common type of two branches. If one side is Never, the other's type. If both are function
-## types, the sets become fresh set variables that contain both. On failure, `a` is reported as
-## the expected type.
+## The common type of two branches, or why there is none, with `a` as the expected type. If one side
+## is `Never`, the other's type. An unbound type variable joined with `Never` stays unbound, since a
+## later branch may give it a type.
+##
+## If both are function types, the sets become fresh set variables that contain both E and both R.
 pub fn join(a0: Ty, b0: Ty) -> (Ty, Option[TypeError]) uses { State[Infer] } {
   a = shallow_resolve(a0)
   b = shallow_resolve(b0)
   (a, b) match {
     (TyNever, _) -> (b, None)
     (_, TyNever) -> (a, None)
-    (TyFn(f), TyFn(g)) if f.params.length() == g.params.length() -> {
+    (TyFn(f), TyFn(g)) where f.params.length() == g.params.length() -> {
       e = new_row_var()
       r = new_row_var()
       joined = func(f.params, f.ret, var_row(e), var_row(r))
       unify(joined, a) match {
-        Some(err) -> (joined, Some(err))
+        Some(found) -> (a, Some(found))
         None -> unify(joined, b) match {
-          Some(err) -> (joined, Some(TypeError(resolve_for_report(a), err.actual, err.kind)))
-          None      -> (joined, None)
+          Some(found) -> (a, Some(TypeError(expected: resolve_for_report(a), ..found)))
+          None        -> (joined, None)
         }
       }
     }
@@ -446,207 +925,248 @@ pub fn join(a0: Ty, b0: Ty) -> (Ty, Option[TypeError]) uses { State[Infer] } {
   }
 }
 
-## Records a join failure, taking `a` as the overall type.
-pub fn join_or_report(a: Ty, b: Ty) -> Ty uses { State[Infer] } {
-  join(a, b) match {
-    (t, None) -> t
-    (_, Some(e)) -> {
-      report(e)
-      a
-    }
-  }
-}
-
-pub fn report(e: TypeError) -> () uses { State[Infer] } {
-  upd(|c| Infer(errors: [e, ..c.errors], ..c))
-}
-
-## The errors so far, oldest first, and forgets them.
-pub fn take_errors() -> List[TypeError] uses { State[Infer] } {
-  errors = ctx().errors.reverse()
-  upd(|c| Infer(errors: [], ..c))
-  errors
-}
-
-fn unify_inner(expected: Ty, actual: Ty, variance: Variance) -> Option[TypeErrorKind]
-  uses { State[Infer] } {
-  e = shallow_resolve(expected)
-  a = shallow_resolve(actual)
-  mismatch = Some(Mismatch(e, a))
-  (e, a) match {
-    (TyVar(x), TyVar(y)) -> {
-      int = is_int_var(x) || is_int_var(y)
-      union_vars(x, y)
-      if int { upd(|c| Infer(int_vars: [find(x), ..c.int_vars], ..c)) }
-      None
-    }
-    (TyVar(v), t)                                            -> bind_var(v, t, mismatch)
-    (t, TyVar(v))                                            -> bind_var(v, t, mismatch)
-    (TyError, _)                                             -> None
-    (_, TyError)                                             -> None
-    (TyPrim(p), TyPrim(q)) if p == q                         -> None
-    (TyNever, TyNever)                                       -> None
-    (TyBound(i), TyBound(j)) if i == j                       -> None
-    # Capability values match only with the same effects and type arguments.
-    (TyCap(x), TyCap(y)) if x.length() == y.length()
-      && x.zip(y).all(|(p, q)| p.def == q.def && p.args.length() == q.args.length()) -> {
-      x.zip(y).fold(None, |err, (p, q)| or_first(err, || unify_all(p.args, q.args, Inv)))
-    }
-    (TySet(k, x), TySet(l, y)) if k == l -> {
-      buffer_rows(k, x, y, variance)
-      None
-    }
-    (TyFn(f), TyFn(g)) if f.params.length() == g.params.length() -> {
-      params = f.params.zip(g.params).fold(
-        None,
-        |err, (p, q)| or_first(err, || unify_inner(p, q, flip(variance))),
-      )
-      or_first(params, || {
-        or_first(unify_inner(f.ret, g.ret, variance), || {
-          buffer_rows(Errors, f.fails, g.fails, variance)
-          buffer_rows(Effects, f.uses, g.uses, variance)
-          None
-        })
-      })
-    }
-    (TyTuple(xs), TyTuple(ys)) if xs.length() == ys.length() -> unify_all(xs, ys, variance)
-    # Where a type argument is used is not tracked, so both directions.
-    (TyNamed(c, xs), TyNamed(d, ys)) if c == d && xs.length() == ys.length() -> unify_all(
-      xs,
-      ys,
-      Inv,
-    )
-    (TyList(x), TyList(y))                                   -> unify_inner(x, y, variance)
-    _                                                        -> mismatch
-  }
-}
-
-fn or_first(
-  err: Option[TypeErrorKind],
-  next: fn() -> Option[TypeErrorKind] uses { State[Infer] },
-) -> Option[TypeErrorKind] uses { State[Infer] } {
-  err match {
-    Some(_) -> err
-    None    -> next()
-  }
-}
-
-fn bind_var(v: Int, t: Ty, mismatch: Option[TypeErrorKind]) -> Option[TypeErrorKind]
-  uses { State[Infer] } {
-  int_ok = t match {
-    TyPrim(PInt)   -> True
-    TyPrim(PInt64) -> True
-    TyError        -> True
-    _              -> False
-  }
-  if is_int_var(v) && !int_ok {
-    mismatch
-  } else if occurs(v, t) {
-    Some(InfiniteType(v, t))
-  } else {
-    r = find(v)
-    upd(|c| Infer(values: c.values.insert(r, t), ..c))
-    None
-  }
-}
-
-## Collects inclusion constraints on a function type's sets. `expected` is the expected side.
+## Buffers inclusion constraints on a function type's sets.
 fn buffer_rows(kind: SetKind, expected: Row, actual: Row, variance: Variance) -> ()
   uses { State[Infer] } {
   if expected != actual {
-    pairs = variance match {
-      Co     -> [(actual, expected, kind)]
-      Contra -> [(expected, actual, kind)]
-      Inv    -> [(actual, expected, kind), (expected, actual, kind)]
-    }
-    # The buffer is newest first.
-    upd(|c| Infer(row_buffer: pairs.reverse().append(c.row_buffer), ..c))
+    placed = (actual, expected, kind, False)
+    reversed = (expected, actual, kind, True)
+    upd(|c| {
+      buffer = variance match {
+        Co     -> [placed, ..c.buffer]
+        Contra -> [reversed, ..c.buffer]
+        Inv    -> [reversed, placed, ..c.buffer]
+      }
+      Infer(buffer:, ..c)
+    })
   }
 }
 
-fn unify_all(xs: List[Ty], ys: List[Ty], variance: Variance) -> Option[TypeErrorKind]
+fn unify_all(xs: List[Ty], ys: List[Ty], variance: Variance) -> ()
+  fails Clash
   uses { State[Infer] } {
-  xs.zip(ys).fold(None, |err, (x, y)| or_first(err, || unify_inner(x, y, variance)))
+  (xs, ys) match {
+    ([x, ..more_x], [y, ..more_y]) -> {
+      unify_in(x, y, variance)
+      unify_all(more_x, more_y, variance)
+    }
+    _ -> ()
+  }
+}
+
+fn unify_in(expected: Ty, actual: Ty, variance: Variance) -> ()
+  fails Clash
+  uses { State[Infer] } {
+  e = shallow_resolve(expected)
+  a = shallow_resolve(actual)
+  same_length = |xs: List[Ty], ys: List[Ty]| xs.length() == ys.length()
+  (e, a) match {
+    (TyVar(x), TyVar(y))                                 -> union_vars(x, y)
+    (TyVar(v), _)                                        -> bind_var(v, a, Mismatch(e, a))
+    (_, TyVar(v))                                        -> bind_var(v, e, Mismatch(e, a))
+    (TyError, _)                                         -> ()
+    (_, TyError)                                         -> ()
+    (TyPrim(p), TyPrim(q)) where p == q                  -> ()
+    (TyNever, TyNever)                                   -> ()
+    (TyBound(i), TyBound(j)) where i == j                -> ()
+    # Capability values match only with the same effects and type arguments (spec 8.1). Passing one
+    # as fewer effects is decided before unifying, where an argument is checked. The capability sets
+    # are included as for R.
+    (TyCap(xs, xc), TyCap(ys, yc)) where same_effects(xs, ys) -> {
+      xs.zip(ys).each(|(x, y)| unify_all(x.args, y.args, Inv))
+      buffer_rows(Caps, xc, yc, variance)
+    }
+    (TySet(k, x), TySet(l, y)) where k == l              -> buffer_rows(k, x, y, variance)
+    (TyFn(f), TyFn(g)) where same_length(f.params, g.params) -> {
+      if quantifies(f) != quantifies(g) {
+        (opened_e, opened_a) = open_pair(e, f, a, g, variance)
+        unify_in(opened_e, opened_a, variance)
+      } else {
+        unify_all(f.params, g.params, flip(variance))
+        unify_in(f.ret, g.ret, variance)
+        buffer_rows(Errors, f.fails, g.fails, variance)
+        buffer_rows(Effects, f.uses, g.uses, variance)
+      }
+    }
+    (TyTuple(xs), TyTuple(ys)) where same_length(xs, ys) -> unify_all(xs, ys, variance)
+    # Where a type argument is used is not tracked, so both directions.
+    (TyNamed(c, xs), TyNamed(d, ys)) where c == d && same_length(xs, ys) -> unify_all(xs, ys, Inv)
+    # Values are immutable, so list and tuple elements keep the outer direction.
+    (TyList(x), TyList(y))                               -> unify_in(x, y, variance)
+    _                                                    -> fail Clash(Mismatch(e, a))
+  }
+}
+
+fn same_effects(xs: List[Tag], ys: List[Tag]) -> Bool {
+  (xs.length() == ys.length()
+    && xs.zip(ys).all(|(x, y)| x.def == y.def && x.args.length() == y.args.length()))
+}
+
+## Unions two unbound variables, given by their roots. The root of `b` stays the root.
+fn union_vars(a: Int, b: Int) -> () uses { State[Infer] } {
+  c = ctx()
+  (c.vars.get(a), c.vars.get(b)) match {
+    (Some(Free(int_a, scope_a)), Some(Free(int_b, scope_b))) where a != b -> {
+      joined = Free(int_a || int_b, common(c.scopes, scope_a, scope_b))
+      upd_vars(|vars| vars.set(b, joined).set(a, Link(b)))
+    }
+    _ -> ()
+  }
+}
+
+## Binds the unbound type variable `v` (a root) to `ty`, rejecting an infinite type.
+fn bind_var(v: Int, ty: Ty, mismatch: TypeErrorKind) -> () fails Clash uses { State[Infer] } {
+  (is_int, scope) = ctx().vars.get(v) match {
+    Some(Free(i, s)) -> (i, s)
+    _                -> (False, 0)
+  }
+  fits_int = ty match {
+    TyPrim(p) -> is_integer(p)
+    TyError   -> True
+    _         -> False
+  }
+  if is_int && !fits_int {
+    fail mismatch_of(mismatch)
+  } else if occurs(v, ty) {
+    fail Clash(InfiniteType(v, ty))
+  } else {
+    set_cell(v, Fixed(ty))
+    lower_into(ty, scope)
+  }
+}
+
+fn mismatch_of(kind: TypeErrorKind) -> Clash {
+  Clash(kind)
 }
 
 fn occurs(v: Int, ty: Ty) -> Bool uses { State[Infer] } {
   shallow_resolve(ty) match {
-    TyVar(w) -> unioned(v, w)
-    t        -> child_types(t).any(|c| occurs(v, c))
+    TyVar(w)  -> w == v
+    TyPrim(_) -> False
+    t         -> child_types(t).any(|child| occurs(v, child))
+  }
+}
+
+## A function placed at a quantified function type must work for any set: its sets meet unknown ones
+## (skolems). A function of a quantified type placed where one is not quantified is instantiated
+## (`[type.rules]`). In a contravariant position the roles swap, and in an invariant position the
+## quantified side always gets skolems.
+fn open_pair(e: Ty, f: FnTy, a: Ty, g: FnTy, variance: Variance) -> (Ty, Ty)
+  uses { State[Infer] } {
+  open = |fun: FnTy, skolem: Bool| {
+    rows = quantified(fun).map(|(i, c)| {
+      (i, if skolem { new_skolem(c) } else { var_row(new_row_var()) })
+    })
+    TyFn(open_quantified(fun, rows))
+  }
+  make = || if quantifies(f) {
+    (open(f, variance != Contra), a)
+  } else {
+    (e, open(g, variance != Co))
+  }
+  if !ctx().solving.active {
+    make()
+  } else {
+    re = resolve(e)
+    ra = resolve(a)
+    known = ctx().solving.openings.find(
+      |o| o.variance == variance && resolve(o.expected) == re && resolve(o.actual) == ra,
+    )
+    known match {
+      Some(o) -> o.opened
+      None -> {
+        opened = make()
+        upd_solving(|s| Solving(openings: [Opening(e, a, variance, opened), ..s.openings], ..s))
+        opened
+      }
+    }
   }
 }
 
 # ---------------------------------------------------------------------------------------------
 # Generalization and instantiation
 
-## The unbound type variables (representatives) in the type, in order of first occurrence, without
-## duplicates.
+## The unbound type variables (representatives) in the type, in order of first occurrence.
 pub fn free_vars(ty: Ty) -> List[Int] uses { State[Infer] } {
-  collect_free_vars(ty, [])
+  collect_free_vars(ty, []).reverse()
 }
 
 fn collect_free_vars(ty: Ty, out: List[Int]) -> List[Int] uses { State[Infer] } {
   shallow_resolve(ty) match {
-    TyVar(v) -> if out.any(|w| w == v) { out } else { out.append([v]) }
-    t        -> child_types(t).fold(out, |acc, c| collect_free_vars(c, acc))
+    TyVar(v)  -> if out.any(|w| w == v) { out } else { [v, ..out] }
+    TyPrim(_) -> out
+    t         -> child_types(t).fold(out, |acc, child| collect_free_vars(child, acc))
   }
 }
 
-## Quantifies the type variables of `ty` not in `env_vars`, after the parameters `existing`
-## (`TyBound(i)` inside `ty`). Type parameters are named `A`, `B`, ... and set variables `E`, `E1`,
-## ... (error sets) and `R`, `R1`, ... (effect sets), placed after the type variables. Set
-## variables in `immediate` get an `Immediate` bound. Also returns the quantified set variables and
-## type variables with the indices of the parameters replacing them.
-pub fn generalize_bounded(
+## What generalizing gives: the scheme, and the set variables and type variables it quantifies with
+## the indices of the parameters that replace them.
+pub type Generalized(scheme: Scheme, rows: List[(Int, Int)], tys: List[(Int, Int)])
+
+## Quantifies the type variables of `ty`, appending them after `existing` (the type parameters
+## written in the declaration, `TyBound(i)` inside `ty`). Only top-level definitions are generalized,
+## so there is no environment to look at. The parameters are named `A`, `B`, ... in order of
+## occurrence, without clashing with the written ones.
+##
+## Set variables left in the type are also quantified, as set type parameters named `E`, `E1`, ...
+## for error sets, `R`, ... for effect sets and `C`, ... for capability sets, after the type
+## variables. Those in `immediate` get an `Immediate` bound and those in `pure` a `Pure` one.
+pub fn generalize(
   ty: Ty,
   existing: List[TyParam],
-  env_vars: List[Int],
-  immediate: List[Int],
-) -> (Scheme, List[(Int, Int)], List[(Int, Int)]) uses { State[Infer] } {
-  # If an environment variable is bound, the variables it reaches belong to the environment too.
-  env = env_vars.fold([], |acc, v| collect_free_vars(TyVar(v), acc))
-  (params1, map, _) = free_vars(ty).fold((existing, [], 0), |(params, map, next), v| {
-    if env.any(|w| w == v) {
-      (params, map, next)
+  immediate: IntMap[Bool],
+  pures: IntMap[Bool],
+) -> Generalized uses { State[Infer] } {
+  # Resolved first, so that a type variable reached only through a solved set variable is
+  # quantified too.
+  resolved = resolve(ty)
+  first = existing.length()
+  start: (List[TyParam], Int) = (existing.reverse(), 0)
+  tys = free_vars(resolved).enumerate().map(|(i, v)| (v, first + i))
+  (with_tys, _) = tys.fold(start, |(params, next), _| {
+    (name, after) = fresh_name(params, next, param_name)
+    ([ty_param(name), ..params], after)
+  })
+  set_vars = free_row_vars(resolved)
+  from = first + tys.length()
+  rows = set_vars.enumerate().map(|(i, (v, _))| (v, from + i))
+  begin: (List[TyParam], (Int, Int, Int)) = (with_tys, (0, 0, 0))
+  (params, _) = set_vars.fold(begin, |(params, (e, r, c)), (v, kind)| {
+    # A Pure set is Immediate, so one bound says both.
+    bounds = if pures.contains(v) {
+      [PURE]
+    } else if immediate.contains(v) {
+      [IMMEDIATE]
     } else {
-      (name, after) = fresh_name(params, next, param_name)
-      (params.append([ty_param(name)]), map.append([(v, params.length())]), after)
+      []
+    }
+    named = |prefix: String, next: Int| {
+      (name, after) = fresh_name(params, next, |i| set_param_name(prefix, i))
+      ([TyParam(bounds:, ..set_param(name)), ..params], after)
+    }
+    kind match {
+      Errors -> {
+        (ps, after) = named("E", e)
+        (ps, (after, r, c))
+      }
+      Effects -> {
+        (ps, after) = named("R", r)
+        (ps, (e, after, c))
+      }
+      Caps -> {
+        (ps, after) = named("C", c)
+        (ps, (e, r, after))
+      }
     }
   })
-  resolved = resolve(ty)
-  (params2, row_map, _, _) = free_row_vars(resolved).fold(
-    (params1, [], 0, 0),
-    |(params, rows, ne, nr), (v, kind)| {
-      (prefix, n) = if kind == Errors { ("E", ne) } else { ("R", nr) }
-      (name, after) = fresh_name(params, n, |i| set_param_name(prefix, i))
-      p = set_param(name)
-      param = if immediate.any(|w| w == v) {
-        TyParam(bounds: p.bounds.append(["Immediate"]), ..p)
-      } else {
-        p
-      }
-      next_rows = rows.append([(v, params.length())])
-      if kind == Errors {
-        (params.append([param]), next_rows, after, nr)
-      } else {
-        (params.append([param]), next_rows, ne, after)
-      }
-    },
-  )
-  (Scheme(params2, replace_vars(resolved, map, row_map)), row_map, map)
+  replaced = if tys.is_empty() && rows.is_empty() {
+    resolved
+  } else {
+    replace_vars(resolved, IntMap.from_list(tys), IntMap.from_list(rows))
+  }
+  Generalized(Scheme(params.reverse(), replaced), rows, tys)
 }
 
-pub fn generalize_with(ty: Ty, existing: List[TyParam], env_vars: List[Int]) -> Scheme
-  uses { State[Infer] } {
-  (s, _, _) = generalize_bounded(ty, existing, env_vars, [])
-  s
-}
-
-pub fn generalize(ty: Ty, env_vars: List[Int]) -> Scheme uses { State[Infer] } {
-  generalize_with(ty, [], env_vars)
-}
-
-## The first name from `next` that no parameter has, and the next index after it.
 fn fresh_name(params: List[TyParam], next: Int, name_of: fn(Int) -> String) -> (String, Int) {
   name = name_of(next)
   if params.any(|p| p.name == name) {
@@ -663,100 +1183,63 @@ pub fn instantiate(scheme: Scheme) -> Ty uses { State[Infer] } {
   ty
 }
 
-## Also returns the type variables used as type arguments.
+## Instantiates, also returning the type variables used as type arguments. Set type parameter
+## positions get an unused type variable, so the list lines up with the type parameters.
 pub fn instantiate_with_args(scheme: Scheme) -> (Ty, List[Ty]) uses { State[Infer] } {
-  (tys, rows) = fresh_args(scheme.params)
-  (substitute(scheme.ty, tys, rows), tys)
+  if scheme.params.is_empty() {
+    (scheme.ty, [])
+  } else {
+    (tys, rows) = fresh_args(scheme.params)
+    (substitute(scheme.ty, tys, rows), tys)
+  }
 }
 
-## A fresh type variable and set variable per type parameter.
+## A fresh type variable and set variable for each type parameter. Type parameters get an empty set;
+## set type parameters get an unused type variable.
 pub fn fresh_args(params: List[TyParam]) -> (List[Ty], List[Row]) uses { State[Infer] } {
-  params.fold(([], []), |(tys, rows), p| {
-    t = new_var()
-    r = if p.kind == SetParamKind { var_row(new_row_var()) } else { EMPTY_ROW }
-    (tys.append([t]), rows.append([r]))
-  })
+  params.map(|p| {
+    ty = new_var()
+    row = if p.kind == SetParamKind { var_row(new_row_var()) } else { EMPTY_ROW }
+    (ty, row)
+  }).unzip()
 }
 
-## The set variables in the type and their kinds, in order of first occurrence, without duplicates.
+## The set variables in the type and their kinds, in order of first occurrence.
 pub fn free_row_vars(ty: Ty) -> List[(Int, SetKind)] {
-  collect_row_vars(ty, [])
+  collect_row_vars(ty, []).reverse()
 }
 
 fn collect_row_vars(ty: Ty, out: List[(Int, SetKind)]) -> List[(Int, SetKind)] {
-  rows = ty match {
-    TyFn(f)          -> [(f.fails, Errors), (f.uses, Effects)]
-    TySet(kind, row) -> [(row, kind)]
-    _                -> []
+  with_row = |acc: List[(Int, SetKind)], row: Row, kind: SetKind| row_vars(row).fold(
+    acc,
+    |found, v| if found.any(|(w, _)| w == v) { found } else { [(v, kind), ..found] },
+  )
+  own = ty match {
+    TyFn(f)          -> with_row(with_row(out, f.fails, Errors), f.uses, Effects)
+    TySet(kind, row) -> with_row(out, row, kind)
+    TyCap(_, caps)   -> with_row(out, caps, Caps)
+    _                -> out
   }
-  here = rows.fold(out, |acc, (row, kind)| {
-    row_vars(row).fold(acc, |a, v| if a.any(|(w, _)| w == v) { a } else { a.append([(v, kind)]) })
-  })
-  child_types(ty).fold(here, |acc, c| collect_row_vars(c, acc))
+  child_types(ty).fold(own, |acc, child| collect_row_vars(child, acc))
 }
 
-fn replace_vars(ty: Ty, map: List[(Int, Int)], rows: List[(Int, Int)]) -> Ty {
-  replace_row = |row: Row| {
-    flat_map_row(row, |e| {
-      e match {
-        RVar(v) -> rows.find(|(w, _)| w == v).map(|(_, i)| row_of([RBound(i)])).or(var_row(v))
-        ROf(t)  -> row_of([ROf(replace_vars(t, map, rows))])
-        RTag(t) -> row_of([RTag(map_args(t, |a| replace_vars(a, map, rows)))])
-        RCap(c) -> row_of(
-          [RCap(CapElem(tag: map_args(c.tag, |a| replace_vars(a, map, rows)), ..c))],
-        )
-        _       -> row_of([e])
-      }
-    })
-  }
-  ty match {
-    TyVar(v) -> map.find(|(w, _)| w == v).map(|(_, i)| TyBound(i)).or(ty)
-    TySet(kind, row) -> TySet(kind, replace_row(row))
-    TyFn(f) -> func(
-      f.params.map(|p| replace_vars(p, map, rows)),
-      replace_vars(f.ret, map, rows),
-      replace_row(f.fails),
-      replace_row(f.uses),
-    )
-    _ -> map_children(ty, |c| replace_vars(c, map, rows))
-  }
-}
-
-## Replaces `TyBound(i)` with `args[i]`, for type arguments of named types. Set type parameters are
-## replaced when `args[i]` is a set, and left as they are otherwise.
-pub fn substitute_bound(ty: Ty, args: List[Ty]) -> Ty {
-  rows = args.enumerate().map(|(i, a)| {
-    a match {
-      TySet(_, row) -> row
-      _             -> row_of([RBound(i)])
-    }
-  })
-  substitute(ty, args, rows)
-}
-
-## Replaces `TyBound(i)` with `tys[i]` and `RBound(i)` with `rows[i]`. Out-of-range indices stay.
-pub fn substitute(ty: Ty, tys: List[Ty], rows: List[Row]) -> Ty {
-  ty match {
-    TyBound(i) -> tys.get(i).or(ty)
-    TyFn(f) -> func(
-      f.params.map(|p| substitute(p, tys, rows)),
-      substitute(f.ret, tys, rows),
-      substitute_row(f.fails, tys, rows),
-      substitute_row(f.uses, tys, rows),
-    )
-    TySet(kind, row) -> TySet(kind, substitute_row(row, tys, rows))
-    _ -> map_children(ty, |c| substitute(c, tys, rows))
-  }
-}
-
-pub fn substitute_row(row: Row, tys: List[Ty], rows: List[Row]) -> Row {
-  flat_map_row(row, |e| {
+fn replace_vars(ty: Ty, tys: IntMap[Int], rows: IntMap[Int]) -> Ty {
+  again = |t: Ty| replace_vars(t, tys, rows)
+  in_row = |row: Row| flat_map_row(row, |e| {
     e match {
-      RBound(i) -> rows.get(i).or(row_of([e]))
-      ROf(t)    -> row_of([ROf(substitute(t, tys, rows))])
-      RTag(t)   -> row_of([RTag(map_args(t, |a| substitute(a, tys, rows)))])
-      RCap(c)   -> row_of([RCap(CapElem(tag: map_args(c.tag, |a| substitute(a, tys, rows)), ..c))])
-      _         -> row_of([e])
+      RVar(v) -> Row([rows.get(v).map(RBound).or(e)])
+      ROf(t)  -> Row([ROf(again(t))])
+      RTag(t) -> Row([RTag(map_args(t, again))])
+      RCap(c) -> Row([RCap(CapElem(tag: map_args(c.tag, again), ..c))])
+      _       -> Row([e])
     }
   })
+  ty match {
+    TyVar(v)         -> tys.get(v).map(TyBound).or(ty)
+    TyPrim(_)        -> ty
+    TySet(kind, row) -> TySet(kind, in_row(row))
+    TyCap(all, caps) -> TyCap(all.map(|t| map_args(t, again)), in_row(caps))
+    TyFn(f)          -> func(f.params.map(again), again(f.ret), in_row(f.fails), in_row(f.uses))
+    _                -> map_children(ty, again)
+  }
 }

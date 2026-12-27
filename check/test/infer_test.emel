@@ -1,4 +1,5 @@
 import Std.State.{State}
+import IntMap
 import Infer.{
   Infer,
   Mismatch,
@@ -29,7 +30,7 @@ import Ty.{
 }
 
 fn run[A](f: fn() -> A uses { State[Infer] }) -> A {
-  (out, _) = State.run(new_infer(), f)
+  (out, _) = State.run(new_infer(IntMap.empty()), f)
   out
 }
 
@@ -92,7 +93,7 @@ fn generalizing_names_the_free_variables_in_order() {
   scheme = run(|| {
     a = new_var()
     b = new_var()
-    generalize(func([a, b], a, EMPTY_ROW, EMPTY_ROW), [])
+    generalize(func([a, b], a, EMPTY_ROW, EMPTY_ROW), [], IntMap.empty(), IntMap.empty()).scheme
   })
   assert scheme.params.map(|p| p.name) == ["A", "B"]
   assert scheme.ty == func([TyBound(0), TyBound(1)], TyBound(0), EMPTY_ROW, EMPTY_ROW)

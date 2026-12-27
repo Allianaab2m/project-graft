@@ -1,0 +1,97 @@
+## The providers of built-in effects (spec chapter 11). Follows `decl/builtin.rs` of the reference
+## type checker.
+##
+## A built-in effect is an `@intrinsic effect` of the bundled sources (`Tasks`, `Queue`). Its provider
+## is the built-in handler that implements it, and users cannot write another (E4003). Everything here
+## is found from the declarations, not from names.
+import IntMap
+import IntMap.{IntMap}
+import Facts.{
+  Facts,
+  effect_members,
+  is_intrinsic_effect,
+  item_of,
+  name_of,
+  qualified_name,
+  res_def,
+  type_ref,
+}
+import Hir.{HandlerItem, TFn, TCap, IEffect, IHandler, IMember}
+
+## The display name of the built-in handler that provides each built-in effect.
+pub type Builtins(handlers: IntMap[String])
+
+pub fn provider(b: Builtins, eff: Int) -> Option[String] {
+  b.handlers.get(eff)
+}
+
+pub fn builtins_of(x: Facts) -> Builtins {
+  effects = x.program.items.fold([], |acc: List[Int], def, item| {
+    item match {
+      IEffect(e) where e.is_intrinsic -> [def, ..acc]
+      _                               -> acc
+    }
+  }).reverse()
+  handlers = if effects.is_empty() {
+    []
+  } else {
+    x.program.items.fold([], |acc: List[(Int, HandlerItem)], def, item| {
+      item match {
+        IHandler(h) where h.is_intrinsic -> [(def, h), ..acc]
+        _                                -> acc
+      }
+    }).reverse()
+  }
+  add = |m: IntMap[String], eff: Int, name: String| {
+    if !m.contains(eff) && is_intrinsic_effect(x, eff) { m.insert(eff, name) } else { m }
+  }
+  # One with the name of its effect is shown by that name alone.
+  own = handlers.fold(IntMap.empty(), |m, (def, h)| {
+    h.effects.map(|e| res_def(e.res)) match {
+      [Some(eff)] -> add(
+        m,
+        eff,
+        if x.program.twin_handlers.get(eff) == Some(def) {
+          name_of(x, def)
+        } else {
+          qualified_name(x, def)
+        },
+      )
+      _ -> m
+    }
+  })
+  # A built-in effect opened by a handler member of another (`Permit`, opened by `Permits` of
+  # `Semaphore`) is provided by the handler that provides that one.
+  opened = effects.fold(own, |m, eff| {
+    effect_members(x, eff).fold(m, |acc, member| {
+      (item_of(x, member), acc.get(eff)) match {
+        (Some(IMember(i)), Some(name)) -> i.effects.filter_map(|e| res_def(e.res)).fold(
+          acc,
+          |a, d| add(a, d, name),
+        )
+        _ -> acc
+      }
+    })
+  })
+  # A built-in effect whose capability a built-in handler passes to a function given to its init
+  # (`Yield`, passed to the body of `Generator`) is provided by that handler.
+  given = handlers.fold(opened, |m, (_, h)| {
+    name = h.effects.head().and_then(|e| res_def(e.res)).and_then(|d| m.get(d))
+    name match {
+      None -> m
+      Some(n) -> h.init_params.filter_map(|p| p.ty).fold(m, |acc, ty| {
+        params = type_ref(x, ty).kind match {
+          TFn(ps, _, _, _) -> ps
+          _                -> []
+        }
+        params.fold(acc, |a, p| {
+          type_ref(x, p).kind match {
+            TCap(es) -> es.filter_map(|e| res_def(e.res)).fold(a, |b, d| add(b, d, n))
+            _        -> a
+          }
+        })
+      })
+    }
+  })
+  Builtins(given)
+}

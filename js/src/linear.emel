@@ -1,0 +1,138 @@
+## Which variables of a loop hold an array that only the loop sees, so that `Array.set` may write into it.
+## Follows `linear_arrays` of `emit.rs` in emela-codegen-js.
+##
+## A variable `v` at position `k` qualifies when every round of the loop uses it only
+##
+## - as the array read by `Array.size` or `Array.get`, outside any lambda;
+## - as the array of an `Array.set` that is the `k`-th argument with which the loop goes round, or as that
+##   argument itself, with no read of `v` evaluated after it. The array of the `Array.set` may itself be such an
+##   `Array.set`, with no read of `v` evaluated after the innermost one;
+## - anywhere in an expression that ends the loop.
+##
+## The array a round passes on is then either the one the round started with or the result of the `Array.set`,
+## which nothing else holds. The first `Array.set` of a loop copies the array, as the first value of the variable
+## may be shared, and the later ones may write into that copy.
+import Core.Ir.{
+  BAnd,
+  BOr,
+  Expr,
+  XBinary,
+  XCall,
+  XIf,
+  XLambda,
+  XLet,
+  XLoop,
+  XMatch,
+  XRecur,
+  XRuntime,
+  XVar,
+  children,
+  mentions,
+}
+
+const SET = "$arraySet"
+
+## How a loop goes round: with `XRecur`, or with a call in tail position of the function it is the body of.
+pub enum Round {
+  Recur
+  CallOf(name: String)
+} derive Eq
+
+## The positions of the variables among `vars` that qualify and are written to.
+pub fn linear(vars: List[String], body: Expr, round: Round) -> List[Int] {
+  vars.enumerate().filter_map(
+    |(k, v)| if tail(body, v, k, round) == Some(True) { Some(k) } else { None },
+  )
+}
+
+## The variable whose array `e` writes to, if `e` is an `Array.set` of a variable, or of the result of such an
+## `Array.set`.
+pub fn written(e: Expr) -> Option[String] {
+  e match {
+    XRuntime(SET, [XVar(v), ..]) -> Some(v)
+    XRuntime(SET, [inner, ..])   -> written(inner)
+    _                            -> None
+  }
+}
+
+## The arguments with which `e` goes round.
+fn round_of(e: Expr, round: Round) -> Option[List[Expr]] {
+  (e, round) match {
+    (XRecur(args), Recur)                                      -> Some(args)
+    (XCall(XVar(f), args, _, _), CallOf(name)) where f == name -> Some(args)
+    _                                                          -> None
+  }
+}
+
+## Whether the tail position `e` of the body uses `v` as said above, and if so whether it writes to it.
+fn tail(e: Expr, v: String, k: Int, round: Round) -> Option[Bool] {
+  both = |a: Option[Bool], b: Option[Bool]| a.and_then(|x| b.map(|y| x || y))
+  after = |first: Expr, rest: Option[Bool]| if reads_only(first, v) { rest } else { None }
+  round_of(e, round) match {
+    Some(args) -> {
+      fits = args.enumerate().all(|(j, a)| {
+        if j < k {
+          reads_only(a, v)
+        } else if j == k {
+          is_var(a, v) || sets_linearly(a, v)
+        } else {
+          !mentions(a, v)
+        }
+      })
+      if fits { args.get(k).map(|a| !is_var(a, v)) } else { None }
+    }
+    None -> e match {
+      XLet(_, value, body)   -> after(value, tail(body, v, k, round))
+      XIf(c, t, f)           -> after(c, both(tail(t, v, k, round), tail(f, v, k, round)))
+      XBinary(BAnd, _, l, r) -> after(l, tail(r, v, k, round))
+      XBinary(BOr, _, l, r)  -> after(l, tail(r, v, k, round))
+      XMatch(s, arms) -> {
+        start = after(s, Some(False))
+        arms.fold(start, |acc, arm| {
+          guard = if arm.guard.map(|g| reads_only(g, v)).or(True) { Some(False) } else { None }
+          both(both(acc, guard), tail(arm.body, v, k, round))
+        })
+      }
+      # Any other expression ends the loop, unless the loop goes round somewhere in it.
+      _                      -> if goes_round(e, round) { None } else { Some(False) }
+    }
+  }
+}
+
+fn is_var(e: Expr, v: String) -> Bool {
+  e match {
+    XVar(x) -> x == v
+    _       -> False
+  }
+}
+
+## Whether `e` is an `Array.set` of `v`, or of the result of such an `Array.set`, that evaluates no read of `v`
+## after its first write.
+fn sets_linearly(e: Expr, v: String) -> Bool {
+  e match {
+    XRuntime(SET, [XVar(x), ..rest]) -> x == v && rest.all(|a| reads_only(a, v))
+    XRuntime(SET, [inner, ..rest])   -> sets_linearly(inner, v) && !rest.any(|a| mentions(a, v))
+    _                                -> False
+  }
+}
+
+## Whether every occurrence of `v` in `e` is the array of a read, outside any lambda.
+fn reads_only(e: Expr, v: String) -> Bool {
+  e match {
+    XVar(x)                                 -> x != v
+    XRuntime("$arraySize", [XVar(_)])       -> True
+    XRuntime("$arrayGet", [XVar(_), index]) -> reads_only(index, v)
+    XLambda(_, body, _)                     -> !mentions(body, v)
+    _                                       -> children(e).all(|c| reads_only(c, v))
+  }
+}
+
+## Whether the loop goes round in `e`, outside every nested loop and lambda.
+fn goes_round(e: Expr, round: Round) -> Bool {
+  below = || e match {
+    XLambda(..)                             -> False
+    XLoop(_, inits, _) where round == Recur -> inits.any(|i| goes_round(i, round))
+    _                                       -> children(e).any(|c| goes_round(c, round))
+  }
+  round_of(e, round).is_some() || below()
+}

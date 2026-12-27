@@ -1,24 +1,33 @@
-## Lexes, parses and validates a source. Follows `parse` of the reference implementation: the
-## diagnostics are the lexer's, then those of the parser and validation sorted by position
-## (keeping the parser's first for ties).
-import Std.Array.{Array}
-import Cst
+## Lexes, parses and validates a source. The diagnostics are the lexer's, then those of the parser
+## and validation sorted by position (keeping the parser's first for ties).
+import Std.Bytes
+import Std.Bytes.{Bytes}
 import Grammar
 import Lexer
 import Parser
-import Sink.{Built}
+import Tree.{Tree, Diagnostic, is_warning}
 import Validation
 
-pub fn parse(src: Array[Int]) -> Built {
-  lexed = Lexer.lex_all(src)
-  p = Parser.run(src, lexed.tokens, Grammar.source_file)
-  built = Sink.build(src, Array.from_list(lexed.tokens), p)
-  checked = built.diagnostics.append(Validation.validate(src, Cst.root(built.tree))).sort_by(
-    |a, b| Ord.compare((a.start, a.end), (b.start, b.end)),
-  )
-  Built(built.tree, lexed.diagnostics.append(checked))
+pub type Parsed(tree: Tree, errors: List[Diagnostic], warnings: List[Diagnostic])
+
+pub fn parse(src: Bytes) -> Parsed {
+  parse_with(src, False)
 }
 
-pub fn parse_text(text: String) -> Built {
-  parse(Array.from_list(text.code_points()))
+## `ensures`: see `Lexer.lex_with`.
+pub fn parse_with(src: Bytes, ensures: Bool) -> Parsed {
+  lexed = Lexer.lex_with(src, ensures)
+  (tree, reported) = Parser.run(src, lexed.marked, Grammar.source_file)
+  checked = reported.append(Validation.validate(tree)).sort_by(
+    |a, b| Ord.compare((a.start, a.end), (b.start, b.end)),
+  )
+  Parsed(
+    tree:,
+    errors: lexed.diagnostics.append(checked.filter(|d| !is_warning(d))),
+    warnings: checked.filter(is_warning),
+  )
+}
+
+pub fn parse_text(text: String) -> Parsed {
+  parse(Bytes.encode_utf8(text))
 }

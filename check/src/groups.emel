@@ -1,434 +1,282 @@
-## The order in which definition bodies are inferred. Follows `groups` and `body_refs` of
-## `check.rs` in the reference type checker.
+## The definitions to infer, in the order of their calls. Follows `groups` and `body_refs` of `check.rs` of
+## the reference type checker.
 ##
-## Definitions (fns with bodies, consts, handlers, layers, trait default implementations and impl
-## functions with signatures) form a graph with edges to the definitions their bodies refer to.
-## Strongly connected components (groups that refer to each other) are inferred callees first
-## (Tarjan). Definitions without a declared type are generalized once their group is inferred, so
-## recursion between them is not polymorphic.
+## Definitions with bodies form a graph with edges to the definitions their bodies refer to. The ones that
+## refer to each other are inferred together, callees first.
+import IntMap
+import IntMap.{IntMap}
 import Std.Map.{Map}
-import Std.State.{State}
+import Facts.{Facts, def_of, expr_of, is_core_module, item_of, name_of, pat_of, res_def, type_ref}
+import Graph.{components}
 import Hir.{
-  Program,
-  DefKind,
-  FnKind,
-  TypeParamKind,
-  SourceModule,
-  Res,
-  ResDef,
-  Span,
-  TPath,
-  Item,
-  IFn,
-  ITraitFn,
-  IConst,
-  IHandler,
-  ILayer,
-  IImpl,
-  ImplFn,
-  Block,
-  SLet,
-  SLocalFn,
-  SExpr,
-  StrPart,
   Arm,
-  SInterp,
-  WithItem,
-  ExprKind,
-  EMissing,
-  ELit,
-  EInterpolated,
-  EPath,
-  EField,
-  ECall,
-  EUnary,
+  Block,
+  EAssert,
   EBinary,
-  EUnit,
-  ETuple,
-  EList,
   EBlock,
-  EIf,
-  EMatch,
+  ECall,
+  EDivert,
   EEscape,
   EFail,
-  EAssert,
-  EUpdate,
-  EUse,
-  EWith,
+  EField,
+  EIf,
+  EInterpolated,
+  EList,
   ELambda,
+  EMatch,
+  EPath,
+  ERejoin,
+  ETuple,
+  EUnary,
+  EUpdate,
+  EWith,
+  FnKind,
+  IConst,
+  IFn,
+  IHandler,
+  IImpl,
+  ILayer,
+  ITraitFn,
+  ImplFn,
   PConst,
   PCtor,
-  PTuple,
   PList,
+  PTuple,
+  ResDef,
+  SExpr,
+  SInterp,
+  SLet,
+  SLocalFn,
+  SourceModule,
+  Span,
+  TPath,
+  TraitFnKind,
+  TypeParamKind,
 }
-import Signature.{Signatures}
-import Tylower.{def_of}
+import Layer.{flatten_defs, is_layer, item_args}
+import Signature.{Signatures, sig_of}
+import Table
+import Traits.{defining_module}
 
-## The impl that defines the impl function `def`, and the function.
-pub fn impl_fn(program: Program, def: Int) -> Option[(Int, ImplFn)] {
-  def_of(program, def).parent.and_then(|owner| {
-    program.items.get(owner) match {
-      Some(IImpl(i)) -> i.fns.find(|f| f.def == def).map(|f| (owner, f))
+## The impl function `def`, if it is one.
+pub fn impl_fn(x: Facts, def: Int) -> Option[ImplFn] {
+  def_of(x, def).parent.and_then(|owner| {
+    item_of(x, owner) match {
+      Some(IImpl(i)) -> i.fns.find(|f| f.def == def)
       _              -> None
     }
   })
 }
 
-## The definitions to infer, in groups that refer to each other, callees first. Within a group,
-## in definition order.
-pub fn groups(program: Program, sigs: Signatures) -> List[List[Int]] {
-  has_sig = |def: Int| Signature.get(sigs, def).is_some()
-  nodes = program.defs.keys().filter(|def| {
-    program.items.get(def) match {
+## Whether `def` is a function of the bundled library with a declared type. A use of it needs only the
+## type, and the bodies of the library have no errors, so its body is inferred only when it is lowered.
+pub fn is_left(x: Facts, sigs: Signatures, def: Int) -> Bool {
+  d = def_of(x, def)
+  is_fn = d.kind == FnKind || d.kind == TraitFnKind || impl_fn(x, def).is_some()
+  is_bundled = d.module match {
+    SourceModule(m) -> is_core_module(x, m)
+    _               -> False
+  }
+  is_bundled && is_fn && sig_of(sigs, def).is_some()
+}
+
+## The definitions to infer, in groups that refer to each other, callees first. Within a group, in
+## definition order.
+pub fn groups(x: Facts, sigs: Signatures) -> List[List[Int]] {
+  has_sig = |def: Int| sig_of(sigs, def).is_some()
+  is_node = x.program.defs.fold(IntMap.empty(), |m, def, _| {
+    inferred = item_of(x, def) match {
       Some(IFn(f))      -> f.body.is_some()
       Some(ITraitFn(f)) -> f.body.is_some() && has_sig(def)
       Some(IConst(_))   -> True
       Some(IHandler(_)) -> True
-      # The arguments of a layer's items are inferred, as the value of a const.
+      # The arguments of a layer's items are inferred, as the value of a const. An item without
+      # arguments may need them (E4104).
       Some(ILayer(_))   -> True
-      # An impl function without a signature (its impl or trait function has an error) is not
-      # inferred.
-      _ -> impl_fn(program, def) match {
-        Some((_, f)) -> f.body.is_some() && has_sig(def)
-        None         -> False
-      }
+      Some(_)           -> False
+      # An impl function without a signature (its impl or trait function has an error) is not inferred.
+      None              -> impl_fn(x, def).map(|f| f.body.is_some() && has_sig(def)).or(False)
     }
+    if inferred && !is_left(x, sigs, def) { m.insert(def, True) } else { m }
   })
-  is_node = nodes.fold(Map.empty(), |m, d| m.insert(d, True))
-  # A method call `x.f(...)` gets an edge to every fn named f without a declared type that can be
-  # called as a method: the callee is known only during inference.
-  methods = nodes.fold(Map.empty(), |m, def| {
-    if !has_sig(def) && may_be_method(program, def) {
-      name = def_of(program, def).name
-      m.insert(name, m.get(name).or([]).append([def]))
+  # A method call `x.f(...)` calls a fn found from the type of x, which is known only during inference. It
+  # gets an edge to every fn named f without a declared type that a method call can find.
+  no_methods: Map[String, List[Int]] = Map.empty()
+  methods = is_node.fold(no_methods, |m, def, _| {
+    if !has_sig(def) && may_be_method(x, def) {
+      m.update(name_of(x, def), |old| Some([def, ..old.or([])]))
     } else {
       m
     }
   })
-  edges = nodes.fold(Map.empty(), |m, def| {
-    body = body_refs_and_methods(program, def)
-    refs = body.defs.flat_map(|(r, _)| {
-      program.items.get(r) match {
-        Some(ILayer(_)) -> flatten_layer(program, r)
-        _               -> [r]
-      }
-    })
-    all = refs.append(body.methods.flat_map(|name| methods.get(name).or([])))
-    kept = dedup(all.filter(|r| is_node.contains(r)))
-    m.insert(def, kept)
+  edges = is_node.fold(IntMap.empty(), |m, def, _| {
+    refs = refs_of(x, def)
+    named = refs.methods.flat_map(|name| methods.get(name).or([]))
+    # A layer becomes edges to itself, its nested layers and its handlers.
+    all = refs.defs.flat_map(|(d, _)| if is_layer(x, d) { flatten_defs(x, d) } else { [d] })
+    m.insert(def, named.append(all).filter(|d| is_node.contains(d)))
   })
-  strongly_connected(nodes, edges)
+  components(x.program.defs.size(), |def| edges.get(def).or([])).filter(
+    |group| group.any(|def| is_node.contains(def)),
+  )
 }
 
-## Removes consecutive duplicates.
-fn dedup(xs: List[Int]) -> List[Int] {
-  xs.fold([], |acc, x| {
-    acc match {
-      [y, ..] if y == x -> acc
-      _                 -> [x, ..acc]
-    }
-  }).reverse()
-}
-
-## A top-level fn whose first parameter is written as a named type (not a type parameter) defined
-## by the fn's own module.
-fn may_be_method(program: Program, def: Int) -> Bool {
-  program.items.get(def) match {
-    Some(IFn(f)) -> f.sig.params.head().and_then(|p| p.ty).and_then(
-      |t| program.types.get(t),
-    ) match {
-      Some(r) -> r.kind match {
-        TPath(ResDef(d), _) -> {
-          own = def_of(program, def).module match {
-            SourceModule(m) -> defining_module(program, d) == Some(m)
-            _               -> False
-          }
-          def_of(program, d).kind != TypeParamKind && own
-        }
-        _ -> False
-      }
-      None -> False
-    }
-    _ -> False
+## A top-level fn whose first parameter is written as a named type defined by the fn's own module.
+fn may_be_method(x: Facts, def: Int) -> Bool {
+  first = item_of(x, def) match {
+    Some(IFn(f)) -> f.sig.params.head().and_then(|p| p.ty)
+    _            -> None
   }
-}
-
-## The module that defines the type whose head is `head`. The built-in types and the types of the
-## Prelude have their functions in the core module of the same name (`List`, `String`, `Option`).
-pub fn defining_module(program: Program, head: Int) -> Option[Int] {
-  data = def_of(program, head)
-  own = data.module match {
-    SourceModule(m) -> program.modules.get(m) match {
-      Some(items) if !(items.is_core && items.name == ["Prelude"]) -> Some(m)
-      _                                                            -> None
-    }
-    _ -> None
-  }
-  own match {
-    Some(m) -> Some(m)
-    None -> program.modules.to_list().find(|(_, m)| m.is_core && m.name == [data.name]).map(
-      |(id, _)| id,
-    )
-  }
-}
-
-## The handlers of a layer, flattened in source order. Stops at the second encounter of layers
-## that include each other.
-pub fn flatten_layer(program: Program, lay: Int) -> List[Int] {
-  flatten_in(program, lay, [])
-}
-
-fn flatten_in(program: Program, lay: Int, visiting: List[Int]) -> List[Int] {
-  if visiting.any(|v| v == lay) {
-    []
-  } else {
-    program.items.get(lay) match {
-      Some(ILayer(item)) -> item.members.flat_map(|m| {
-        m.res match {
-          ResDef(d) -> program.items.get(d) match {
-            Some(IHandler(_)) -> [d]
-            Some(ILayer(_))   -> flatten_in(program, d, [lay, ..visiting])
-            _                 -> []
-          }
-          _ -> []
-        }
+  first.map(|t| type_ref(x, t).kind) match {
+    Some(TPath(ResDef(d), _)) -> def_of(x, d).kind != TypeParamKind
+      && (def_of(x, def).module match {
+        SourceModule(m) -> defining_module(x, d) == Some(m)
+        _               -> False
       })
-      _ -> []
-    }
+    _ -> False
   }
 }
 
 # ---------------------------------------------------------------------------------------------
 # References of bodies
 
-## What a body refers to: definitions with the spans of the references, and the names of method
-## calls (`x.f(...)`), whose callees are known only after type inference. Newest first while
-## collecting.
+## What a body refers to: definitions with the places of the references, and the names of method calls
+## (`x.f(...)`), whose callees are known only after inference. Newest first.
 type Refs(defs: List[(Int, Span)], methods: List[String])
 
-## The definitions referred to in a definition's body, in source order.
-pub fn body_refs(program: Program, def: Int) -> List[(Int, Span)] {
-  body_refs_and_methods(program, def).defs
+## The definitions referred to in the body of a definition, in source order.
+pub fn body_refs(x: Facts, def: Int) -> List[(Int, Span)] {
+  refs_of(x, def).defs.reverse()
 }
 
-fn body_refs_and_methods(program: Program, def: Int) -> Refs {
-  empty = Refs([], [])
-  out = program.items.get(def) match {
-    Some(IFn(f)) -> f.body.map(|b| expr_refs(program, b, empty)).or(empty)
-    Some(ITraitFn(f)) -> f.body.map(|b| expr_refs(program, b, empty)).or(empty)
-    Some(IConst(c)) -> expr_refs(program, c.value, empty)
-    Some(ILayer(l)) -> l.members.fold(empty, |acc, m| {
-      m.args.map(|a| a.args.fold(acc, |acc2, arg| expr_refs(program, arg.value, acc2))).or(acc)
+fn refs_of(x: Facts, def: Int) -> Refs {
+  none = Refs([], [])
+  of = |body: Option[Int]| body.map(|b| expr_refs(x, none, b)).or(none)
+  item_of(x, def) match {
+    Some(IFn(f))      -> of(f.body)
+    Some(ITraitFn(f)) -> of(f.body)
+    Some(IConst(c))   -> of(Some(c.value))
+    Some(ILayer(l)) -> l.members.fold(none, |out, m| {
+      own = res_def(m.res) match {
+        Some(d) -> item_of(x, d) match {
+          Some(ILayer(_))   -> add_ref(out, d, m.span)
+          Some(IHandler(_)) -> add_ref(out, d, m.span)
+          _                 -> out
+        }
+        None -> out
+      }
+      m.args.map(|a| a.args.fold(own, |acc, arg| expr_refs(x, acc, arg.value))).or(own)
     })
     Some(IHandler(h)) -> {
-      bodies = h.init.map(|i| [i]).or([]).append(h.release.map(|(_, b)| [b]).or([])).append(
-        h.ops.filter_map(|op| op.body),
-      )
-      inner = bodies.fold(empty, |acc, b| expr_refs(program, b, acc))
-      # The requirements of inner handlers are the outer handler's (`[effect.handler]`).
-      def_of(program, def).span match {
-        Some(span) -> h.inner.fold(inner, |acc, i| Refs(defs: [(i, span), ..acc.defs], ..acc))
-        None       -> inner
+      release = h.release match {
+        Some((_, body)) -> [body]
+        None            -> []
+      }
+      bodies = h.init.map(|i| [i]).or([]).append(release).append(h.ops.filter_map(|op| op.body))
+      own = bodies.fold(none, |out, b| expr_refs(x, out, b))
+      # The requirements of inner handlers are the outer handler's.
+      def_of(x, def).span match {
+        Some(span) -> h.inner.fold(own, |out, i| add_ref(out, i, span))
+        None       -> own
       }
     }
-    _ -> impl_fn(program, def).and_then(|(_, f)| f.body).map(|b| expr_refs(program, b, empty)).or(
-      empty,
-    )
-  }
-  Refs(out.defs.reverse(), out.methods.reverse())
-}
-
-fn push_def(out: Refs, def: Int, span: Span) -> Refs {
-  Refs(defs: [(def, span), ..out.defs], ..out)
-}
-
-fn exprs_refs(program: Program, exprs: List[Int], out: Refs) -> Refs {
-  exprs.fold(out, |acc, e| expr_refs(program, e, acc))
-}
-
-fn expr_refs(program: Program, expr: Int, out: Refs) -> Refs {
-  go = |e: Int, o: Refs| expr_refs(program, e, o)
-  program.exprs.get(expr) match {
-    None -> out
-    Some(e) -> e.kind match {
-      EPath(ResDef(d))     -> push_def(out, d, e.span)
-      EMissing             -> out
-      ELit(_)              -> out
-      EPath(_)             -> out
-      EUnit                -> out
-      EUse(_, _)           -> out
-      EInterpolated(parts) -> parts.fold(out, |acc, p| {
-        p match {
-          SInterp(x) -> go(x, acc)
-          _          -> acc
-        }
-      })
-      EField(base, _)      -> go(base, out)
-      ECall(callee, args) -> {
-        named = program.exprs.get(callee).map(|c| c.kind) match {
-          Some(EField(_, name)) -> Refs(methods: [name.name, ..out.methods], ..out)
-          _                     -> out
-        }
-        exprs_refs(program, args.map(|a| a.value), go(callee, named))
-      }
-      EUnary(_, operand)   -> go(operand, out)
-      EBinary(_, lhs, rhs) -> go(rhs, go(lhs, out))
-      ETuple(elems)        -> exprs_refs(program, elems, out)
-      EList(elems, rest) -> {
-        o = exprs_refs(program, elems, out)
-        rest.map(|r| go(r, o)).or(o)
-      }
-      EBlock(block)        -> block_refs(program, block, out)
-      EIf(c, t, el) -> {
-        o = go(t, go(c, out))
-        el.map(|x| go(x, o)).or(o)
-      }
-      EMatch(s, arms)      -> arms_refs(program, arms, go(s, out))
-      EEscape(s, arms)     -> arms_refs(program, arms, go(s, out))
-      EFail(x)             -> go(x, out)
-      EAssert(x)           -> go(x, out)
-      EUpdate(ctor, fields, base) -> go(
-        base,
-        exprs_refs(program, fields.map(|f| f.value), go(ctor, out)),
-      )
-      EWith(items, body) -> {
-        o = items.fold(out, |acc, item| {
-          heads = [(item.res, item.span)].append(item.by.map(|b| [b]).or([]))
-          a1 = heads.fold(acc, |a, (res, span)| {
-            res match {
-              ResDef(h) -> push_def(a, h, span)
-              _         -> a
-            }
-          })
-          exprs_refs(program, item_args(item), a1)
-        })
-        go(body, o)
-      }
-      ELambda(_, body)     -> go(body, out)
-    }
+    _                 -> of(impl_fn(x, def).and_then(|f| f.body))
   }
 }
 
-## The arguments written on an item of `with`: those of the handler's init, then those of the
-## provider plugged into a label.
-pub fn item_args(item: WithItem) -> List[Int] {
-  [item.args, item.by_init_args].flat_map(|a| a.map(|s| s.args.map(|arg| arg.value)).or([]))
+fn add_ref(out: Refs, def: Int, span: Span) -> Refs {
+  Refs([(def, span), ..out.defs], out.methods)
 }
 
-fn arms_refs(program: Program, arms: List[Arm], out: Refs) -> Refs {
-  arms.fold(out, |acc, arm| {
-    a1 = pat_refs(program, arm.pat, acc)
-    a2 = arm.guard.map(|g| expr_refs(program, g, a1)).or(a1)
-    expr_refs(program, arm.body, a2)
-  })
+fn all_refs(x: Facts, out: Refs, exprs: List[Int]) -> Refs {
+  exprs.fold(out, |acc, e| expr_refs(x, acc, e))
 }
 
-fn block_refs(program: Program, block: Block, out: Refs) -> Refs {
-  o = block.stmts.fold(out, |acc, stmt| {
-    stmt match {
-      SLet(pat, _, value) -> expr_refs(program, value, pat_refs(program, pat, acc))
-      SLocalFn(f)         -> expr_refs(program, f.body, acc)
-      SExpr(e)            -> expr_refs(program, e, acc)
-    }
-  })
-  block.tail.map(|t| expr_refs(program, t, o)).or(o)
-}
-
-## The consts referred to in a pattern.
-fn pat_refs(program: Program, pat: Int, out: Refs) -> Refs {
-  program.pats.get(pat) match {
-    None -> out
-    Some(p) -> p.kind match {
-      PConst(ResDef(d)) -> push_def(out, d, p.span)
-      PCtor(_, args, _) -> args.or([]).fold(out, |acc, a| pat_refs(program, a.pat, acc))
-      PTuple(pats)      -> pats.fold(out, |acc, q| pat_refs(program, q, acc))
-      PList(elems, _)   -> elems.fold(out, |acc, q| pat_refs(program, q, acc))
-      _                 -> out
-    }
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Strongly connected components (Tarjan)
-
-type Tarjan(
-  edges: Map[Int, List[Int]],
-  index: Map[Int, Int],
-  low: Map[Int, Int],
-  on_stack: Map[Int, Bool],
-  stack: List[Int],
-  next: Int,
-  ## Newest first.
-  found: List[List[Int]],
-)
-
-## The strongly connected components, each sorted in definition order. A component comes after
-## every component reachable from it.
-pub fn strongly_connected(nodes: List[Int], edges: Map[Int, List[Int]]) -> List[List[Int]] {
-  start = Tarjan(edges, Map.empty(), Map.empty(), Map.empty(), [], 0, [])
-  (_, t) = State.run(start, || {
-    nodes.each(|v| {
-      if !(use State[Tarjan]).get().index.contains(v) {
-        visit(v)
+fn expr_refs(x: Facts, out: Refs, expr: Int) -> Refs {
+  e = expr_of(x, expr)
+  opt = |acc: Refs, inner: Option[Int]| inner.map(|i| expr_refs(x, acc, i)).or(acc)
+  e.kind match {
+    EPath(ResDef(d))     -> add_ref(out, d, e.span)
+    EInterpolated(parts) -> parts.fold(out, |acc, p| {
+      p match {
+        SInterp(inner) -> expr_refs(x, acc, inner)
+        _              -> acc
       }
     })
+    EField(base, _)      -> expr_refs(x, out, base)
+    ECall(callee, args) -> {
+      named = expr_of(x, callee).kind match {
+        EField(_, name) -> Refs(out.defs, [name.name, ..out.methods])
+        _               -> out
+      }
+      args.fold(expr_refs(x, named, callee), |acc, a| expr_refs(x, acc, a.value))
+    }
+    EUnary(_, operand)   -> expr_refs(x, out, operand)
+    EBinary(_, lhs, rhs) -> expr_refs(x, expr_refs(x, out, lhs), rhs)
+    ETuple(elems)        -> all_refs(x, out, elems)
+    EList(elems, rest)   -> opt(all_refs(x, out, elems), rest)
+    EBlock(block)        -> block_refs(x, out, block)
+    EIf(c, t, other)     -> opt(expr_refs(x, expr_refs(x, out, c), t), other)
+    EMatch(s, arms)      -> arms_refs(x, expr_refs(x, out, s), arms)
+    EEscape(s, arms)     -> arms_refs(x, expr_refs(x, out, s), arms)
+    EFail(inner)         -> expr_refs(x, out, inner)
+    EAssert(inner)       -> expr_refs(x, out, inner)
+    EDivert(inner)       -> expr_refs(x, out, inner)
+    ERejoin(inner, _)    -> expr_refs(x, out, inner)
+    EUpdate(ctor, fields, base) -> {
+      written = fields.fold(expr_refs(x, out, ctor), |acc, f| expr_refs(x, acc, f.value))
+      expr_refs(x, written, base)
+    }
+    EWith(listed, body) -> {
+      items = listed.fold(out, |acc, item| {
+        own = add_res(acc, item.res, item.span)
+        by = item.by match {
+          Some((res, span)) -> add_res(own, res, span)
+          None              -> own
+        }
+        all_refs(x, by, item_args(item))
+      })
+      expr_refs(x, items, body)
+    }
+    ELambda(_, body)     -> expr_refs(x, out, body)
+    _                    -> out
+  }
+}
+
+fn add_res(out: Refs, res: Hir.Res, span: Span) -> Refs {
+  res match {
+    ResDef(d) -> add_ref(out, d, span)
+    _         -> out
+  }
+}
+
+fn arms_refs(x: Facts, out: Refs, arms: List[Arm]) -> Refs {
+  arms.fold(out, |acc, arm| {
+    pat = pat_refs(x, acc, arm.pat)
+    guard = arm.guard.map(|g| expr_refs(x, pat, g)).or(pat)
+    expr_refs(x, guard, arm.body)
   })
-  t.found.reverse()
 }
 
-fn tj() -> Tarjan uses { State[Tarjan] } {
-  (use State[Tarjan]).get()
-}
-
-fn tupd(f: fn(Tarjan) -> Tarjan) -> () uses { State[Tarjan] } {
-  s = use State[Tarjan]
-  s.set(f(s.get()))
-}
-
-fn visit(v: Int) -> () uses { State[Tarjan] } {
-  tupd(|t| {
-    Tarjan(
-      index: t.index.insert(v, t.next),
-      low: t.low.insert(v, t.next),
-      next: t.next + 1,
-      stack: [v, ..t.stack],
-      on_stack: t.on_stack.insert(v, True),
-      ..t,
-    )
-  })
-  tj().edges.get(v).or([]).each(|w| {
-    if !tj().index.contains(w) {
-      visit(w)
-      t = tj()
-      low = min(t.low.get(v).or(0), t.low.get(w).or(0))
-      tupd(|t2| Tarjan(low: t2.low.insert(v, low), ..t2))
-    } else if tj().on_stack.get(w).or(False) {
-      t = tj()
-      low = min(t.low.get(v).or(0), t.index.get(w).or(0))
-      tupd(|t2| Tarjan(low: t2.low.insert(v, low), ..t2))
+fn block_refs(x: Facts, out: Refs, block: Block) -> Refs {
+  stmts = block.stmts.fold(out, |acc, stmt| {
+    stmt match {
+      SLet(pat, _, value) -> expr_refs(x, pat_refs(x, acc, pat), value)
+      SLocalFn(f)         -> expr_refs(x, acc, f.body)
+      SExpr(e)            -> expr_refs(x, acc, e)
     }
   })
-  t = tj()
-  if t.low.get(v) == t.index.get(v) {
-    (group, rest) = pop_until(t.stack, v, [])
-    tupd(
-      |t2| Tarjan(
-        stack: rest,
-        on_stack: group.fold(t2.on_stack, |m, w| m.insert(w, False)),
-        found: [group.sort(), ..t2.found],
-        ..t2,
-      ),
-    )
-  }
+  block.tail.map(|t| expr_refs(x, stmts, t)).or(stmts)
 }
 
-fn pop_until(stack: List[Int], v: Int, acc: List[Int]) -> (List[Int], List[Int]) {
-  stack match {
-    []          -> (acc, [])
-    [w, ..rest] -> if w == v { ([w, ..acc], rest) } else { pop_until(rest, v, [w, ..acc]) }
+## The consts in a pattern.
+fn pat_refs(x: Facts, out: Refs, pat: Int) -> Refs {
+  p = pat_of(x, pat)
+  p.kind match {
+    PConst(ResDef(d)) -> add_ref(out, d, p.span)
+    PCtor(_, args, _) -> args.or([]).fold(out, |acc, a| pat_refs(x, acc, a.pat))
+    PTuple(elems)     -> elems.fold(out, |acc, q| pat_refs(x, acc, q))
+    PList(elems, _)   -> elems.fold(out, |acc, q| pat_refs(x, acc, q))
+    _                 -> out
   }
-}
-
-fn min(a: Int, b: Int) -> Int {
-  if a < b { a } else { b }
 }

@@ -1,0 +1,153 @@
+## A sequence that grows at its end, read by position: the tables of the HIR, whose ids are the
+## positions. `push` is a cons in most calls, `get` reads a few arrays, and `set` copies a few
+## arrays of 32 elements.
+##
+## A trie of blocks of 32 elements holds the full blocks. The last elements, fewer than 32, are a
+## list, newest first.
+import Std.Array
+import Std.Array.{Array}
+
+enum Block[A] {
+  Leaf(elems: Array[A])
+  Inner(blocks: Array[Block[A]])
+}
+
+pub opaque type Table[A](
+  ## `None` until the first block is full.
+  root: Option[Block[A]],
+  ## The bits of a position below the ones the root reads.
+  shift: Int,
+  ## The number of elements in the trie, a multiple of 32.
+  full: Int,
+  tail: List[A],
+  tail_size: Int,
+)
+
+pub fn empty[A]() -> Table[A] {
+  Table(None, 0, 0, [], 0)
+}
+
+pub fn size[A](t: Table[A]) -> Int {
+  t.full + t.tail_size
+}
+
+## The table with `x` at position `size(t)`.
+pub fn push[A](t: Table[A], x: A) -> Table[A] {
+  if t.tail_size < 31 {
+    Table(t.root, t.shift, t.full, [x, ..t.tail], t.tail_size + 1)
+  } else {
+    add_block(t, Leaf(Array.from_list([x, ..t.tail].reverse())))
+  }
+}
+
+fn add_block[A](t: Table[A], block: Block[A]) -> Table[A] {
+  t.root match {
+    None -> Table(Some(block), 0, 32, [], 0)
+    Some(root) -> {
+      if t.full == Int.shift_left(32, t.shift) {
+        # The trie is full: one more level.
+        grown = Inner(Array.from_list([root, path(block, t.shift)]))
+        Table(Some(grown), t.shift + 5, t.full + 32, [], 0)
+      } else {
+        Table(Some(insert_block(root, t.shift, t.full, block)), t.shift, t.full + 32, [], 0)
+      }
+    }
+  }
+}
+
+## `block` under as many levels as `shift` has.
+fn path[A](block: Block[A], shift: Int) -> Block[A] {
+  if shift == 0 { block } else { path(Inner(Array.from_list([block])), shift - 5) }
+}
+
+fn insert_block[A](node: Block[A], shift: Int, at: Int, block: Block[A]) -> Block[A] {
+  node match {
+    Leaf(_) -> block
+    Inner(blocks) -> {
+      i = Int.bit_and(Int.shift_right(at, shift), 31)
+      Array.get(blocks, i) match {
+        Some(inner) -> Inner(Array.set(blocks, i, insert_block(inner, shift - 5, at, block)))
+        None        -> Inner(Array.append(blocks, Array.from_list([path(block, shift - 5)])))
+      }
+    }
+  }
+}
+
+pub fn get[A](t: Table[A], at: Int) -> Option[A] {
+  if at < 0 {
+    None
+  } else if at >= t.full {
+    if at < t.full + t.tail_size { t.tail.get(t.full + t.tail_size - 1 - at) } else { None }
+  } else {
+    t.root match {
+      Some(root) -> read(root, t.shift, at)
+      None       -> None
+    }
+  }
+}
+
+fn read[A](node: Block[A], shift: Int, at: Int) -> Option[A] {
+  node match {
+    Leaf(elems) -> Array.get(elems, Int.bit_and(at, 31))
+    Inner(blocks) -> Array.get(blocks, Int.bit_and(Int.shift_right(at, shift), 31)) match {
+      Some(inner) -> read(inner, shift - 5, at)
+      None        -> None
+    }
+  }
+}
+
+## The table with `x` in place of the element at `at`, which must exist.
+pub fn set[A](t: Table[A], at: Int, x: A) -> Table[A] {
+  if at >= t.full {
+    Table(tail: replace(t.tail, t.full + t.tail_size - 1 - at, x), ..t)
+  } else {
+    # Taken apart, so that `t` does not hold the root and it is changed in place when nothing else does.
+    Table(root, shift, full, tail, tail_size) = t
+    Table(root.map(|r| write(r, shift, at, x)), shift, full, tail, tail_size)
+  }
+}
+
+fn replace[A](xs: List[A], index: Int, x: A) -> List[A] {
+  xs match {
+    []                           -> []
+    [_, ..rest] where index == 0 -> [x, ..rest]
+    [y, ..rest]                  -> [y, ..replace(rest, index - 1, x)]
+  }
+}
+
+fn write[A](node: Block[A], shift: Int, at: Int, x: A) -> Block[A] {
+  node match {
+    Leaf(elems) -> Leaf(Array.set(elems, Int.bit_and(at, 31), x))
+    Inner(blocks) -> {
+      i = Int.bit_and(Int.shift_right(at, shift), 31)
+      Array.get(blocks, i) match {
+        Some(inner) -> Inner(
+          Array.set(Array.set(blocks, i, Leaf(Array.empty())), i, write(inner, shift - 5, at, x)),
+        )
+        None -> node
+      }
+    }
+  }
+}
+
+## Folds over the positions and elements, in order.
+pub fn fold[A, B](t: Table[A], from: B, f: fn(B, Int, A) -> B) -> B {
+  (acc, _) = t.root match {
+    Some(root) -> fold_block(root, (from, 0), f)
+    None       -> (from, 0)
+  }
+  (out, _) = t.tail.reverse().fold((acc, t.full), |(b, i), x| (f(b, i, x), i + 1))
+  out
+}
+
+fn fold_block[A, B](node: Block[A], from: (B, Int), f: fn(B, Int, A) -> B) -> (B, Int) {
+  node match {
+    Leaf(elems)   -> Array.fold(elems, from, |(b, i), x| (f(b, i, x), i + 1))
+    Inner(blocks) -> Array.fold(blocks, from, |acc, inner| fold_block(inner, acc, f))
+  }
+}
+
+## Calls `f` with each position and element, in order.
+pub fn each[A](t: Table[A], f: fn(Int, A) -> ()) -> () {
+  fold(t, (), |_, i, x| f(i, x))
+}

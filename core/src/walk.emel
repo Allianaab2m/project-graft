@@ -1,0 +1,92 @@
+## Walking the expressions of the HIR.
+import Check.Facts.{Facts, expr_of}
+import Check.Hir
+import Check.Hir.{
+  EAssert,
+  EBinary,
+  EBlock,
+  ECall,
+  EDivert,
+  EEscape,
+  EFail,
+  EField,
+  EIf,
+  EInterpolated,
+  ELambda,
+  EList,
+  ELit,
+  EMatch,
+  EMissing,
+  EPath,
+  ERejoin,
+  ETuple,
+  EUnary,
+  EUnit,
+  EUpdate,
+  EUse,
+  EWith,
+  SExpr,
+  SInterp,
+  SLet,
+  SLocalFn,
+  SText,
+  SupplyArgs,
+}
+
+## The expressions right inside `e`, those of the bodies of lambdas and local fns included.
+pub fn child_exprs(x: Facts, e: Int) -> List[Int] {
+  arms = |list: List[Hir.Arm]| list.flat_map(|a| {
+    a.guard.map(|g| [g, a.body]).or([a.body])
+  })
+  given = |args: Option[SupplyArgs]| args.map(|a| a.args.map(|v| v.value)).or([])
+  expr_of(x, e).kind match {
+    EMissing                    -> []
+    ELit(_)                     -> []
+    EPath(_)                    -> []
+    EUnit                       -> []
+    EUse(_, _)                  -> []
+    EInterpolated(parts) -> parts.filter_map(|p| {
+      p match {
+        SInterp(v) -> Some(v)
+        SText(_)   -> None
+      }
+    })
+    EField(base, _)             -> [base]
+    ECall(callee, args)         -> [callee, ..args.map(|a| a.value)]
+    EUnary(_, v)                -> [v]
+    EBinary(_, l, r)            -> [l, r]
+    ETuple(elems)               -> elems
+    EList(elems, rest)          -> rest.map(|r| elems.append([r])).or(elems)
+    EBlock(b) -> {
+      stmts = b.stmts.map(|s| {
+        s match {
+          SLet(_, _, v) -> v
+          SLocalFn(f)   -> f.body
+          SExpr(v)      -> v
+        }
+      })
+      b.tail.map(|t| stmts.append([t])).or(stmts)
+    }
+    EIf(c, t, f)                -> f.map(|v| [c, t, v]).or([c, t])
+    EMatch(s, list)             -> [s, ..arms(list)]
+    EEscape(s, list)            -> [s, ..arms(list)]
+    EFail(v)                    -> [v]
+    EAssert(v)                  -> [v]
+    EDivert(v)                  -> [v]
+    ERejoin(v, _)               -> [v]
+    EUpdate(ctor, fields, base) -> [ctor, ..fields.map(|f| f.value)].append([base])
+    EWith(items, body) -> {
+      inside = items.flat_map(|i| {
+        caps = [i.cap, i.by_cap].filter_map(|k| k.map(|(v, _)| v))
+        caps.append(given(i.args)).append(given(i.by_init_args))
+      })
+      inside.append([body])
+    }
+    ELambda(_, body)            -> [body]
+  }
+}
+
+## Whether `found` holds of `e` or of an expression inside it.
+pub fn holds(x: Facts, e: Int, found: fn(Int) -> Bool) -> Bool {
+  found(e) || child_exprs(x, e).any(|k| holds(x, k, found))
+}

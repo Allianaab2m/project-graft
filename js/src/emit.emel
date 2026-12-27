@@ -2,1441 +2,1471 @@
 ## (`emela_runtime.mjs`), so values have the same representation:
 ##
 ## ```text
-## Int      number, wrapped to 32 bits after every operation
-## Int64    BigInt
-## Float    number
-## Bool     boolean
-## String   string
-## ()       undefined
-## tuple    array [a, b]
-## List     cons cells { h, t }, the empty list is null
-## enum     { $tag: variant index, $0, $1, … or named fields }; a variant without fields is one
-##          frozen value (`$None` for Option's None)
+## Int, UInt8, UInt  number, wrapped after every operation
+## Int64, UInt64     BigInt
+## Float             number
+## Bool              boolean
+## String            string
+## ()                undefined
+## tuple             array [a, b]
+## List              cons cells { h, t }, the empty list is null
+## enum              { $tag: variant index, $0, $1, … or named fields }; a variant without fields is
+##                   one frozen value (`$None` for Option's None)
+## error             the same, with a descriptor of the error in `$tag`
 ## ```
 ##
-## The output is an ES module that exports `main` for the launcher.
+## Expressions are emitted in two ways. `value` returns a JS expression, after the statements that it
+## needs. `stmt` emits statements that pass the value to a destination, and says whether control goes
+## on after them.
+import Std.Bytes
+import Std.Map
 import Std.Map.{Map}
+import Std.State
 import Std.State.{State}
-import Core.Ir
 import Core.Ir.{
-  Module,
-  Function,
-  EnumDef,
-  VariantFields,
-  FieldsUnit,
-  FieldsPositional,
-  FieldsNamed,
-  Type,
-  CInt,
-  CInt64,
-  CFloat,
-  CBool,
-  CString,
-  CBytes,
-  CArray,
-  CUnit,
-  CNever,
-  CTuple,
-  CList,
-  CEnum,
-  CParam,
-  CFn,
-  CtorRef,
-  Lit,
-  VInt,
-  VInt64,
-  VFloat,
-  VBool,
-  VString,
-  VUnit,
-  Expr,
-  XLit,
-  XVar,
-  XFn,
-  XLet,
-  XCall,
-  XBuiltin,
-  XCtor,
-  XField,
-  XTuple,
-  XList,
-  XIf,
-  XMatch,
-  XBinary,
-  XUnary,
-  XLambda,
-  XConcat,
-  XSeq,
-  XFail,
-  XEscape,
-  Direct,
-  Indirect,
   Arm,
-  Pat,
-  QWild,
-  QBind,
-  QLit,
-  QCtor,
-  QTuple,
-  QList,
-  SLit,
-  SValue,
-  BinOp,
   BAdd,
-  BSub,
-  BMul,
-  BDiv,
-  BRem,
-  BEq,
-  BNe,
-  BLt,
-  BLe,
-  BGt,
-  BGe,
   BAnd,
+  BDiv,
+  BEq,
+  BGe,
+  BGt,
+  BLe,
+  BLt,
+  BMul,
+  BNe,
   BOr,
-  UNot,
-  UNeg,
-  OpTy,
+  BRem,
+  BSub,
+  BinOp,
+  Code,
+  Constant,
+  Ctor,
+  Expr,
+  Function,
+  Host,
+  HostExport,
+  HostGlobal,
+  HostImport,
+  HostModule,
+  HostRef,
+  Interruptible,
+  Lit,
+  MayWait,
+  ModBundled,
+  ModFile,
+  ModNamed,
+  Module,
+  NoWait,
+  OpFloat,
   OpInt,
   OpInt64,
-  OpFloat,
   OpString,
-  OpStructural,
+  OpTag,
+  OpTy,
+  OpUInt,
+  OpUInt64,
+  OpUInt8,
+  Pat,
+  QBind,
+  QCtor,
+  QList,
+  QLit,
+  QTuple,
+  QWild,
+  UNeg,
+  UNot,
+  VBool,
+  VFloat,
+  VInt,
+  VString,
+  VUnit,
+  VWide,
+  Wait,
+  Waits,
+  XBinary,
+  XCall,
+  XCapture,
+  XConcat,
+  XCtor,
+  XElement,
+  XEscape,
+  XFail,
+  XField,
+  XFinally,
+  XHandler,
+  XIf,
+  XLambda,
+  XLet,
+  XList,
+  XLit,
+  XLoop,
+  XMatch,
+  XOp,
+  XProvide,
+  XRecur,
+  XRuntime,
+  XStop,
+  XTuple,
+  XUnary,
+  XUse,
+  XVar,
+  children,
+  truth,
+  waits,
 }
-
-## The runtime functions the output may call.
-const RUNTIME: List[String] = [
-  "$None",
-  "$panic",
-  "$todo",
-  "$unreachable",
-  "$dbg",
-  "$inspect",
-  "$list",
-  "$eq",
-  "$scmp",
-  "$idiv",
-  "$irem",
-  "$ldiv",
-  "$lrem",
-  "$showInt",
-  "$showInt64",
-  "$showFloat",
-  "$showBool",
-  "$showString",
-  "$showUnit",
-  "$showFn",
-  "$showList",
-  "$showTuple",
-  "$showArray",
-  "$showBytes",
-  "$strlen",
-  "$strbytes",
-  "$strcat",
-  "$strhas",
-  "$strstarts",
-  "$strends",
-  "$strsplit",
-  "$strchars",
-  "$strjoin",
-  "$strtrim",
-  "$strcodepoints",
-  "$strfromcodepoint",
-  "$iparse",
-  "$icheckedAdd",
-  "$iand",
-  "$ior",
-  "$ixor",
-  "$inot",
-  "$ishl",
-  "$ishr",
-  "$iushr",
-  "$itol",
-  "$ltoi",
-  "$land",
-  "$lor",
-  "$lxor",
-  "$lnot",
-  "$lshl",
-  "$lshr",
-  "$lushr",
-  "$itof",
-  "$fparse",
-  "$ffloor",
-  "$fceil",
-  "$fround",
-  "$ftrunc",
-  "$bytesFromList",
-  "$bytesToList",
-  "$bytesSize",
-  "$bytesGet",
-  "$bytesSlice",
-  "$bytesConcat",
-  "$bytesEncodeUtf8",
-  "$bytesDecodeValidUtf8",
-  "$arrayFromList",
-  "$arrayToList",
-  "$arraySize",
-  "$arrayGet",
-  "$arraySet",
-  "$arraySlice",
-  "$arrayConcat",
-  "$foreign",
-  "$constant",
-  "$Fail",
-  "$assertFail",
-  "$assertCmp",
-  "$releaseDefect",
-  "$retire",
-  "$cellNew",
-  "$cellGet",
-  "$cellSet",
-  "$spend",
-  "$pause",
-  "$perform",
-  "$maybe",
-  "$sync",
-  "$syncPerform",
-  "$start",
-  "$suspendOp",
-  "$scope",
-  "$fork",
-  "$deferred",
-  "$join",
-  "$fiberAwait",
-  "$interrupt",
-  "$attempt",
-  "$complete",
-  "$deferredAwait",
-  "$poll",
-  "$semaphore",
-  "$queue",
-  "$acquire",
-  "$tryAcquire",
-  "$release",
-  "$available",
-  "$offer",
-  "$take",
-  "$tryOffer",
-  "$queuePoll",
-  "$size",
-  "$close",
-  "$causeKind",
-  "$causeToString",
-  "$causeRaise",
-  "$await",
-  "$abortable",
-  "$wellFormed",
-  "$hold",
-  "$unhold",
-]
-
-## The comparison of derived and built-in Ord impls: by `<` on primitive values, element by
-## element on tuples and lists, and by variant, then field by field, on enums. -1, 0 or 1.
-const COMPARE: List[String] = [
-  "function $graftCompare(a, b) {",
-  "  if (typeof a === \"string\") { const c = $scmp(a, b); return c < 0 ? -1 : c > 0 ? 1 : 0; }",
-  "  if (typeof a !== \"object\" || a === null || b === null) {",
-  "    if (a === b) return 0;",
-  "    if (a === null) return -1;",
-  "    if (b === null) return 1;",
-  "    return a < b ? -1 : 1;",
-  "  }",
-  "  if (Array.isArray(a)) {",
-  "    for (let i = 0; i < a.length; i++) { const c = $graftCompare(a[i], b[i]); if (c !== 0) return c; }",
-  "    return 0;",
-  "  }",
-  "  if (\"h\" in a) {",
-  "    const c = $graftCompare(a.h, b.h);",
-  "    return c !== 0 ? c : $graftCompare(a.t, b.t);",
-  "  }",
-  "  if (a.$tag !== b.$tag) return a.$tag < b.$tag ? -1 : 1;",
-  "  for (const k of Object.keys(a)) {",
-  "    if (k === \"$tag\") continue;",
-  "    const c = $graftCompare(a[k], b[k]);",
-  "    if (c !== 0) return c;",
-  "  }",
-  "  return 0;",
-  "}",
-  "",
-]
-
-## The JS module of `module`.
-pub fn emit(module: Module) -> String {
-  imports = "import { #{String.join(RUNTIME, ", ")} } from \"./emela_runtime.mjs\";"
-  descriptors = module.enums.fold([], |acc, id, def| {
-    if def.is_error {
-      name = sanitize(def.name)
-      variant = def.variants.head().map(|v| v.name).or(def.name)
-      show = if def.show_structure { "(v) => $show$#{name}(v)" } else { "() => #{quote(variant)}" }
-      acc.append(["const $err$#{name} = Object.freeze({ show: #{show} });"])
-    } else {
-      acc
-    }
-  })
-  units0 = descriptors.append(
-    module.enums.fold([], |acc, id, def| acc.append(unit_variants(id, def))),
-  )
-  shows = module.enums.fold([], |acc, id, def| acc.append(show_enum_fn(module, id, def)))
-  hosts = host_imports(module)
-  host_lines = hosts.enumerate().map(|(i, (path, name))| {
-    "import { #{name} as $ext#{i} } from \"#{path}\";"
-  })
-  functions = module.functions.fold([], |acc, id, f| {
-    acc.append(emit_fn(module, hosts, id, f)).append([""])
-  })
-  exported0 = module.functions.fold(
-    [],
-    |acc, _, f| if f.exported { acc.append([f.name]) } else { acc },
-  )
-  # A `main` that may suspend is started by the runtime's scheduler, which the launcher takes
-  # from the module.
-  starts = module.functions.fold(False, |acc, _, f| acc || (f.exported && f.suspends))
-  exported = if starts { exported0.append(["$start"]) } else { exported0 }
-  units = units0.append(COMPARE)
-  ordering = module.ordering.map(|o| {
-    name = enum_name(module, o)
-    ["const $ordering = [#{name}$Less, #{name}$Equal, #{name}$Greater];", ""]
-  }).or([])
-  lines = ["// Generated by Graft.", imports].append(host_lines).append([""]).append(units).append(
-    ordering,
-  ).append([""]).append(shows).append(functions).append(
-    ["export { #{String.join(exported, ", ")} };", ""],
-  )
-  String.join(lines, "\n")
-}
-
-fn enum_name(module: Module, id: Int) -> String {
-  sanitize(module.enums.get(id).map(|d| d.name).or("Enum#{id}"))
-}
-
-fn sanitize(name: String) -> String {
-  String.concat(
-    name.code_points().map(|c| {
-      ok = (
-        (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36
-      )
-      if ok { String.from_code_point(c).or("_") } else { "_" }
-    }),
-  )
-}
-
-## The frozen value of each variant without fields.
-fn unit_variants(id: Int, def: EnumDef) -> List[String] {
-  if def.name == "Option" {
-    []
-  } else {
-    def.variants.enumerate().filter_map(|(k, v)| {
-      if v.tys.is_empty() {
-        tag_js = if def.is_error { "$err$#{sanitize(def.name)}" } else { "#{k}" }
-        Some("const #{sanitize(def.name)}$#{v.name} = Object.freeze({ $tag: #{tag_js} });")
-      } else {
-        None
-      }
-    })
-  }
-}
-
-fn unit_value(module: Module, ctor: CtorRef) -> String {
-  def = module.enums.get(ctor.enum_id)
-  if def.map(|d| d.name == "Option").or(False) {
-    "$None"
-  } else {
-    variant = def.and_then(|d| d.variants.get(ctor.variant)).map(|v| v.name).or("?")
-    "#{enum_name(module, ctor.enum_id)}$#{variant}"
-  }
-}
-
-fn field_key(fields: VariantFields, i: Int) -> String {
-  fields match {
-    FieldsNamed(names) -> names.get(i).or("$#{i}")
-    _                  -> "$#{i}"
-  }
-}
-
-fn variant_fields(module: Module, ctor: CtorRef) -> VariantFields {
-  module.enums.get(ctor.enum_id).and_then(|d| d.variants.get(ctor.variant)).map(|v| v.fields).or(
-    FieldsUnit,
-  )
-}
-
-## The js bindings of external functions that import from a module: (path, name), each once.
-fn host_imports(module: Module) -> List[(String, String)] {
-  module.functions.fold([], |acc, _, f| {
-    js_binding(f) match {
-      Some(Ir.HostImport(host, name)) -> {
-        path = host_path(host)
-        if acc.any(|(p, n)| p == path && n == name) { acc } else { acc.append([(path, name)]) }
-      }
-      _ -> acc
-    }
-  })
-}
-
-fn js_binding(f: Function) -> Option[Ir.HostRef] {
-  f.external.and_then(|x| x.bindings.find(|b| b.target == "js")).map(|b| b.host)
-}
-
-## Bundled files are written under `emela_core/` next to the output.
-fn host_path(host: Ir.HostModule) -> String {
-  host match {
-    Ir.ModNamed(name)   -> name
-    Ir.ModFile(path)    -> path
-    Ir.ModBundled(path) -> "./emela_core/#{path}"
-  }
-}
-
-fn emit_fn(module: Module, hosts: List[(String, String)], id: Int, f: Function) -> List[String] {
-  params = String.join(f.params.map(|p| local_name(module, p)), ", ")
-  f.external match {
-    Some(_) -> {
-      target = js_binding(f) match {
-        Some(Ir.HostGlobal(name)) -> name
-        Some(Ir.HostImport(host, name)) -> {
-          path = host_path(host)
-          index = hosts.enumerate().find(|(_, (p, n))| p == path && n == name).map(|(i, _)| i).or(0)
-          "$ext#{index}"
-        }
-        None                      -> "(() => { throw new Error(\"no js binding\"); })"
-      }
-      # A String from the host is made well formed.
-      from_host = |v: String| if f.ret == CString { "$wellFormed(#{v})" } else { v }
-      if f.suspends {
-        # An `@external suspend fn` gets an AbortSignal last, and its Promise is awaited by the
-        # scheduler, which aborts it when the waiting fiber is interrupted (spec 12.2).
-        signal_args = if params == "" { "$c.signal" } else { "#{params}, $c.signal" }
-        wait = "(yield $await($p, $c))"
-        tail = if f.ret == CUnit {
-          ["  #{wait};", "  return undefined;"]
-        } else {
-          ["  const $v = #{wait};", "  return #{from_host("$v")};"]
-        }
-        [
-          "function* #{f.name}(#{params}) {",
-          "  const $c = $abortable();",
-          "  let $p;",
-          "  try {",
-          "    $p = #{target}(#{signal_args});",
-          "  } catch ($e) {",
-          "    throw $foreign($e);",
-          "  }",
-        ].append(tail).append(["}"])
-      } else {
-        call = "#{target}(#{params})"
-        inner = if f.ret == CUnit {
-          ["    #{call};", "    return undefined;"]
-        } else {
-          ["    return #{from_host(call)};"]
-        }
-        ["function #{f.name}(#{params}) {", "  try {"].append(inner).append(
-          ["  } catch ($e) {", "    throw $foreign($e);", "  }", "}"],
-        )
-      }
-    }
-    None if f.constant -> [
-      "const #{f.name}$cell = { state: 0, value: undefined };",
-      "function #{f.name}() {",
-      "  return $constant(#{f.name}$cell, #{quote(f.display)}, #{f.name}$init);",
-      "}",
-      "",
-      "function #{f.name}$init() {",
-    ].append(body_lines(module, f.body, None, False)).append(["}"])
-    None -> if self_tail(f.body, id) {
-      # Self tail calls go round a loop: the parameters are `$p0`, `$p1`, ..., bound afresh to
-      # the parameters' locals on each round, so closures keep the values of their round.
-      temps = f.params.enumerate().map(|(i, _)| "$p#{i}")
-      binds = f.params.zip(temps).map(|(p, t)| "    const #{local_name(module, p)} = #{t};")
-      body = body_lines(module, f.body, Some(Tail(id, temps)), f.suspends).map(|l| "  #{l}")
-      [
-        "#{keyword(f.suspends)} #{f.name}(#{String.join(temps, ", ")}) {",
-        "  $L: for (;;) {",
-      ].append(binds).append(body).append(["  }", "}"])
-    } else {
-      ["#{keyword(f.suspends)} #{f.name}(#{params}) {"].append(
-        body_lines(module, f.body, None, f.suspends),
-      ).append(["}"])
-    }
-  }
-}
-
-## A function whose self calls in tail position become a loop: its index and the names of its
-## parameters' variables.
-## `f` is the function's index, or for a local fn `-(local + 1)` of the local naming it.
-type Tail(f: Int, temps: List[String])
-
-## Whether calling `callee` calls the function `f` itself.
-fn is_self(callee: Ir.Callee, f: Int) -> Bool {
-  callee match {
-    Direct(g, _)      -> g == f
-    Indirect(XVar(l)) -> f == 0 - (l + 1)
-    _                 -> False
-  }
-}
-
-## Whether `expr`, in tail position, calls the function `f` itself.
-fn self_tail(expr: Expr, f: Int) -> Bool {
-  expr match {
-    XCall(callee, _, _, _) -> is_self(callee, f)
-    XLet(_, _, body)       -> self_tail(body, f)
-    XSeq(_, rest)          -> self_tail(rest, f)
-    XIf(_, t, e)           -> self_tail(t, f) || self_tail(e, f)
-    XMatch(_, arms)        -> arms.any(|arm| self_tail(arm.body, f))
-    _                      -> False
-  }
-}
-
-fn local_name(module: Module, local: Int) -> String {
-  hint = module.locals.get(local).map(|l| l.hint).or("v")
-  "#{sanitize(hint)}$#{local}"
-}
-
-fn fn_name(module: Module, f: Int) -> String {
-  module.functions.get(f).map(|x| sanitize(x.name)).or("$missing")
-}
-
-# ---------------------------------------------------------------------------------------------
-# Statements and values
-#
-# Expressions are emitted in two ways, as in the reference: `value` returns a JS expression and
-# may emit statements before it; `stmt` emits statements that pass the value to a destination.
-# Expressions that need statements are assigned to a temporary. Emitting statements first would
-# move the evaluation of the arguments to their left after them, so those are bound to
-# temporaries first (`values_in_order`).
+import Core.Mono.{FnType, MArray, MBytes, MFn, MPrim, MUNIT, Type}
+import Linear.{CallOf, Recur, linear, written}
+import Check.Ty.{PString, PUInt, PUInt64, PUInt8}
 
 ## Where `stmt` puts a value.
 enum Dest {
   DReturn
   DAssign(name: String)
+  ## The value is not used.
+  DNone
 } derive Eq
 
-## The state of emitting one function body.
+## A loop that calls in tail position go round: its label, the variables they set, and those that hold an array
+## only the loop sees once the loop has copied it (`linear.emel`), with the JS flag that says whether it has.
+type Loop(label: String, vars: List[String], owned: List[(String, String)])
+
 type Em(
-  module: Module,
-  ## Newest first, with their indentation.
+  ## Newest first.
   lines: List[String],
-  indent: Int,
-  next_tmp: Int,
-  ## Failure targets, innermost first: the label of the escape's block and the cell for the
-  ## failure. None means the caller (`return`).
-  fail_targets: List[(String, String)],
-  tail: Option[Tail],
-  ## Whether the function being emitted is a generator (it may suspend).
-  generator: Bool,
+  pad: String,
+  next: Int,
+  ## Where failures go, innermost first: the label of the block of an escape, and the variable for the
+  ## failure. Without any, a failure is returned to the caller.
+  targets: List[(String, String)],
+  ## The function being emitted, while a call of it in tail position goes round.
+  own: Option[(String, Loop)],
+  loops: List[Loop],
+  ## The owned variables of the loop whose next round is being emitted.
+  owned: List[(String, String)],
+  ## The functions of the runtime in use.
+  used: Map[String, Bool],
+  ## The functions of the host in use, newest first.
+  imports: List[(String, String)],
+  ## The functions of the scheduler by their names in the runtime.
+  scheduler: Map[String, String],
 )
 
 fn em() -> Em uses { State[Em] } {
-  (use State[Em]).get()
+  state <- State[Em]
+  state.get()
 }
 
-fn emu(f: fn(Em) -> Em) -> () uses { State[Em] } {
-  s = use State[Em]
-  s.set(f(s.get()))
+fn upd(f: fn(Em) -> Em) -> () uses { State[Em] } {
+  state <- State[Em]
+  state.set(f(state.get()))
 }
 
 fn line(text: String) -> () uses { State[Em] } {
-  emu(
-    |e| Em(
-      lines: ["#{String.concat(List.range(0, e.indent).map(|_| "  "))}#{text}", ..e.lines],
-      ..e,
-    ),
-  )
+  state <- State[Em]
+  e = state.get()
+  state.set(Em(lines: ["#{e.pad}#{text}", ..e.lines], ..e))
 }
 
-fn indented(f: fn() -> () uses { State[Em] }) -> () uses { State[Em] } {
-  emu(|e| Em(indent: e.indent + 1, ..e))
-  f()
-  emu(|e| Em(indent: e.indent - 1, ..e))
+fn indented[A](f: fn() -> A uses { State[Em] }) -> A uses { State[Em] } {
+  pad = em().pad
+  upd(|e| Em(pad: "#{pad}  ", ..e))
+  value = f()
+  upd(|e| Em(pad:, ..e))
+  value
 }
 
 fn tmp() -> String uses { State[Em] } {
-  n = em().next_tmp
-  emu(|e| Em(next_tmp: n + 1, ..e))
+  n = em().next
+  upd(|e| Em(next: n + 1, ..e))
   "$t#{n}"
 }
 
-fn mdl() -> Module uses { State[Em] } {
-  em().module
+## The name of a function of the runtime, which the output then imports.
+fn rt(name: String) -> String uses { State[Em] } {
+  if !em().used.contains(name) {
+    upd(|e| Em(used: e.used.insert(name, True), ..e))
+  }
+  name
 }
 
-## The lines of a function body that returns `expr`, indented by one.
-fn body_lines(module: Module, expr: Expr, tail: Option[Tail], generator: Bool) -> List[String] {
-  (_, done) = State.run(Em(module, [], 1, 0, [], tail, generator), || stmt(expr, DReturn))
-  done.lines.reverse()
+fn scheduler(name: String) -> String uses { State[Em] } {
+  em().scheduler.get(name).or("undefined")
 }
 
-## Passes the failure `v` to the innermost escape, or returns it to the caller.
-fn propagate(v: String) -> () uses { State[Em] } {
-  em().fail_targets match {
-    [(label, cell), ..] -> line("{ #{cell} = #{v}; break #{label}; }")
-    []                  -> line("return #{v};")
+fn commas(parts: List[String]) -> String {
+  String.join(parts, ", ")
+}
+
+# ---------------------------------------------------------------------------------------------
+# The module
+
+## The JS module of `module`.
+pub fn emit(module: Module) -> String {
+  start = Em([], "", 0, [], None, [], [], Map.empty(), [], Map.from_list(module.scheduler))
+  (tail, done) = State.run(start, || {
+    module.ctors.filter(|k| k.is_error).each(|k| error_descriptor(module, k))
+    module.ctors.filter(|k| k.fields.is_empty() && k.name != "$None").each(|k| {
+      line("const #{k.name} = Object.freeze({ $tag: #{tag(k)} });")
+    })
+    line("")
+    module.functions.each(|f| {
+      function(f)
+      line("")
+    })
+    if !module.scheduler.is_empty() {
+      line("#{rt("$scheduler")}({ #{commas(module.scheduler.map(|(n, f)| "#{n}: #{f}"))} });")
+      line("")
+    }
+    exported(module)
+  })
+  imports = done.imports.reverse().enumerate().map(|(i, (from, name))| {
+    imported = if is_identifier(name) { name } else { quote(name) }
+    "import { #{imported} as $ext#{i} } from #{quote(from)};"
+  })
+  runtime = done.used.keys()
+  head = [
+    "// Generated by Emela.",
+    "import { #{commas(runtime)} } from \"./emela_runtime.mjs\";",
+    ..imports,
+  ]
+  lines = head.append([""]).append(done.lines.reverse()).append(tail).append([""])
+  String.join(lines, "\n")
+}
+
+fn error_descriptor(module: Module, k: Ctor) -> () uses { State[Em] } {
+  show = module.error_shows.find(|(name, _)| name == k.name) match {
+    Some((_, f)) -> "(v) => #{f}(v)"
+    None         -> "() => #{quote(k.shown)}"
+  }
+  line("const $err$#{k.name} = Object.freeze({ show: #{show} });")
+}
+
+## The exports, and the start of the program.
+fn exported(module: Module) -> List[String] uses { State[Em] } {
+  module.exports.each(|x| {
+    host_export(x, module.is_service && x.names.any(|n| n == ["default", "fetch"]))
+    line("")
+  })
+  suspends = |f: String| module.functions.any(|g| g.name == f && g.suspends)
+  own = module.main.map(|m| {
+    start = if suspends(m) { [rt("$start")] } else { [] }
+    ["#{m} as main", ..start]
+  }).or([])
+  named = module.exports.flat_map(|x| {
+    x.names.filter_map(|n| {
+      n match {
+        [name] -> {
+          shown = if is_identifier(name) && name != "default" { name } else { quote(name) }
+          Some("#{x.function}$host as #{shown}")
+        }
+        _ -> None
+      }
+    })
+  })
+  of_default = module.exports.flat_map(|x| {
+    x.names.filter_map(|n| {
+      n match {
+        [_, name] -> Some("#{quote(name)}: #{x.function}$host")
+        _         -> None
+      }
+    })
+  })
+  all = own.append(named)
+  exports = if all.is_empty() { [] } else { ["export { #{commas(all)} };"] }
+  default = if of_default.is_empty() {
+    []
+  } else {
+    ["export default { #{commas(of_default)} };"]
+  }
+  launch = module.main match {
+    Some(m) where !module.is_service -> [
+      "",
+      "#{rt("$launch")}(import.meta.main, import.meta.url, #{m});",
+    ]
+    _ -> []
+  }
+  exports.append(default).append(launch)
+}
+
+fn keyword(suspends: Bool) -> String {
+  if suspends { "function*" } else { "function" }
+}
+
+fn function(f: Function) -> () uses { State[Em] } {
+  upd(|e| Em(next: 0, ..e))
+  f.body match {
+    Host(target, params, ret) -> host_function(f, target, params, ret)
+    Constant(value) -> {
+      line("const #{f.name}$cell = { state: 0, value: undefined };")
+      line("function #{f.name}() {")
+      line("  return #{rt("$constant")}(#{f.name}$cell, #{quote(f.shown)}, #{f.name}$init);")
+      line("}")
+      line("")
+      line("function #{f.name}$init() {")
+      indented(|| stmt(value, DReturn))
+      line("}")
+    }
+    Code(value) -> if calls_itself(value, f.name) {
+      # Calls of itself in tail position go round a loop. When a closure may keep the parameters, each
+      # round has its own.
+      keeps = has_lambda(value)
+      vars = if keeps { f.params.enumerate().map(|(i, _)| "$p#{i}") } else { f.params }
+      line("#{keyword(f.suspends)} #{f.name}(#{commas(vars)}) {")
+      owned = linear(f.params, value, CallOf(f.name)).filter_map(
+        |k| f.params.get(k),
+      ).enumerate().map(|(i, x)| (x, "$own#{i}"))
+      upd(|e| Em(own: Some((f.name, Loop("$L", vars, owned))), ..e))
+      indented(|| {
+        owned.each(|(_, flag)| line("let #{flag} = false;"))
+        line("$L: for (;;) {")
+        indented(|| {
+          if keeps {
+            f.params.zip(vars).each(|(p, v)| line("const #{p} = #{v};"))
+          }
+          if stmt(value, DReturn) {
+            line("return undefined;")
+          }
+        })
+        line("}")
+      })
+      upd(|e| Em(own: None, ..e))
+      line("}")
+    } else {
+      line("#{keyword(f.suspends)} #{f.name}(#{commas(f.params)}) {")
+      indented(|| stmt(value, DReturn))
+      line("}")
+    }
   }
 }
 
-## Binds the result of a fallible call to a temporary and passes a failure on.
-fn checked(call: String) -> String uses { State[Em] } {
-  t = tmp()
-  line("const #{t} = #{call};")
-  line("if (#{t} instanceof $Fail) #{propagate_text(t)}")
-  t
+## Whether `e`, in tail position, calls the function `name`.
+fn calls_itself(e: Expr, name: String) -> Bool {
+  e match {
+    XCall(XVar(f), _, _, _) -> f == name
+    XLet(_, _, body)        -> calls_itself(body, name)
+    XIf(_, t, f)            -> calls_itself(t, name) || calls_itself(f, name)
+    XMatch(_, arms)         -> arms.any(|a| calls_itself(a.body, name))
+    XBinary(BAnd, _, _, r)  -> calls_itself(r, name)
+    XBinary(BOr, _, _, r)   -> calls_itself(r, name)
+    XEscape(body, arms)     -> calls_itself(body, name) || arms.any(|a| calls_itself(a.body, name))
+    _                       -> False
+  }
 }
 
-fn propagate_text(v: String) -> String uses { State[Em] } {
-  em().fail_targets match {
+fn has_lambda(e: Expr) -> Bool {
+  e match {
+    XLambda(..) -> True
+    _           -> children(e).any(has_lambda)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Statements
+
+fn deliver(dest: Dest, v: String) -> Bool uses { State[Em] } {
+  dest match {
+    DReturn -> {
+      line("return #{v};")
+      False
+    }
+    DAssign(t) -> {
+      line("#{t} = #{v};")
+      True
+    }
+    DNone -> {
+      line("#{v};")
+      True
+    }
+  }
+}
+
+## Passes the failure `v` to the innermost escape, or returns it to the caller.
+fn propagate(v: String) -> String uses { State[Em] } {
+  em().targets match {
     [(label, cell), ..] -> "{ #{cell} = #{v}; break #{label}; }"
     []                  -> "return #{v};"
   }
 }
 
-fn deliver(dest: Dest, v: String) -> () uses { State[Em] } {
-  dest match {
-    DReturn    -> line("return #{v};")
-    DAssign(t) -> line("#{t} = #{v};")
+## A block, whose statements are those of `f`.
+fn braces(head: String, f: fn() -> Bool uses { State[Em] }) -> Bool uses { State[Em] } {
+  line("#{head} {")
+  falls = indented(f)
+  line("}")
+  falls
+}
+
+## Whether `e` is emitted as statements.
+fn is_statement(e: Expr) -> Bool {
+  e match {
+    XMatch(_, _)      -> True
+    XEscape(_, _)     -> True
+    XFinally(_, _, _) -> True
+    XLoop(_, _, _)    -> True
+    XFail(_)          -> True
+    XRecur(_)         -> True
+    XLet(_, _, _)     -> True
+    XIf(_, _, _)      -> !is_small(e, 4)
+    _                 -> False
   }
 }
 
-## Statements that pass the value of `expr` to `dest`.
-fn stmt(expr: Expr, dest: Dest) -> () uses { State[Em] } {
-  module = mdl()
-  expr match {
-    XLet(bound, value, body) -> {
-      v = bound_value(bound, value)
-      line("const #{local_name(module, bound)} = #{v};")
+## Whether `e` is an expression without statements, looked at down to `depth`.
+fn is_small(e: Expr, depth: Int) -> Bool {
+  all = |list: List[Expr]| depth > 0 && list.all(|k| is_small(k, depth - 1))
+  e match {
+    XLit(_)                  -> True
+    XVar(_)                  -> True
+    XCall(f, args, fails, _) -> !fails && all([f, ..args])
+    XMatch(_, _)             -> False
+    XEscape(_, _)            -> False
+    XFinally(_, _, _)        -> False
+    XLoop(_, _, _)           -> False
+    XFail(_)                 -> False
+    XRecur(_)                -> False
+    XLet(_, _, _)            -> False
+    XLambda(..)              -> False
+    _                        -> all(children(e))
+  }
+}
+
+## Binds `name` to the value of `e`.
+fn bind(name: String, e: Expr) -> () uses { State[Em] } {
+  e match {
+    XLet(inner, value, body) -> {
+      bind(inner, value)
+      bind(name, body)
+    }
+    _ -> if name.starts_with("_$") {
+      stmt(e, DNone)
+      ()
+    } else if is_statement(e) {
+      line("let #{name};")
+      stmt(e, DAssign(name))
+      ()
+    } else {
+      line("const #{name} = #{value(e)};")
+    }
+  }
+}
+
+## Statements that pass the value of `e` to `dest`. Whether control goes on after them.
+fn stmt(e: Expr, dest: Dest) -> Bool uses { State[Em] } {
+  e match {
+    XLet(name, v, body) -> {
+      bind(name, v)
       stmt(body, dest)
     }
-    XSeq(first, rest) -> {
-      discard(first)
-      stmt(rest, dest)
-    }
-    XIf(c, t, e) -> {
-      cv = value_of(c)
-      line("if (#{cv}) {")
-      indented(|| stmt(t, dest))
-      line("} else {")
-      indented(|| stmt(e, dest))
-      line("}")
-    }
-    XMatch(scrutinee, arms) -> match_stmt(scrutinee, arms, dest)
-    XEscape(body, arms)     -> escape_stmt(body, arms, dest)
-    XFail(e) -> {
-      v = value_of(e)
-      propagate("new $Fail(#{v})")
-    }
-    Ir.XFinally(body, cleanup, hv, name) -> {
-      h = value_of(hv)
-      thrown = tmp()
-      line("let #{thrown};")
-      line("try {")
-      indented(|| stmt(body, dest))
-      line("} catch ($e) {")
-      indented(|| {
-        line("#{thrown} = $e;")
-        line("throw $e;")
-      })
-      line("} finally {")
-      indented(|| {
-        # A release that may suspend is not interrupted while it runs (spec 11.4).
-        held = if em().generator && suspends_in(cleanup) {
-          t = tmp()
-          line("const #{t} = $hold();")
-          Some(t)
-        } else {
-          None
-        }
-        line("try {")
-        indented(|| discard(cleanup))
-        line("} catch ($e) {")
-        indented(|| line("throw $releaseDefect(#{thrown}, $e, #{quote(name)});"))
-        line("} finally {")
-        indented(|| {
-          # A release that is not a handler's (the permits of a semaphore) retires nothing.
-          if h != "undefined" {
-            line("$retire(#{h}, #{quote(name)});")
-          }
-          held match {
-            Some(t) -> line("$unhold(#{t});")
-            None    -> ()
-          }
-        })
+    XIf(c, t, f) where dest == DNone || is_statement(e) || dest == DReturn -> {
+      line("if (#{bare(value(c))}) {")
+      after_t = indented(|| stmt(t, dest))
+      if dest == DNone && is_atom(f) {
         line("}")
+        True
+      } else {
+        line("} else {")
+        after_f = indented(|| stmt(f, dest))
+        line("}")
+        after_t || after_f
+      }
+    }
+    XBinary(BAnd, _, l, r) where goes_round(r, dest) -> stmt(XIf(l, r, truth(False)), dest)
+    XBinary(BOr, _, l, r) where goes_round(r, dest) -> stmt(XIf(l, truth(True), r), dest)
+    XMatch(s, arms)     -> match_stmt(s, arms, dest)
+    XEscape(body, arms) -> escape_stmt(body, arms, dest)
+    XFail(err) -> {
+      v = value(err)
+      line(propagate("new #{rt("$Fail")}(#{v})"))
+      False
+    }
+    XFinally(body, cleanup, name) -> finally_stmt(body, cleanup, name, dest)
+    XLoop(vars, inits, body) -> {
+      vs = values(inits)
+      vars.zip(vs).each(|(x, v)| line("let #{x} = #{v};"))
+      label = "$L#{tmp()}"
+      owned = linear(vars, body, Recur).filter_map(|k| vars.get(k)).map(|x| (x, tmp()))
+      owned.each(|(_, flag)| line("let #{flag} = false;"))
+      outer = em().loops
+      upd(|m| Em(loops: [Loop(label, vars, owned), ..outer], ..m))
+      falls = braces("#{label}: for (;;)", || {
+        falls = stmt(body, dest)
+        if falls {
+          line("break #{label};")
+        }
+        falls
       })
-      line("}")
+      upd(|m| Em(loops: outer, ..m))
+      falls
     }
-    Ir.XAssertBool(cond, text) -> {
-      c = value_of(cond)
-      line("if (!#{c}) {")
-      indented(|| line("$assertFail(#{quote(text)});"))
-      line("}")
-      deliver(dest, "undefined")
+    XRecur(args) -> em().loops match {
+      [loop_, ..] -> go_round(loop_, args)
+      []          -> False
     }
-    Ir.XAssertCmp(op, op_ty, ty, lhs, rhs, text) -> {
-      # Both sides are used twice (compare and show), so they are bound to temporaries.
-      operands = values_in_order([lhs, rhs]).map(|v| {
+    XCall(callee, args, fails, wait) -> {
+      state = em()
+      is_free = !fails || state.targets.is_empty()
+      own = (callee, state.own) match {
+        (XVar(f), Some((name, l))) where dest == DReturn && is_free && f == name -> Some(l)
+        _                                                                        -> None
+      }
+      own match {
+        Some(l) -> go_round(l, args)
+        # The caller gets the failure as it is.
+        None -> if dest == DReturn && is_free {
+          deliver(dest, call(callee, args, wait))
+        } else if fails && dest == DNone {
+          checked(call(callee, args, wait))
+          True
+        } else {
+          deliver(dest, value(e))
+        }
+      }
+    }
+    _                   -> if dest == DNone && is_atom(e) { True } else { deliver(dest, value(e)) }
+  }
+}
+
+## Whether a call in tail position of `e` goes round the loop of the function being emitted.
+fn goes_round(e: Expr, dest: Dest) -> Bool uses { State[Em] } {
+  dest == DReturn && em().own.map(|(name, _)| calls_itself(e, name)).or(False)
+}
+
+fn go_round(l: Loop, args: List[Expr]) -> Bool uses { State[Em] } {
+  outer = em().owned
+  upd(|e| Em(owned: l.owned, ..e))
+  vs = values(args)
+  upd(|e| Em(owned: outer, ..e))
+  moved = l.vars.zip(vs).filter(|(x, v)| x != v)
+  moved match {
+    [(x, v)] -> line("#{x} = #{v};")
+    _ -> {
+      held = moved.map(|(x, v)| {
         t = tmp()
         line("const #{t} = #{v};")
-        t
+        (x, t)
       })
-      l = operands.get(0).or("undefined")
-      r = operands.get(1).or("undefined")
-      op_text = op match {
-        BEq -> "=="
-        BNe -> "!="
-        BLt -> "<"
-        BLe -> "<="
-        BGt -> ">"
-        _   -> ">="
-      }
-      line("if (!#{binary(op, op_ty, l, r)}) {")
-      left = show_call(module, ty, l)
-      right = show_call(module, ty, r)
-      indented(|| line("$assertCmp(#{quote(text)}, #{quote(op_text)}, #{left}, #{right});"))
-      line("}")
-      deliver(dest, "undefined")
+      held.each(|(x, t)| line("#{x} = #{t};"))
     }
-    XCall(callee, args, _, _) if dest == DReturn
-      && em().tail.map(|t| is_self(callee, t.f)).or(False) -> {
-      temps = em().tail.map(|t| t.temps).or([])
-      vs = values_in_order(args)
-      news = vs.map(|v| {
-        n = tmp()
-        line("const #{n} = #{v};")
-        n
-      })
-      temps.zip(news).each(|(t, n)| line("#{t} = #{n};"))
-      line("continue $L;")
-    }
-    _                       -> deliver(dest, value_of(expr))
+  }
+  line("continue #{l.label};")
+  False
+}
+
+fn is_atom(e: Expr) -> Bool {
+  e match {
+    XLit(_)     -> True
+    XVar(_)     -> True
+    XLambda(..) -> True
+    _           -> False
   }
 }
 
-## Evaluates `expr` for its effects.
-fn discard(expr: Expr) -> () uses { State[Em] } {
-  expr match {
-    XLit(_)   -> ()
-    XVar(_)   -> ()
-    XFn(_, _) -> ()
-    _ if !is_simple(expr) && needs_statements(expr) -> {
+## `v` without the parentheses around all of it, for where they are not needed.
+fn bare(v: String) -> String {
+  v
+}
+
+## The JS name of a value that is used several times.
+fn held(e: Expr) -> String uses { State[Em] } {
+  e match {
+    XVar(x) -> x
+    _ -> {
       t = tmp()
-      line("let #{t};")
-      stmt(expr, DAssign(t))
-    }
-    _         -> line("#{value_of(expr)};")
-  }
-}
-
-fn needs_statements(expr: Expr) -> Bool {
-  expr match {
-    XLet(_, _, _)                   -> True
-    XSeq(_, _)                      -> True
-    XIf(_, _, _)                    -> True
-    XMatch(_, _)                    -> True
-    XEscape(_, _)                   -> True
-    XFail(_)                        -> True
-    Ir.XFinally(_, _, _, _)         -> True
-    Ir.XAssertBool(_, _)            -> True
-    Ir.XAssertCmp(_, _, _, _, _, _) -> True
-    _                               -> False
-  }
-}
-
-## A match: the arms in order; the first whose pattern matches (and guard holds) gives the value.
-fn match_stmt(scrutinee: Expr, arms: List[Arm], dest: Dest) -> () uses { State[Em] } {
-  module = mdl()
-  sv = value_of(scrutinee)
-  s = tmp()
-  line("const #{s} = #{sv};")
-  done = "#{s}$done"
-  line("#{done}: {")
-  indented(|| {
-    arms.each(|arm| {
-      tests = pat_tests(module, arm.pat, s)
-      cond = if tests.is_empty() { "true" } else { String.join(tests, " && ") }
-      line("if (#{cond}) {")
-      indented(|| {
-        pat_binds(module, arm.pat, s).each(|(l, v)| line("const #{local_name(module, l)} = #{v};"))
-        arm.guard match {
-          Some(g) -> {
-            gv = value_of(g)
-            line("if (#{gv}) {")
-            indented(|| {
-              stmt(arm.body, dest)
-              line("break #{done};")
-            })
-            line("}")
-          }
-          None -> {
-            stmt(arm.body, dest)
-            line("break #{done};")
-          }
-        }
-      })
-      line("}")
-    })
-    line("$unreachable();")
-  })
-  line("}")
-}
-
-## `body escape { arms }`: two nested labeled blocks. A failure in the body is stored in a cell and
-## breaks out of the inner block; the arms look at its error, and one no arm catches propagates.
-fn escape_stmt(body: Expr, arms: List[Arm], dest: Dest) -> () uses { State[Em] } {
-  module = mdl()
-  result = dest match {
-    DAssign(t) -> t
-    DReturn -> {
-      t = tmp()
-      line("let #{t};")
+      bind(t, e)
       t
     }
   }
-  cell = tmp()
-  line("let #{cell};")
-  done = "#{cell}$x"
-  caught = "#{cell}$e"
-  line("#{done}: {")
-  indented(|| {
-    line("#{caught}: {")
-    indented(|| {
-      outer = em().fail_targets
-      emu(|e| Em(fail_targets: [(caught, cell), ..outer], ..e))
-      stmt(body, DAssign(result))
-      emu(|e| Em(fail_targets: outer, ..e))
-      line("break #{done};")
-    })
-    line("}")
-    err_v = tmp()
-    line("const #{err_v} = #{cell}.error;")
-    wildcard = arms.fold(False, |stopped, arm| {
-      if stopped {
-        stopped
+}
+
+fn match_stmt(scrutinee: Expr, arms: List[Arm], dest: Dest) -> Bool uses { State[Em] } {
+  arms match {
+    [Arm(QWild, None, body)] -> {
+      stmt(scrutinee, DNone)
+      stmt(body, dest)
+    }
+    [Arm(pat, None, body)] -> {
+      bind_pat(pat, held(scrutinee))
+      stmt(body, dest)
+    }
+    _ -> {
+      s = held(scrutinee)
+      if arms.any(|a| a.guard.is_some()) {
+        guarded(arms, s, dest)
+      } else if arms.length() > 2 && arms.all(|a| case_of(a.pat).is_some()) {
+        switch(arms, s, dest)
       } else {
-        arm.pat match {
-          QWild if arm.guard.is_none() -> {
-            stmt(arm.body, DAssign(result))
-            line("break #{done};")
+        chain(arms, s, dest)
+      }
+    }
+  }
+}
+
+## Arms without guards: a chain of `if`s. A match covers every value, so the last arm needs no test.
+fn chain(arms: List[Arm], s: String, dest: Dest) -> Bool uses { State[Em] } {
+  arms match {
+    [] -> {
+      line("#{rt("$unreachable")}();")
+      False
+    }
+    [last] -> {
+      bind_pat(last.pat, s)
+      stmt(last.body, dest)
+    }
+    [first, ..rest] -> tests(first.pat, s) match {
+      [] -> {
+        bind_pat(first.pat, s)
+        stmt(first.body, dest)
+      }
+      ts -> {
+        line("if (#{String.join(ts, " && ")}) {")
+        falls = indented(|| {
+          bind_pat(first.pat, s)
+          stmt(first.body, dest)
+        })
+        rest match {
+          [Arm(QWild, None, body)] where dest == DNone && is_atom(body) -> {
+            line("}")
             True
           }
-          QCtor(ctor, _) -> {
-            tests = ["#{err_v}.$tag === #{error_descriptor(module, ctor.enum_id)}"].append(
-              pat_tests(module, arm.pat, err_v),
-            )
-            line("if (#{String.join(tests, " && ")}) {")
-            indented(|| {
-              pat_binds(module, arm.pat, err_v).each(|(l, v)| {
-                line("const #{local_name(module, l)} = #{v};")
-              })
-              arm.guard match {
-                Some(g) -> {
-                  gv = value_of(g)
-                  line("if (#{gv}) {")
-                  indented(|| {
-                    stmt(arm.body, DAssign(result))
-                    line("break #{done};")
-                  })
-                  line("}")
-                }
-                None -> {
-                  stmt(arm.body, DAssign(result))
-                  line("break #{done};")
-                }
-              }
-            })
+          _ where !falls -> {
             line("}")
-            False
+            chain(rest, s, dest)
           }
-          _ -> False
+          _ -> {
+            line("} else {")
+            indented(|| chain(rest, s, dest))
+            line("}")
+            True
+          }
+        }
+      }
+    }
+  }
+}
+
+## Arms with guards: a labeled block that the first arm that matches leaves.
+fn guarded(arms: List[Arm], s: String, dest: Dest) -> Bool uses { State[Em] } {
+  label = "$M#{tmp()}"
+  falls = braces("#{label}:", || {
+    run = |body: Expr| {
+      falls = stmt(body, dest)
+      if falls {
+        line("break #{label};")
+      }
+      falls
+    }
+    (falls, _) = arms.fold((False, False), |(any, done), a| {
+      if done {
+        (any, done)
+      } else {
+        ts = tests(a.pat, s)
+        inner = || {
+          bind_pat(a.pat, s)
+          a.guard match {
+            Some(g) -> {
+              c = value(g)
+              braces("if (#{bare(c)})", || run(a.body))
+            }
+            None -> run(a.body)
+          }
+        }
+        if ts.is_empty() && a.guard.is_none() {
+          (inner() || any, True)
+        } else {
+          head = if ts.is_empty() { "" } else { "if (#{String.join(ts, " && ")})" }
+          (braces(head, inner) || any, False)
         }
       }
     })
-    # A failure no arm caught propagates outward.
-    if !wildcard {
-      propagate(cell)
+    if !arms.any(|a| a.guard.is_none() && tests(a.pat, s).is_empty()) {
+      line("#{rt("$unreachable")}();")
     }
+    falls
+  })
+  falls
+}
+
+## The label of the `case` that a pattern without tests inside it becomes; "" for one that is always
+## matched.
+fn case_of(pat: Pat) -> Option[String] {
+  pat match {
+    QWild                                                                    -> Some("")
+    QBind(_)                                                                 -> Some("")
+    QCtor(k, args) where !k.is_only && args.all(|a| tests(a, "").is_empty()) -> Some(tag(k))
+    _                                                                        -> None
+  }
+}
+
+fn switch(arms: List[Arm], s: String, dest: Dest) -> Bool uses { State[Em] } {
+  line("switch (#{s}.$tag) {")
+  n = arms.length()
+  falls = indented(|| {
+    (falls, _) = arms.enumerate().fold((False, False), |(any, done), (i, a)| {
+      if done {
+        (any, done)
+      } else {
+        label = case_of(a.pat).or("")
+        is_last = label == "" || i == n - 1
+        head = if is_last { "default:" } else { "case #{label}:" }
+        falls = braces(head, || {
+          bind_pat(a.pat, s)
+          falls = stmt(a.body, dest)
+          if falls && !is_last {
+            line("break;")
+          }
+          falls
+        })
+        (falls || any, is_last)
+      }
+    })
+    falls
   })
   line("}")
-  if dest == DReturn {
-    line("return #{result};")
-  }
+  falls
 }
 
-## Whether `expr` can be emitted as an expression without statements before it.
-fn is_simple(expr: Expr) -> Bool {
-  expr match {
-    XLit(_)                -> True
-    XVar(_)                -> True
-    XFn(_, _)              -> True
-    XLambda(_, _, _, _)    -> True
-    XCall(_, _, True, _)   -> False
-    XCall(Direct(_, _), args, _, _) -> args.all(is_simple)
-    XCall(Indirect(c), args, _, _) -> is_simple(c) && args.all(is_simple)
-    XBuiltin(_, _, args)   -> args.all(is_simple)
-    XCtor(_, _, args)      -> args.all(is_simple)
-    XTuple(args)           -> args.all(is_simple)
-    Ir.XUse(ev, _)         -> is_simple(ev)
-    Ir.XProvide(base, bindings) -> base.map(is_simple).or(True)
-      && bindings.all(|(_, h)| is_simple(h))
-    Ir.XHandler(_, ops, _) -> ops.all(|(_, f)| is_simple(f))
-    Ir.XOp(_, _, _, True, _, _) -> False
-    Ir.XOp(t, _, args, _, _, _) -> is_simple(t) && args.all(is_simple)
-    XField(base, _, _)     -> is_simple(base)
-    XList(_, elems, tail)  -> elems.all(is_simple) && tail.map(is_simple).or(True)
-    XBinary(_, _, a, b)    -> is_simple(a) && is_simple(b)
-    XUnary(_, _, a)        -> is_simple(a)
-    XIf(c, t, e)           -> is_simple(c) && is_simple(t) && is_simple(e)
-    XConcat(parts) -> parts.all(|p| {
-      p match {
-        SLit(_)      -> True
-        SValue(v, _) -> is_simple(v)
+## `body escape { arms }`: a failure in the body is put into a variable and leaves the inner of two labeled
+## blocks. The arms look at its error, and a failure that no arm catches goes on outside.
+fn escape_stmt(body: Expr, arms: List[Arm], dest: Dest) -> Bool uses { State[Em] } {
+  cell = tmp()
+  line("let #{cell};")
+  (done, caught) = ("$X#{cell}", "$E#{cell}")
+  braces("#{done}:", || {
+    leave = |falls: Bool| {
+      if falls {
+        line("break #{done};")
+      }
+      falls
+    }
+    after = braces("#{caught}:", || {
+      outer = em().targets
+      upd(|e| Em(targets: [(caught, cell), ..outer], ..e))
+      falls = stmt(body, dest)
+      upd(|e| Em(targets: outer, ..e))
+      leave(falls)
+    })
+    err = tmp()
+    line("const #{err} = #{cell}.error;")
+    (falls, all) = arms.fold((after, False), |(any, done), a| {
+      if done {
+        (any, done)
+      } else {
+        inner = || {
+          bind_pat(a.pat, err)
+          a.guard match {
+            Some(g) -> {
+              c = value(g)
+              braces("if (#{bare(c)})", || leave(stmt(a.body, dest)))
+            }
+            None -> leave(stmt(a.body, dest))
+          }
+        }
+        a.pat match {
+          QCtor(k, args) -> {
+            inside = args.zip(k.fields).flat_map(|(p, f)| tests(p, "#{err}#{member(f)}"))
+            ts = ["#{err}.$tag === #{tag(k)}", ..inside]
+            (braces("if (#{String.join(ts, " && ")})", inner) || any, False)
+          }
+          _ -> if a.guard.is_none() {
+            (inner() || any, True)
+          } else {
+            (braces("", inner) || any, False)
+          }
+        }
       }
     })
-    _                      -> False
-  }
-}
-
-fn is_atom(expr: Expr) -> Bool {
-  expr match {
-    XLit(_)             -> True
-    XVar(_)             -> True
-    XFn(_, _)           -> True
-    XLambda(_, _, _, _) -> True
-    _                   -> False
-  }
-}
-
-## The values of `exprs` evaluated left to right: those before the last one that needs statements
-## are bound to temporaries.
-fn values_in_order(exprs: List[Expr]) -> List[String] uses { State[Em] } {
-  last_complex = exprs.enumerate().fold(-1, |acc, (i, x)| if is_simple(x) { acc } else { i })
-  exprs.enumerate().map(|(i, x)| {
-    v = value_of(x)
-    if i < last_complex && !is_atom(x) {
-      t = tmp()
-      line("const #{t} = #{v};")
-      t
-    } else {
-      v
+    if !all {
+      line(propagate(cell))
     }
+    falls
   })
 }
 
-## Binds an expression that needs statements to a temporary and returns its name.
-fn via_tmp(expr: Expr) -> String uses { State[Em] } {
-  t = tmp()
-  line("let #{t};")
-  stmt(expr, DAssign(t))
-  t
+## `body`, then the release `cleanup` however it ends.
+fn finally_stmt(body: Expr, cleanup: Expr, name: String, dest: Dest) -> Bool
+  uses { State[Em] } {
+  thrown = tmp()
+  line("let #{thrown};")
+  line("try {")
+  # What is in tail position there is not in that of the function.
+  outer = em()
+  upd(|e| Em(own: None, ..e))
+  falls = indented(|| stmt(body, dest))
+  upd(|e| Em(own: outer.own, ..e))
+  line("} catch ($e) {")
+  line("  #{thrown} = $e;")
+  line("  throw $e;")
+  line("} finally {")
+  holds = waits(cleanup)
+  indented(|| {
+    if holds {
+      line("#{rt("$hold")}();")
+    }
+    line("try {")
+    indented(|| stmt(cleanup, DNone))
+    line("} catch ($e) {")
+    line("  throw #{rt("$releaseDefect")}(#{thrown}, $e, #{quote(name)});")
+    line("} finally {")
+    if holds {
+      line("  #{rt("$unhold")}(#{thrown}, #{quote(name)});")
+    }
+    line("}")
+  })
+  line("}")
+  falls
 }
 
-## `expr` as a JS expression, after the statements it needs.
-fn value_of(expr: Expr) -> String uses { State[Em] } {
-  module = mdl()
-  expr match {
-    XLit(lit)                  -> emit_lit(lit)
-    XVar(local)                -> local_name(module, local)
-    XFn(f, _)                  -> fn_name(module, f)
-    XLet(bound, value, body) -> {
-      v = bound_value(bound, value)
-      line("const #{local_name(module, bound)} = #{v};")
-      value_of(body)
+# ---------------------------------------------------------------------------------------------
+# Patterns
+
+fn tag(k: Ctor) -> String {
+  if k.is_error { "$err$#{k.name}" } else { "#{k.tag}" }
+}
+
+fn unit_value(k: Ctor) -> String uses { State[Em] } {
+  if k.name == "$None" { rt("$None") } else { k.name }
+}
+
+fn member(name: String) -> String {
+  if name == "__proto__" { "[\"__proto__\"]" } else { ".#{name}" }
+}
+
+fn key(name: String) -> String {
+  if name == "__proto__" { "[\"__proto__\"]" } else { name }
+}
+
+fn tails(n: Int) -> String {
+  String.concat(List.range(0, n).map(|_| ".t"))
+}
+
+## The conditions under which `v` matches the pattern.
+fn tests(pat: Pat, v: String) -> List[String] {
+  pat match {
+    QWild          -> []
+    QBind(_)       -> []
+    QLit(VUnit)    -> []
+    QLit(VBool(b)) -> [if b { v } else { "!#{v}" }]
+    QLit(l)        -> ["#{v} === #{literal(l)}"]
+    QCtor(k, args) -> {
+      inside = args.zip(k.fields).flat_map(|(p, f)| tests(p, "#{v}#{member(f)}"))
+      if k.is_only { inside } else { ["#{v}.$tag === #{tag(k)}", ..inside] }
     }
-    XSeq(first, rest) -> {
-      discard(first)
-      value_of(rest)
+    QTuple(elems)  -> elems.enumerate().flat_map(|(i, p)| tests(p, "#{v}[#{i}]"))
+    QList(elems, rest) -> {
+      n = elems.length()
+      cells = List.range(0, n).map(|i| "#{v}#{tails(i)} !== null")
+      end = if rest.is_some() { [] } else { ["#{v}#{tails(n)} === null"] }
+      heads = elems.enumerate().flat_map(|(i, p)| tests(p, "#{v}#{tails(i)}.h"))
+      cells.append(end).append(heads)
     }
-    XCall(callee, args, fails, suspends) -> {
-      (head, vs) = callee match {
-        Direct(f, _) -> (fn_name(module, f), values_in_order(args))
-        Indirect(c) -> values_in_order([c, ..args]) match {
-          [cv, ..rest] -> ("(#{cv})", rest)
-          []           -> ("undefined", [])
+  }
+}
+
+fn bind_pat(pat: Pat, v: String) -> () uses { State[Em] } {
+  pat match {
+    QWild          -> ()
+    QLit(_)        -> ()
+    QBind(x)       -> line("const #{x} = #{v};")
+    QCtor(k, args) -> args.zip(k.fields).each(|(p, f)| bind_pat(p, "#{v}#{member(f)}"))
+    QTuple(elems)  -> elems.enumerate().each(|(i, p)| bind_pat(p, "#{v}[#{i}]"))
+    QList(elems, rest) -> {
+      elems.enumerate().each(|(i, p)| bind_pat(p, "#{v}#{tails(i)}.h"))
+      rest match {
+        Some(p) -> bind_pat(p, "#{v}#{tails(elems.length())}")
+        None    -> ()
+      }
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Values
+
+## The values of `es`, evaluated from left to right. When one needs statements, those before it are bound to
+## variables first, so that the statements do not run before them.
+fn values(es: List[Expr]) -> List[String] uses { State[Em] } {
+  es match {
+    []  -> []
+    [e] -> [value(e)]
+    _ -> {
+      outer = em().lines
+      each = es.map(|e| {
+        upd(|m| Em(lines: [], ..m))
+        v = value(e)
+        (e, v, em().lines)
+      })
+      upd(|m| Em(lines: outer, ..m))
+      last = each.enumerate().fold(
+        -1,
+        |at, (i, (_, _, lines))| if lines.is_empty() { at } else { i },
+      )
+      each.enumerate().map(|(i, (e, v, lines))| {
+        if !lines.is_empty() {
+          upd(|m| Em(lines: lines.append(m.lines), ..m))
         }
-      }
-      plain = "#{head}(#{String.join(vs, ", ")})"
-      direct = callee match {
-        Direct(_, _) -> True
-        _            -> False
-      }
-      call = suspending_call(plain, suspends, direct)
-      if fails { checked(call) } else { call }
-    }
-    XBuiltin("$showNested", targs, args) -> {
-      vs = values_in_order(args)
-      show_call(module, targs.head().or(CUnit), String.join(vs, ", "))
-    }
-    XBuiltin("$showValue", targs, args) -> {
-      vs = values_in_order(args)
-      ty = targs.head().or(CUnit)
-      v = String.join(vs, ", ")
-      if ty == CString { v } else { show_call(module, ty, v) }
-    }
-    XBuiltin(
-      "$failed",
-      _,
-      args,
-    ) -> "(#{values_in_order(args).head().or("undefined")} instanceof $Fail)"
-    XBuiltin("$errorOf", _, args) -> "#{values_in_order(args).head().or("undefined")}.error"
-    XBuiltin("$compareValues", _, args) -> {
-      vs = values_in_order(args)
-      "$ordering[$graftCompare(#{String.join(vs, ", ")}) + 1]"
-    }
-    XBuiltin(name, targs, args) -> {
-      vs = values_in_order(args)
-      shown = if name == "$dbg" || name == "$inspect" {
-        [show_fn(module, targs.head().or(CUnit))]
-      } else {
-        []
-      }
-      "#{name}(#{String.join(vs.append(shown), ", ")})"
-    }
-    XCtor(ctor, _, args) -> {
-      vs = values_in_order(args)
-      if vs.is_empty() {
-        unit_value(module, ctor)
-      } else {
-        fields = variant_fields(module, ctor)
-        parts = vs.enumerate().map(|(i, v)| "#{field_key(fields, i)}: #{v}")
-        "{ $tag: #{tag(module, ctor)}, #{String.join(parts, ", ")} }"
-      }
-    }
-    XField(base, ctor, index) -> {
-      b = value_of(base)
-      "#{b}.#{field_key(variant_fields(module, ctor), index)}"
-    }
-    XTuple(elems)              -> "[#{String.join(values_in_order(elems), ", ")}]"
-    Ir.XFiber(op, args, wait, fails, suspends) -> {
-      call = "#{op}(#{String.join(values_in_order(args), ", ")})"
-      waited = wait match {
-        1 -> "(yield* #{call})"
-        2 -> "(yield #{call})"
-        3 -> suspending_call(call, suspends, False)
-        _ -> call
-      }
-      if fails { checked(waited) } else { waited }
-    }
-    Ir.XUse(ev, key)           -> "#{value_of(ev)}[#{quote(key)}]"
-    Ir.XProvide(base, bindings) -> {
-      vs = values_in_order(base.map(|b| [b]).or([]).append(bindings.map(|(_, h)| h)))
-      (proto, hs) = base match {
-        Some(_) -> (vs.head().or("null"), vs.drop(1))
-        None    -> ("null", vs)
-      }
-      entries = bindings.zip(hs).map(|((k, _), h)| ", #{quote(k)}: #{h}")
-      "{ __proto__: #{proto}#{String.concat(entries)} }"
-    }
-    Ir.XHandler(named, ops, suspend_ops) -> {
-      vs = values_in_order(ops.map(|(_, f)| f))
-      entries = ops.zip(vs).map(|((name, _), v)| {
-        value = if suspend_ops.any(|o| o == name) {
-          "$suspendOp(#{quote(named)}, #{quote(name)}, #{v})"
+        if i < last && !is_atom(e) {
+          t = tmp()
+          line("const #{t} = #{v};")
+          t
         } else {
           v
         }
-        "#{quote(name)}: #{value}"
       })
-      "{ #{String.join(entries, ", ")} }"
     }
-    Ir.XOp(target, name, args, fails, suspends, perform) -> values_in_order(
-      [target, ..args],
-    ) match {
-      [h, ..rest] -> {
-        op = "#{h}[#{quote(name)}]"
-        call = if perform {
-          # A suspend fn operation: a request to the scheduler.
-          if em().generator {
-            paused("(yield $perform(#{op}, [#{String.join(rest, ", ")}]))")
-          } else {
-            "$syncPerform(#{op}, [#{String.join(rest, ", ")}])"
-          }
-        } else {
-          suspending_call("#{op}(#{String.join(rest, ", ")})", suspends, False)
-        }
-        if fails { checked(call) } else { call }
+  }
+}
+
+## Binds the result of a call that may fail, and passes a failure on.
+fn checked(v: String) -> String uses { State[Em] } {
+  t = tmp()
+  line("const #{t} = #{v};")
+  line("if (#{t} instanceof #{rt("$Fail")}) #{propagate(t)}")
+  t
+}
+
+## A call, without a look at whether it failed.
+fn call(callee: Expr, args: List[Expr], wait: Wait) -> String uses { State[Em] } {
+  callee match {
+    XOp(h, name) -> values([h, ..args]) match {
+      [target, ..vs] -> waiting("#{target}#{member(name)}(#{commas(vs)})", wait)
+      []             -> "undefined"
+    }
+    XVar(f) -> {
+      name = if f.starts_with("$") { rt(f) } else { f }
+      waiting("#{name}(#{commas(values(args))})", wait)
+    }
+    _ -> values([callee, ..args]) match {
+      [f, ..vs] -> waiting("#{f}(#{commas(vs)})", wait)
+      []        -> "undefined"
+    }
+  }
+}
+
+fn waiting(v: String, wait: Wait) -> String uses { State[Em] } {
+  wait match {
+    NoWait  -> v
+    Waits   -> "(yield* #{v})"
+    MayWait -> "(yield* #{rt("$maybe")}(#{v}))"
+    Interruptible -> {
+      point = "#{scheduler("is_interrupting")}() && (yield* #{scheduler("checkpoint")}())"
+      "(#{point}, (yield* #{rt("$maybe")}(#{v})))"
+    }
+  }
+}
+
+## An `Array.set` of an array that the loop owns: the first one copies it, and every later one writes into the
+## copy. One of the result of another always writes into it: the inner one has run.
+fn array_put(flag: String, args: List[Expr]) -> String uses { State[Em] } {
+  is_first = args match {
+    [XVar(_), ..] -> True
+    _             -> False
+  }
+  vs = commas(values(args))
+  put = rt("$arrayPut")
+  if is_first {
+    "(#{flag} ? #{put}(#{vs}) : (#{flag} = true, #{rt("$arraySet")}(#{vs})))"
+  } else {
+    "#{put}(#{vs})"
+  }
+}
+
+## `e` as a JS expression, after the statements it needs.
+fn value(e: Expr) -> String uses { State[Em] } {
+  e match {
+    XLit(l)                             -> literal(l)
+    XVar(x)                             -> x
+    XLet(name, v, body) -> {
+      bind(name, v)
+      value(body)
+    }
+    XCall(callee, args, fails, wait) -> {
+      v = call(callee, args, wait)
+      if fails { checked(v) } else { v }
+    }
+    XRuntime(name, args) -> written(e).and_then(|x| em().owned.find(|(y, _)| x == y)) match {
+      Some((_, flag)) -> array_put(flag, args)
+      None            -> runtime_call(name, args)
+    }
+    XStop                               -> "(yield)"
+    XCapture(run, suspends) -> {
+      v = "#{rt("$capture")}(#{value(run)})"
+      if suspends { "(yield* #{rt("$maybe")}(#{v}))" } else { v }
+    }
+    XCtor(k, args) -> if args.is_empty() {
+      unit_value(k)
+    } else {
+      parts = k.fields.zip(values(args)).map(|(f, v)| "#{key(f)}: #{v}")
+      "{ $tag: #{tag(k)}, #{commas(parts)} }"
+    }
+    XField(base, name)                  -> "#{value(base)}#{member(name)}"
+    XTuple(elems)                       -> "[#{commas(values(elems))}]"
+    XElement(base, i)                   -> "#{value(base)}[#{i}]"
+    XList(elems, None) -> if elems.is_empty() {
+      "null"
+    } else {
+      "#{rt("$list")}([#{commas(values(elems))}])"
+    }
+    XList(elems, Some(rest)) -> {
+      vs = values(elems.append([rest]))
+      n = elems.length()
+      last = vs.get(n).or("null")
+      if n == 1 {
+        "{ h: #{vs.head().or("null")}, t: #{last} }"
+      } else {
+        "#{rt("$list")}([#{commas(vs.take(n))}], #{last})"
       }
-      [] -> "undefined"
     }
-    XList(_, elems, tail) -> {
-      vs = values_in_order(elems.append(tail.map(|t| [t]).or([])))
-      tail match {
-        Some(_) -> {
-          n = vs.length() - 1
-          "$list([#{String.join(vs.take(n), ", ")}], #{vs.get(n).or("null")})"
-        }
-        None -> if vs.is_empty() { "null" } else { "$list([#{String.join(vs, ", ")}])" }
-      }
-    }
-    XIf(c, t, e) if is_simple(expr) -> "(#{value_of(c)} ? #{value_of(t)} : #{value_of(e)})"
-    XBinary(BAnd, _, lhs, rhs) -> logical(True, lhs, rhs)
-    XBinary(BOr, _, lhs, rhs)  -> logical(False, lhs, rhs)
-    XBinary(op, ty, lhs, rhs) -> values_in_order([lhs, rhs]) match {
+    XIf(c, t, f) where !is_statement(e) -> "(#{value(c)} ? #{value(t)} : #{value(f)})"
+    XBinary(BAnd, _, l, r)              -> logical(True, l, r)
+    XBinary(BOr, _, l, r)               -> logical(False, l, r)
+    XBinary(op, ty, l, r) -> values([l, r]) match {
       [a, b] -> binary(op, ty, a, b)
       _      -> "undefined"
     }
-    XUnary(UNot, _, operand)   -> "(!#{value_of(operand)})"
-    XUnary(UNeg, ty, operand)  -> wrap(ty, "(-#{value_of(operand)})")
-    XLambda(params, _, body, gen) -> lambda_js(params, body, None, gen)
-    XConcat(parts) -> {
-      values = values_in_order(
-        parts.filter_map(|p| {
-          p match {
-            SValue(v, _) -> Some(v)
-            _            -> None
-          }
-        }),
-      )
-      (pieces, _) = parts.fold(([], values), |(acc, vs), p| {
-        p match {
-          SLit(text) -> (acc.append([escape_template(text)]), vs)
-          SValue(_, ty) -> {
-            v = vs.head().or("undefined")
-            shown = ty match {
-              CString -> v
-              CInt    -> v
-              _       -> show_call(module, ty, v)
-            }
-            (acc.append(["${#{shown}}"]), vs.drop(1))
-          }
-        }
-      })
-      "`#{String.concat(pieces)}`"
+    XUnary(UNot, _, v)                  -> "(!#{value(v)})"
+    XUnary(UNeg, ty, v) -> {
+      operand = value(v)
+      ty match {
+        OpInt   -> "((-#{operand}) | 0)"
+        OpInt64 -> "BigInt.asIntN(64, -#{operand})"
+        _       -> "(-#{operand})"
+      }
     }
-    _                          -> via_tmp(expr)
-  }
-}
-
-## The value bound to `bound`: a local fn whose self calls in tail position go round a loop.
-fn bound_value(bound: Int, value: Expr) -> String uses { State[Em] } {
-  value match {
-    XLambda(params, _, body, gen) -> lambda_js(params, body, Some(0 - (bound + 1)), gen)
-    _                             -> value_of(value)
-  }
-}
-
-## A closure. With `self` (the local fn's id in `Tail`), self tail calls become a loop.
-fn lambda_js(params: List[Int], body: Expr, me: Option[Int], gen: Bool) -> String
-  uses { State[Em] } {
-  module = mdl()
-  pad = String.concat(List.range(0, em().indent).map(|_| "  "))
-  looped = me.and_then(|f| if self_tail(body, f) { Some(f) } else { None })
-  (ps, inner) = looped match {
-    Some(f) -> {
-      temps = params.enumerate().map(|(i, _)| "$p#{i}")
-      binds = params.zip(temps).map(|(p, t)| "    const #{local_name(module, p)} = #{t};")
-      lines = ["  $L: for (;;) {"].append(binds).append(
-        body_lines(module, body, Some(Tail(f, temps)), gen).map(|l| "  #{l}"),
-      ).append(["  }"])
-      (String.join(temps, ", "), lines)
+    XLambda(params, body, suspends)     -> lambda(params, body, suspends)
+    XConcat(parts)                      -> template(parts)
+    XUse(ev, name)                      -> "#{value(ev)}.#{name}"
+    XProvide(base, bindings) -> {
+      vs = values(base.map(|b| [b]).or([]).append(bindings.map(|(_, h)| h)))
+      (proto, hs) = if base.is_some() { (vs.head().or("null"), vs.drop(1)) } else { ("null", vs) }
+      entries = bindings.zip(hs).map(|((k, _), h)| ", #{k}: #{h}")
+      "{ __proto__: #{proto}#{String.concat(entries)} }"
     }
-    None -> (
-      String.join(params.map(|p| local_name(module, p)), ", "),
-      body_lines(module, body, None, gen),
-    )
-  }
-  # A generator cannot be an arrow function.
-  head = if gen { "(function* (#{ps}) {" } else { "((#{ps}) => {" }
-  "#{head}\n#{String.join(inner.map(|l| "#{pad}#{l}"), "\n")}\n#{pad}})"
-}
-
-## A call that may suspend: chained with `yield*` in a generator (through `$maybe` when the
-## callee is a function value, which may turn out not to suspend), run to completion with `$sync`
-## elsewhere.
-fn suspending_call(call: String, suspends: Bool, direct: Bool) -> String uses { State[Em] } {
-  if !suspends {
-    call
-  } else if !em().generator {
-    "$sync(#{call})"
-  } else if direct {
-    paused("(yield* #{call})")
-  } else {
-    paused("(yield* $maybe(#{call}))")
+    XHandler(ops) -> {
+      vs = values(ops.map(|(_, f)| f))
+      "{ #{commas(ops.zip(vs).map(|((name, _), v)| "#{key(name)}: #{v}"))} }"
+    }
+    XOp(h, name)                        -> "#{value(h)}#{member(name)}"
+    _ -> {
+      t = tmp()
+      line("let #{t};")
+      stmt(e, DAssign(t))
+      t
+    }
   }
 }
 
-## A suspending call in a generator spends the running fiber's budget first, and the fiber
-## yields to the others when it runs out (spec 11.1).
-fn paused(call: String) -> String {
-  "($spend() && (yield $pause()), #{call})"
-}
-
-## Whether evaluating `expr` may suspend: a suspending call in it, outside closures.
-fn suspends_in(expr: Expr) -> Bool {
-  expr match {
-    XCall(_, args, _, s) -> s || args.any(suspends_in)
-    XSeq(a, b)           -> suspends_in(a) || suspends_in(b)
-    XLet(_, v, b)        -> suspends_in(v) || suspends_in(b)
-    _                    -> False
+## Calls of the runtime that are not worth a call.
+fn runtime_call(name: String, args: List[Expr]) -> String uses { State[Em] } {
+  vs = values(args)
+  (name, vs) match {
+    ("$cellNew", [v])    -> "{ value: #{v} }"
+    ("$cellGet", [c])    -> "#{c}.value"
+    ("$cellSet", [c, v]) -> "void (#{c}.value = #{v})"
+    ("$strcat", [a, b])  -> "(#{a} + #{b})"
+    ("$itof", [a])       -> a
+    ("$iand", [a, b])    -> "(#{a} & #{b})"
+    ("$ior", [a, b])     -> "(#{a} | #{b})"
+    ("$ixor", [a, b])    -> "(#{a} ^ #{b})"
+    _                    -> "#{rt(name)}(#{commas(vs)})"
   }
 }
 
-fn keyword(generator: Bool) -> String {
-  if generator { "function*" } else { "function" }
-}
-
-## `a && b` and `a || b`. When the right side needs statements, it is evaluated only if the left
-## side does not decide.
-fn logical(is_and: Bool, lhs: Expr, rhs: Expr) -> String uses { State[Em] } {
-  js_op = if is_and { "&&" } else { "||" }
-  a = value_of(lhs)
-  if is_simple(rhs) {
-    "(#{a} #{js_op} #{value_of(rhs)})"
+## `l && r` and `l || r`. When the right side needs statements, they run only if the left side does
+## not decide.
+fn logical(is_and: Bool, l: Expr, r: Expr) -> String uses { State[Em] } {
+  a = value(l)
+  outer = em().lines
+  upd(|m| Em(lines: [], ..m))
+  b = indented(|| value(r))
+  inner = em().lines
+  upd(|m| Em(lines: outer, ..m))
+  if inner.is_empty() {
+    "(#{a} #{if is_and { "&&" } else { "||" }} #{b})"
   } else {
     t = tmp()
     line("let #{t} = #{a};")
     line(if is_and { "if (#{t}) {" } else { "if (!#{t}) {" })
-    indented(|| stmt(rhs, DAssign(t)))
+    upd(|m| Em(lines: inner.append(m.lines), ..m))
+    indented(|| line("#{t} = #{b};"))
     line("}")
     t
   }
 }
 
-## The `$tag` of a value: the descriptor for an error, the variant index otherwise.
-fn tag(module: Module, ctor: CtorRef) -> String {
-  if module.enums.get(ctor.enum_id).map(|d| d.is_error).or(False) {
-    error_descriptor(module, ctor.enum_id)
+fn lambda(params: List[String], body: Expr, suspends: Bool) -> String uses { State[Em] } {
+  outer = em()
+  upd(|e| Em(lines: [], targets: [], own: None, loops: [], owned: [], ..e))
+  text = if !suspends && is_small(body, 4) {
+    v = value(body)
+    "((#{commas(params)}) => (#{v}))"
   } else {
-    "#{ctor.variant}"
+    indented(|| stmt(body, DReturn))
+    inner = String.join(em().lines.reverse(), "\n")
+    # A generator cannot be an arrow function.
+    head = if suspends { "(function* (#{commas(params)}) {" } else { "((#{commas(params)}) => {" }
+    "#{head}\n#{inner}\n#{outer.pad}})"
   }
+  upd(
+    |e| Em(
+      lines: outer.lines,
+      targets: outer.targets,
+      own: outer.own,
+      loops: outer.loops,
+      owned: outer.owned,
+      ..e,
+    ),
+  )
+  text
 }
 
-fn error_descriptor(module: Module, id: Int) -> String {
-  "$err$#{enum_name(module, id)}"
-}
-
-## The conditions under which the value `v` matches the pattern.
-fn pat_tests(module: Module, pat: Pat, v: String) -> List[String] {
-  pat match {
-    QWild         -> []
-    QBind(_)      -> []
-    QLit(lit)     -> ["#{v} === #{emit_lit(lit)}"]
-    QCtor(ctor, args) -> {
-      count = module.enums.get(ctor.enum_id).map(|d| d.variants.length()).or(1)
-      test = if count > 1 { ["#{v}.$tag === #{ctor.variant}"] } else { [] }
-      fields = variant_fields(module, ctor)
-      test.append(
-        args.enumerate().flat_map(|(i, p)| pat_tests(module, p, "#{v}.#{field_key(fields, i)}")),
-      )
+fn template(parts: List[Expr]) -> String uses { State[Em] } {
+  vs = values(parts)
+  pieces = parts.zip(vs).map(|(p, v)| {
+    p match {
+      XLit(VString(s))                -> escape_template(s)
+      XRuntime("$showInt", [XVar(x)]) -> "${#{x}}"
+      _                               -> "${#{v}}"
     }
-    QTuple(elems) -> elems.enumerate().flat_map(|(i, p)| pat_tests(module, p, "#{v}[#{i}]"))
-    QList(elems, rest) -> {
-      n = elems.length()
-      at = |i: Int| "#{v}#{String.concat(List.range(0, i).map(|_| ".t"))}"
-      not_null = List.range(0, n).map(|i| "#{at(i)} !== null")
-      end = rest match {
-        Some(_) -> []
-        None    -> ["#{at(n)} === null"]
-      }
-      heads = elems.enumerate().flat_map(|(i, p)| pat_tests(module, p, "#{at(i)}.h"))
-      not_null.append(end).append(heads)
-    }
-  }
-}
-
-## The locals the pattern binds, with the JS expressions of their values.
-fn pat_binds(module: Module, pat: Pat, v: String) -> List[(Int, String)] {
-  pat match {
-    QBind(l)      -> [(l, v)]
-    QCtor(ctor, args) -> {
-      fields = variant_fields(module, ctor)
-      args.enumerate().flat_map(|(i, p)| pat_binds(module, p, "#{v}.#{field_key(fields, i)}"))
-    }
-    QTuple(elems) -> elems.enumerate().flat_map(|(i, p)| pat_binds(module, p, "#{v}[#{i}]"))
-    QList(elems, rest) -> {
-      n = elems.length()
-      at = |i: Int| "#{v}#{String.concat(List.range(0, i).map(|_| ".t"))}"
-      heads = elems.enumerate().flat_map(|(i, p)| pat_binds(module, p, "#{at(i)}.h"))
-      heads.append(rest.map(|r| pat_binds(module, r, at(n))).or([]))
-    }
-    _             -> []
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Showing values by their structure
-
-## The string showing the JS value `v` of type `ty`: through its written Show impl, or by its
-## structure.
-fn show_call(module: Module, ty: Type, v: String) -> String {
-  written = module.show_impls.get(Ir.type_key(ty)).and_then(|f| module.functions.get(f))
-  written match {
-    Some(f) -> "#{sanitize(f.name)}(#{v})"
-    None    -> structural_show(module, ty, v)
-  }
-}
-
-fn structural_show(module: Module, ty: Type, v: String) -> String {
-  ty match {
-    CList(elem)   -> "$showList(#{v}, #{show_fn(module, elem)})"
-    CArray(elem)  -> "$showArray(#{v}, #{show_fn(module, elem)})"
-    CTuple(elems) -> "$showTuple(#{v}, [#{String.join(elems.map(|t| show_fn(module, t)), ", ")}])"
-    CEnum(id, args) -> {
-      fs = args.map(|t| ", #{show_fn(module, t)}")
-      "$show$#{enum_name(module, id)}(#{v}#{String.concat(fs)})"
-    }
-    _             -> "#{show_fn(module, ty)}(#{v})"
-  }
-}
-
-## A JS function showing values of type `ty`.
-fn show_fn(module: Module, ty: Type) -> String {
-  written = module.show_impls.get(Ir.type_key(ty)).and_then(|f| module.functions.get(f))
-  written match {
-    Some(f) -> sanitize(f.name)
-    None    -> structural_show_fn(module, ty)
-  }
-}
-
-fn structural_show_fn(module: Module, ty: Type) -> String {
-  ty match {
-    CInt          -> "$showInt"
-    CInt64        -> "$showInt64"
-    CFloat        -> "$showFloat"
-    CBool         -> "$showBool"
-    CString       -> "$showString"
-    CBytes        -> "$showBytes"
-    CUnit         -> "$showUnit"
-    CNever        -> "$unreachable"
-    CParam(i)     -> "$a#{i}"
-    CFn(_)        -> "$showFn"
-    CEnum(id, []) -> "$show$#{enum_name(module, id)}"
-    _             -> "(($x) => #{show_call(module, ty, "$x")})"
-  }
-}
-
-## The show function of an enum: constructors shown as written (`Circle(r: 2)`, `Empty`), with a
-## show function per type parameter.
-fn show_enum_fn(module: Module, id: Int, def: EnumDef) -> List[String] {
-  params = ["v"].append(List.range(0, def.params).map(|i| "$a#{i}"))
-  cases = def.variants.enumerate().map(|(k, variant)| {
-    pieces = variant.tys.enumerate().map(|(i, t)| {
-      label = variant.fields match {
-        FieldsNamed(names) -> "#{names.get(i).or("")}: "
-        _                  -> ""
-      }
-      access = "v.#{field_key(variant.fields, i)}"
-      "#{if i == 0 { "(" } else { ", " }}#{escape_template(label)}${#{show_call(module, t, access)}}"
-    })
-    close = if variant.tys.is_empty() { "" } else { ")" }
-    (k, "return `#{escape_template(variant.name)}#{String.concat(pieces)}#{close}`;")
   })
-  head = "function $show$#{enum_name(module, id)}(#{String.join(params, ", ")}) {"
-  # The external types the runtime holds are shown by what they are (`[trait.builtin]`).
-  runtime_display = if def.name == "Std_Semaphore_Semaphore" {
-    Some("<semaphore>")
-  } else if def.name == "Std_Queue_Queue" {
-    Some("<queue>")
-  } else {
-    None
-  }
-  # With one constructor (an error's `$tag` is its descriptor) there is nothing to switch on.
-  body = if runtime_display.is_some() {
-    ["  return #{quote(runtime_display.or(""))};"]
-  } else if cases.length() == 1 {
-    cases.map(|(_, c)| "  #{c}")
-  } else {
-    ["  switch (v.$tag) {"].append(cases.map(|(k, c)| "    case #{k}: #{c}")).append(
-      ["  }", "  return $unreachable();"],
-    )
-  }
-  [head].append(body).append(["}", ""])
+  "`#{String.concat(pieces)}`"
 }
 
 # ---------------------------------------------------------------------------------------------
 # Operators and literals
 
-## Int is wrapped to 32 bits after every operation; Int64 to 64 bits.
-fn wrap(ty: OpTy, js: String) -> String {
-  ty match {
-    OpInt   -> "(#{js} | 0)"
-    OpInt64 -> "BigInt.asIntN(64, #{js})"
-    _       -> js
+fn binary(op: BinOp, ty: OpTy, a: String, b: String) -> String uses { State[Em] } {
+  plain = |sign: String| "(#{a} #{sign} #{b})"
+  compared = |sign: String| {
+    if ty == OpString { "(#{rt("$scmp")}(#{a}, #{b}) #{sign} 0)" } else { plain(sign) }
   }
-}
-
-fn binary(op: BinOp, ty: OpTy, a: String, b: String) -> String {
-  compare = |js_op: String| {
-    if ty == OpString {
-      "($scmp(#{a}, #{b}) #{js_op} 0)"
-    } else {
-      "(#{a} #{js_op} #{b})"
+  wrapped = |sign: String| ty match {
+    OpInt    -> "((#{a} #{sign} #{b}) | 0)"
+    OpInt64  -> "BigInt.asIntN(64, #{a} #{sign} #{b})"
+    OpUInt8  -> "((#{a} #{sign} #{b}) & 255)"
+    OpUInt   -> "((#{a} #{sign} #{b}) >>> 0)"
+    OpUInt64 -> "BigInt.asUintN(64, #{a} #{sign} #{b})"
+    _        -> plain(sign)
+  }
+  divided = |sign: String, names: (String, String, String, String)| {
+    (int, int64, uint, uint64) = names
+    f = |name: String| "#{rt(name)}(#{a}, #{b})"
+    ty match {
+      OpInt    -> f(int)
+      OpInt64  -> f(int64)
+      OpUInt8  -> f(uint)
+      OpUInt   -> f(uint)
+      OpUInt64 -> f(uint64)
+      _        -> plain(sign)
     }
   }
   op match {
-    BAdd -> wrap(ty, "(#{a} + #{b})")
-    BSub -> wrap(ty, "(#{a} - #{b})")
-    BMul -> if ty == OpInt { "Math.imul(#{a}, #{b})" } else { wrap(ty, "(#{a} * #{b})") }
-    BDiv -> ty match {
-      OpInt   -> "$idiv(#{a}, #{b})"
-      OpInt64 -> "$ldiv(#{a}, #{b})"
-      _       -> "(#{a} / #{b})"
+    BAdd -> wrapped("+")
+    BSub -> wrapped("-")
+    BMul -> ty match {
+      OpInt  -> "Math.imul(#{a}, #{b})"
+      OpUInt -> "(Math.imul(#{a}, #{b}) >>> 0)"
+      _      -> wrapped("*")
     }
-    BRem -> ty match {
-      OpInt   -> "$irem(#{a}, #{b})"
-      OpInt64 -> "$lrem(#{a}, #{b})"
-      _       -> "(#{a} % #{b})"
-    }
-    BEq  -> if ty == OpStructural { "$eq(#{a}, #{b})" } else { "(#{a} === #{b})" }
-    BNe  -> if ty == OpStructural { "(!$eq(#{a}, #{b}))" } else { "(#{a} !== #{b})" }
-    BLt  -> compare("<")
-    BLe  -> compare("<=")
-    BGt  -> compare(">")
-    BGe  -> compare(">=")
-    BAnd -> "(#{a} && #{b})"
-    BOr  -> "(#{a} || #{b})"
+    BDiv -> divided("/", ("$idiv", "$ldiv", "$udiv", "$uldiv"))
+    BRem -> divided("%", ("$irem", "$lrem", "$urem", "$ulrem"))
+    BEq  -> if ty == OpTag { "(#{a}.$tag === #{b}.$tag)" } else { plain("===") }
+    BNe  -> if ty == OpTag { "(#{a}.$tag !== #{b}.$tag)" } else { plain("!==") }
+    BLt  -> compared("<")
+    BLe  -> compared("<=")
+    BGt  -> compared(">")
+    BGe  -> compared(">=")
+    BAnd -> plain("&&")
+    BOr  -> plain("||")
   }
 }
 
-fn emit_lit(lit: Lit) -> String {
-  lit match {
-    VInt(n)    -> if n < 0 { "(#{n})" } else { "#{n}" }
-    VInt64(t)  -> "#{t}n"
-    VFloat(f)  -> "#{f}"
-    VBool(b)   -> if b { "true" } else { "false" }
-    VString(s) -> quote(s)
-    VUnit      -> "undefined"
+fn literal(l: Lit) -> String {
+  signed = |s: String| if s.starts_with("-") { "(#{s})" } else { s }
+  l match {
+    VInt(digits)  -> signed(digits)
+    VWide(digits) -> signed("#{digits}n")
+    VFloat(text)  -> signed(text)
+    VBool(b)      -> if b { "true" } else { "false" }
+    VString(s)    -> quote(s)
+    VUnit         -> "undefined"
   }
 }
 
 ## A JS string literal.
 fn quote(s: String) -> String {
-  "\"#{String.concat(s.code_points().map(|c| escape_char(c, 34)))}\""
+  "\"#{escaped(s, 34)}\""
 }
 
 fn escape_template(s: String) -> String {
-  String.concat(
-    s.code_points().map(|c| {
-      if c == 36 { "\\$" } else if c == 96 { "\\`" } else { escape_char(c, 96) }
-    }),
-  )
+  escaped(s, 96)
 }
 
-## A code point inside a JS string delimited by `quote_char`.
-fn escape_char(c: Int, quote_char: Int) -> String {
-  if c == quote_char {
-    "\\#{String.from_code_point(c).or("")}"
-  } else if c == 92 {
-    "\\\\"
-  } else if c == 10 {
-    "\\n"
-  } else if c == 13 {
-    "\\r"
-  } else if c == 9 {
-    "\\t"
-  } else if c < 32 {
-    "\\u#{hex4(c)}"
+fn escaped(s: String, quote_char: Int) -> String {
+  codes = s.code_points()
+  if codes.any(|c| c < 32 || c == 92 || c == quote_char || c == 36 || c == 8232 || c == 8233) {
+    String.concat(codes.map(|c| escape_char(c, quote_char)))
   } else {
-    String.from_code_point(c).or("")
+    s
+  }
+}
+
+## A code point inside a JS string or template delimited by `quote_char`.
+fn escape_char(c: Int, quote_char: Int) -> String {
+  c match {
+    92 -> "\\\\"
+    10 -> "\\n"
+    13 -> "\\r"
+    9  -> "\\t"
+    _ -> if c == quote_char || (c == 36 && quote_char == 96) {
+      "\\#{String.from_code_point(c).or("")}"
+    } else if c < 32 || c == 8232 || c == 8233 {
+      "\\u#{hex4(c)}"
+    } else {
+      String.from_code_point(c).or("")
+    }
   }
 }
 
 fn hex4(c: Int) -> String {
-  digits = "0123456789abcdef".code_points()
+  digits = "0123456789abcdef".chars()
+  String.concat([4096, 256, 16, 1].map(|unit| digits.get(c / unit % 16).or("0")))
+}
+
+## Whether a name can be written as it is in an export (ASCII, no reserved word but `default`).
+fn is_identifier(name: String) -> Bool {
+  codes = name.code_points()
+  letter = |c: Int| (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36
+  starts = codes.head().map(letter).or(False)
+  starts && codes.all(|c| letter(c) || (c >= 48 && c <= 57)) && !RESERVED.any(|r| r == name)
+}
+
+const RESERVED = [
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "import",
+  "in",
+  "instanceof",
+  "new",
+  "null",
+  "return",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
+  "let",
+  "static",
+  "implements",
+  "interface",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "arguments",
+  "eval",
+]
+
+# ---------------------------------------------------------------------------------------------
+# The host
+
+## Where a value that crosses to or from the host is, for the message when it does not fit its type.
+enum Site {
+  Returned(function: String)
+  Given(function: String, param: String)
+}
+
+fn site_fn(s: Site) -> String {
+  s match {
+    Returned(f) -> f
+    Given(f, _) -> f
+  }
+}
+
+fn host_ref(target: HostRef) -> String uses { State[Em] } {
+  target match {
+    HostGlobal(path) -> {
+      parts = path.split(".")
+      if parts.all(is_identifier) {
+        path
+      } else {
+        "globalThis#{String.concat(parts.map(|p| "[#{quote(p)}]"))}"
+      }
+    }
+    HostImport(from, name) -> {
+      module = specifier(from)
+      list = em().imports
+      n = list.length()
+      list.find_index(|(m, x)| m == module && x == name) match {
+        Some(i) -> "$ext#{n - 1 - i}"
+        None -> {
+          upd(|e| Em(imports: [(module, name), ..list], ..e))
+          "$ext#{n}"
+        }
+      }
+    }
+  }
+}
+
+fn specifier(from: HostModule) -> String {
+  from match {
+    ModNamed(name)   -> name
+    ModBundled(path) -> "./emela_core/#{path}"
+    ModFile(path)    -> if path.starts_with("/") { "file://#{url_path(path)}" } else { path }
+  }
+}
+
+## `path` in a URL: unreserved characters, `/` and `@` as they are, the others percent-encoded.
+pub fn url_path(path: String) -> String {
+  plain = |c: Int| {
+    (
+      (c >= 97 && c <= 122)
+        || (c >= 65 && c <= 90)
+        || (c >= 45 && c <= 57)
+        || c == 64
+        || c == 95
+        || c == 126
+    )
+  }
+  digits = "0123456789ABCDEF".chars()
+  bytes = Bytes.to_list(Bytes.encode_utf8(path))
   String.concat(
-    [12, 8, 4, 0].map(|shift| {
-      d = (c / pow2(shift)) % 16
-      digits.get(d).and_then(String.from_code_point).or("0")
+    bytes.map(|b| {
+      if plain(b) {
+        String.from_code_point(b).or("")
+      } else {
+        "%#{digits.get(b / 16).or("0")}#{digits.get(b % 16).or("0")}"
+      }
     }),
   )
 }
 
-fn pow2(n: Int) -> Int {
-  if n == 0 { 1 } else { 2 * pow2(n - 1) }
+fn host_function(f: Function, target: Option[HostRef], params: List[Type], ret: Type) -> ()
+  uses { State[Em] } {
+  site = Returned(f.shown)
+  line("#{keyword(f.suspends)} #{f.name}(#{commas(f.params)}) {")
+  indented(|| {
+    target match {
+      None -> line("return #{rt("$noExternal")}(#{quote(f.shown)});")
+      Some(t) -> {
+        callee = host_ref(t)
+        args = f.params.zip(params).map(|(p, ty)| convert(ty, p, False, 0, site))
+        if f.suspends {
+          line("const $c = #{rt("$hostCall")}();")
+          line("try {")
+          line("  $c.promise = #{callee}(#{commas(args.append(["$c.signal"]))});")
+          line("} catch ($e) {")
+          line("  throw #{rt("$foreign")}($e);")
+          line("}")
+          wait = "#{scheduler("host_wait")}($c, #{quote(f.shown)})"
+          line("yield* $c.waits() ? #{wait} : #{scheduler("checkpoint")}();")
+          if ret == MUNIT {
+            line("$c.result();")
+            line("return undefined;")
+          } else {
+            line("const $v = $c.result();")
+            line("return #{convert(ret, "$v", True, 0, site)};")
+          }
+        } else {
+          called = "#{callee}(#{commas(args)})"
+          line("try {")
+          if ret == MUNIT {
+            line("  #{called};")
+            line("  return undefined;")
+          } else {
+            line("  return #{convert(ret, called, True, 0, site)};")
+          }
+          line("} catch ($e) {")
+          line("  throw #{rt("$foreign")}($e);")
+          line("}")
+        }
+      }
+    }
+  })
+  line("}")
+}
+
+## The function that the host calls for an `@export`.
+fn host_export(x: HostExport, serves: Bool) -> () uses { State[Em] } {
+  own = x.params.enumerate().map(|(i, _)| "$p#{i}")
+  is_service = serves && x.suspends && own.length() == 1
+  params = if is_service { own.append(["$env", "$ctx"]) } else { own }
+  line("function #{x.function}$host(#{commas(params)}) {")
+  args = x.params.zip(own).map(|((name, ty), p)| convert(ty, p, True, 0, Given(x.shown, name)))
+  called = "#{x.function}(#{commas(args)})"
+  site = Returned(x.shown)
+  if is_service {
+    line("  return #{rt("$serve")}($p0, $ctx, () => #{rt("$export")}(#{called}));")
+  } else if x.suspends {
+    given = convert(x.ret, "$v", False, 0, site)
+    then = if given == "$v" { "" } else { ".then(($v) => #{given})" }
+    line("  return #{rt("$export")}(#{called})#{then};")
+  } else {
+    line("  return #{convert(x.ret, called, False, 0, site)};")
+  }
+  line("}")
+}
+
+## `v` on its way from the host (or to it), checked where the host may give what the type has not.
+fn convert(ty: Type, v: String, from_host: Bool, depth: Int, site: Site) -> String
+  uses { State[Em] } {
+  returned = |what: String| "external function `#{site_fn(site)}` returned a value #{what}"
+  outside = |name: String| site match {
+    Returned(_) -> returned("outside the range of `#{name}`")
+    Given(f, x) -> "argument `#{x}` of `#{f}` is outside the range of `#{name}`"
+  }
+  is_no = |what: String| site match {
+    Returned(_) -> returned("that is not #{what}")
+    Given(f, x) -> "argument `#{x}` of `#{f}` is not #{what}"
+  }
+  ty match {
+    MPrim(PString) where from_host -> "#{rt("$wellFormed")}(#{v})"
+    MBytes where from_host -> "#{rt("$hostBytes")}(#{v}, #{quote(is_no("a `Uint8Array`"))})"
+    MPrim(PUInt8) where from_host -> "#{rt("$hostUint")}(#{v}, 255, #{quote(outside("UInt8"))})"
+    MPrim(
+      PUInt,
+    ) where from_host -> "#{rt("$hostUint")}(#{v}, 4294967295, #{quote(outside("UInt"))})"
+    MPrim(PUInt64) where from_host -> "#{rt("$hostUint64")}(#{v}, #{quote(outside("UInt64"))})"
+    MArray(elem) where from_host -> {
+      x = "$e#{depth}"
+      inner = convert(elem, x, True, depth + 1, site)
+      each = if inner == x { "null" } else { "((#{x}) => #{inner})" }
+      "#{rt("$hostArray")}(#{v}, #{quote(is_no("an array"))}, #{each})"
+    }
+    MFn(FnType(params, ret, _)) -> {
+      f = site_fn(site)
+      names = params.enumerate().map(|(i, _)| "$a#{depth}_#{i}")
+      args = params.zip(names).enumerate().map(|(i, (p, n))| {
+        convert(p, n, !from_host, depth + 1, Given(f, "#{i + 1}"))
+      })
+      body = convert(ret, "$f#{depth}(#{commas(args)})", from_host, depth + 1, Returned(f))
+      "(($f#{depth}) => (#{commas(names)}) => #{body})(#{v})"
+    }
+    _                      -> v
+  }
 }

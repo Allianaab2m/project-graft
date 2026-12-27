@@ -23,63 +23,36 @@ import Parser.{
   start,
   with_closure_params,
 }
-import Tree.{
-  Path,
-  PathType,
-  TypeArgList,
-  TypeVar,
-  SelfType,
-  UnitType,
-  TupleType,
-  ParenType,
-  FnType,
-  CapType,
-  ParamTypeList,
-  RetType,
-  FailsClause,
-  ErrorSet,
-  UsesClause,
-  EffectSet,
-}
-import Token.{
-  Kind,
-  Newline,
-  TypeName,
-  UpperName,
-  SelfTypeKw,
-  FnKw,
-  UseKw,
-  LParen,
-  RParen,
-  LBrack,
-  RBrack,
-  LBrace,
-  RBrace,
-  Comma,
-  Dot,
-  Eq,
-  ThinArrow,
-  Pipe,
-  Plus,
-}
+import Tree.{NodeKind}
+import Token.{Kind}
 
 ## When a type fails to parse, stop without consuming the next token if it belongs to what
 ## follows.
-const RECOVERY = [RParen, RBrack, LBrace, RBrace, Comma, Eq, ThinArrow, Pipe, Newline]
+const RECOVERY: List[Kind] = [
+  Kind.RParen,
+  Kind.RBrack,
+  Kind.LBrace,
+  Kind.RBrace,
+  Kind.Comma,
+  Kind.Eq,
+  Kind.ThinArrow,
+  Kind.Pipe,
+  Kind.Newline,
+]
 
 pub fn type_() -> () uses { State[Parser] } {
   current() match {
-    TypeName  -> path_type()
-    UpperName -> type_var()
-    SelfTypeKw -> {
+    Kind.TypeName  -> path_type()
+    Kind.UpperName -> type_var()
+    Kind.SelfTypeKw -> {
       m = start()
       bump()
-      finish(m, SelfType)
+      finish(m, NodeKind.SelfType)
     }
-    LParen    -> paren_type()
-    FnKw      -> fn_type()
-    UseKw     -> cap_type()
-    _         -> err_recover("E0111", "expected type", RECOVERY)
+    Kind.LParen    -> paren_type()
+    Kind.FnKw      -> fn_type()
+    Kind.UseKw     -> cap_type()
+    _              -> err_recover("E1102", "expected type", RECOVERY)
   }
 }
 
@@ -88,14 +61,14 @@ fn path_type() -> () uses { State[Parser] } {
   m = start()
   path()
   type_arg_list()
-  finish(m, PathType)
+  finish(m, NodeKind.PathType)
 }
 
 fn type_arg_list() -> () uses { State[Parser] } {
-  if at(LBrack) {
+  if at(Kind.LBrack) {
     args = start()
-    delimited(LBrack, RBrack, type_arg)
-    finish(args, TypeArgList)
+    delimited(Kind.LBrack, Kind.RBrack, type_arg)
+    finish(args, NodeKind.TypeArgList)
   }
 }
 
@@ -104,21 +77,21 @@ fn type_arg_list() -> () uses { State[Parser] } {
 ## A set passed as a type argument to a set type parameter of a named type
 ## (`Handler[NotFound | Timeout, { Db, Log }]`, spec 9.2). A single element is read as a type.
 fn type_arg() -> () uses { State[Parser] } {
-  if at(LBrace) {
+  if at(Kind.LBrace) {
     effect_set()
   } else {
     # `A | B` or `Mod.A | B`.
     n = current() match {
-      TypeName  -> qualified_end(1)
-      UpperName -> 1
-      _         -> 0
+      Kind.TypeName  -> qualified_end(1)
+      Kind.UpperName -> 1
+      _              -> 0
     }
-    if n > 0 && nth(n) == Pipe { error_set() } else { type_() }
+    if n > 0 && nth(n) == Kind.Pipe { error_set() } else { type_() }
   }
 }
 
 fn qualified_end(n: Int) -> Int uses { State[Parser] } {
-  if nth(n) == Dot && nth(n + 1) == TypeName { qualified_end(n + 2) } else { n }
+  if nth(n) == Kind.Dot && nth(n + 1) == Kind.TypeName { qualified_end(n + 2) } else { n }
 }
 
 ## Effect type arguments `[Int]` (`handler H: State[Int]`, `use State[Int]`). Becomes a
@@ -132,11 +105,11 @@ pub fn path() -> Completed uses { State[Parser] } {
   m = start()
   bump()
   path_rest()
-  complete(m, Path)
+  complete(m, NodeKind.Path)
 }
 
 fn path_rest() -> () uses { State[Parser] } {
-  if at(Dot) && nth(1) == TypeName {
+  if at(Kind.Dot) && nth(1) == Kind.TypeName {
     bump()
     bump()
     path_rest()
@@ -146,7 +119,7 @@ fn path_rest() -> () uses { State[Parser] } {
 fn type_var() -> () uses { State[Parser] } {
   m = start()
   bump()
-  finish(m, TypeVar)
+  finish(m, NodeKind.TypeVar)
 }
 
 ## `()`, a parenthesized type `(T)`, or a tuple of two or more. `(T,)` gets a diagnostic and is
@@ -156,26 +129,26 @@ fn paren_type() -> () uses { State[Parser] } {
   bump()
   (count, trailing_comma) = paren_type_elements(0)
   if count == 1 && trailing_comma {
-    report("E0112", "a tuple type needs at least two elements")
+    report("E1103", "a tuple type needs at least two elements")
   }
-  expect(RParen)
+  expect(Kind.RParen)
   kind = if count == 0 {
-    UnitType
+    NodeKind.UnitType
   } else if count == 1 && !trailing_comma {
-    ParenType
+    NodeKind.ParenType
   } else {
-    TupleType
+    NodeKind.TupleType
   }
   finish(m, kind)
 }
 
 fn paren_type_elements(count: Int) -> (Int, Bool) uses { State[Parser] } {
-  if at(RParen) || at_eof() {
+  if at(Kind.RParen) || at_eof() {
     (count, count > 0)
   } else {
     # `|f: (fn() -> A fails B | C)| ...`: inside parentheses `|` joins an error set again.
     with_closure_params(False, type_)
-    if eat(Comma) { paren_type_elements(count + 1) } else { (count + 1, False) }
+    if eat(Kind.Comma) { paren_type_elements(count + 1) } else { (count + 1, False) }
   }
 }
 
@@ -183,24 +156,24 @@ fn paren_type_elements(count: Int) -> (Int, Bool) uses { State[Parser] } {
 fn fn_type() -> () uses { State[Parser] } {
   m = start()
   bump()
-  has_params = at(LParen)
+  has_params = at(Kind.LParen)
   if has_params {
     params = start()
-    delimited(LParen, RParen, type_)
-    finish(params, ParamTypeList)
+    delimited(Kind.LParen, Kind.RParen, type_)
+    finish(params, NodeKind.ParamTypeList)
   } else {
-    expect(LParen)
+    expect(Kind.LParen)
     ()
   }
   # Without a parameter list, do not pile a `->` diagnostic on top.
-  if at(ThinArrow) {
+  if at(Kind.ThinArrow) {
     ret_type()
   } else if has_params {
-    expect(ThinArrow)
+    expect(Kind.ThinArrow)
     ()
   }
   effects_and_errors()
-  finish(m, FnType)
+  finish(m, NodeKind.FnType)
 }
 
 ## `"use" effect_item { "+" effect_item }`, the type of a capability (`[effect.use]`).
@@ -209,11 +182,11 @@ fn cap_type() -> () uses { State[Parser] } {
   bump()
   set_element()
   plus_elements()
-  finish(m, CapType)
+  finish(m, NodeKind.CapType)
 }
 
 fn plus_elements() -> () uses { State[Parser] } {
-  if eat(Plus) {
+  if eat(Kind.Plus) {
     set_element()
     plus_elements()
   }
@@ -224,21 +197,21 @@ pub fn ret_type() -> () uses { State[Parser] } {
   m = start()
   bump()
   type_()
-  finish(m, RetType)
+  finish(m, NodeKind.RetType)
 }
 
 ## `[ "fails" error_set ] [ "uses" effect_set ]`
 ##
-## The old clause `use effect_set` is read as a UsesClause too, and validation reports it (E0147).
+## The old clause `use effect_set` is read as a UsesClause too, and validation reports it (E1404).
 ## Returns whether a uses clause was read.
 pub fn effects_and_errors() -> Bool uses { State[Parser] } {
   if at_contextual_kw("fails") {
     m = start()
     bump()
     error_set()
-    finish(m, FailsClause)
+    finish(m, NodeKind.FailsClause)
   }
-  uses = at_contextual_kw("uses") || at(UseKw)
+  uses = at_contextual_kw("uses") || at(Kind.UseKw)
   if uses { uses_clause() }
   uses
 }
@@ -248,36 +221,38 @@ pub fn effects_and_errors() -> Bool uses { State[Parser] } {
 pub fn old_uses_clause_on_next_line() -> () uses { State[Parser] } {
   n = newlines_from(0)
   next = nth(n + 1)
-  if n > 0 && nth(n) == UseKw && (next == TypeName || next == UpperName || next == LBrace) {
+  if n > 0
+    && nth(n) == Kind.UseKw
+    && (next == Kind.TypeName || next == Kind.UpperName || next == Kind.LBrace) {
     skip_newlines()
     uses_clause()
   }
 }
 
-fn uses_clause() -> () uses { State[Parser] } {
+pub fn uses_clause() -> () uses { State[Parser] } {
   m = start()
   bump()
   effect_set()
-  finish(m, UsesClause)
+  finish(m, NodeKind.UsesClause)
 }
 
 ## `"{" "}" | error_item { "|" error_item }`. In the parameter list of an anonymous function, a
 ## `|` outside brackets closes the list, so the set has one item there (`[grammar.expr]`).
 fn error_set() -> () uses { State[Parser] } {
   m = start()
-  if at(LBrace) {
+  if at(Kind.LBrace) {
     bump()
-    expect(RBrace)
+    expect(Kind.RBrace)
     ()
   } else {
     set_element()
     pipe_elements()
   }
-  finish(m, ErrorSet)
+  finish(m, NodeKind.ErrorSet)
 }
 
 fn pipe_elements() -> () uses { State[Parser] } {
-  if !in_closure_params() && eat(Pipe) {
+  if !in_closure_params() && eat(Kind.Pipe) {
     set_element()
     pipe_elements()
   }
@@ -286,23 +261,23 @@ fn pipe_elements() -> () uses { State[Parser] } {
 ## `"{" [ effect_item { "," effect_item } ] "}" | effect_item`
 fn effect_set() -> () uses { State[Parser] } {
   m = start()
-  if at(LBrace) {
+  if at(Kind.LBrace) {
     bump()
     skip_newlines()
     effect_set_elements()
-    expect(RBrace)
+    expect(Kind.RBrace)
     ()
   } else {
     set_element()
   }
-  finish(m, EffectSet)
+  finish(m, NodeKind.EffectSet)
 }
 
 fn effect_set_elements() -> () uses { State[Parser] } {
-  if !at(RBrace) && !at_eof() {
+  if !at(Kind.RBrace) && !at_eof() {
     set_element()
     skip_newlines()
-    if eat(Comma) {
+    if eat(Kind.Comma) {
       skip_newlines()
       effect_set_elements()
     }
@@ -313,15 +288,15 @@ fn effect_set_elements() -> () uses { State[Parser] } {
 ## type_ref and the TypeArgList in a PathType.
 fn set_element() -> () uses { State[Parser] } {
   current() match {
-    TypeName -> {
+    Kind.TypeName -> {
       p = path()
-      if at(LBrack) {
+      if at(Kind.LBrack) {
         m = precede(p)
         effect_type_args()
-        finish(m, PathType)
+        finish(m, NodeKind.PathType)
       }
     }
-    UpperName -> type_var()
-    _         -> err_recover("E0111", "expected type", RECOVERY)
+    Kind.UpperName -> type_var()
+    _              -> err_recover("E1102", "expected type", RECOVERY)
   }
 }

@@ -1,0 +1,378 @@
+## Capabilities that leave what made them (E4405, `[effect.escape]`), and set variables whose solutions
+## contain themselves (E3002). Follows the last part of `body/errors.rs` of the reference type checker.
+import IntMap
+import Std.State.{State}
+import BodyState.{
+  Body,
+  Env,
+  Rows,
+  entries_of,
+  fn_parts,
+  items,
+  later,
+  rows,
+  span_of,
+  type_of,
+  typed,
+  upd_rows,
+}
+import Facts.{
+  Facts,
+  Findings,
+  def_of,
+  expr_of,
+  local_of,
+  name_of,
+  problem,
+  qualified_name,
+  report,
+  show_errors,
+  show_uses,
+  with_label,
+}
+import Hir.{EBinary, EBlock, ECall, EPath, EWith, ResDef, Span, WithItem}
+import Infer
+import Infer.{
+  Closed,
+  Coerce,
+  HandlerOp,
+  Infer,
+  LayerArg,
+  LocalFnBody,
+  MemberInit,
+  Origin,
+  Release,
+  may_hold,
+  resolve,
+  resolve_row,
+}
+import Rows.{is_group}
+import Ty.{
+  CapElem,
+  CapId,
+  Caps,
+  EMPTY_ROW,
+  ItemCap,
+  NamedCap,
+  OPENED_IN_INIT,
+  QuantCap,
+  RBound,
+  RCap,
+  ROf,
+  RTag,
+  RVar,
+  RigidCap,
+  Row,
+  RowElem,
+  SelfCap,
+  SkolemCap,
+  Tag,
+  Ty,
+  TyCap,
+  TyFn,
+  TySet,
+  caps_of,
+  child_types,
+  tags,
+  var_row,
+}
+
+## Where a constraint is reported.
+pub fn origin_span(x: Facts, origin: Origin) -> Option[Span] {
+  of_def = |def: Int| def_of(x, def).span
+  of_body = |def: Int| {
+    fn_parts(x, def).and_then(|p| p.body) match {
+      Some(b) -> Some(expr_of(x, b).span)
+      None    -> of_def(def)
+    }
+  }
+  origin match {
+    Coerce(span, _, _)  -> span
+    Infer.Body(def)     -> of_body(def)
+    Closed(def)         -> of_body(def)
+    LocalFnBody(local)  -> Some(local_of(x, local).span)
+    LayerArg(_, _, arg) -> Some(expr_of(x, arg).span)
+    HandlerOp(h, _)     -> of_def(h)
+    Release(h)          -> of_def(h)
+    MemberInit(h)       -> of_def(h)
+    Infer.HandlerPart   -> None
+    Infer.Lambda        -> None
+    Infer.Instance      -> None
+  }
+}
+
+## The place from the first item of a `with` to the last.
+fn items_span(listed: List[WithItem]) -> Option[Span] {
+  (listed.head(), listed.last()) match {
+    (Some(a), Some(b)) -> Some(Span(end: b.span.end, ..a.span))
+    _                  -> None
+  }
+}
+
+fn with_items(g: Env, site: Int) -> List[WithItem] {
+  expr_of(g.x, site).kind match {
+    EWith(listed, _) -> listed
+    _                -> []
+  }
+}
+
+## Reports that the capability `c` leaves what made it, once per capability: the first place found is
+## where it leaves.
+pub fn push_leak(g: Env, c: CapElem, span: Option[Span]) -> ()
+  uses { State[Body], State[Findings] } {
+  the_with = "leaves the `with` that made it"
+  ends = "made here; it ends with this `with`"
+  (from, made_at, made) = c.id match {
+    ItemCap(site, i) -> {
+      listed = with_items(g, site)
+      # A handler member that an init opened through the handlers of the `with`: all the items.
+      at = if i == OPENED_IN_INIT {
+        items_span(listed)
+      } else {
+        listed.get(i).map(|item| item.span)
+      }
+      (the_with, at, ends)
+    }
+    NamedCap(provider, _) -> with_items(g, provider) match {
+      [first, ..] -> (the_with, Some(first.span), ends)
+      []          -> received(g, provider)
+    }
+    RigidCap(binder, _) -> received(g, binder)
+    SelfCap(h) -> ("leaves the handler `#{name_of(g.x, h)}`", None, "")
+    _ -> (
+      "leaves the function that received it: a function of a quantified type cannot return what it receives",
+      None,
+      "",
+    )
+  }
+  key = (c.name, made_at)
+  if !rows().leaks.any(|k| k == key) {
+    upd_rows(|r| Rows(leaks: [key, ..r.leaks], ..r))
+    d = problem(span, "E4405", "capability `#{c.name}` #{from}")
+    report(made_at.map(|at| with_label(d, at, made)).or(d))
+  }
+}
+
+## A capability made for the closure `lambda` by the function that it is passed to (`List.map`).
+fn received(g: Env, lambda: Int) -> (String, Option[Span], String) uses { State[Body] } {
+  at = Some(span_of(g, lambda))
+  receiving_callee(g, lambda) match {
+    Some(f) -> ("leaves the `#{f}` that made it", at, "made for this function by `#{f}`")
+    None    -> ("leaves the function that received it", at, "received by this function")
+  }
+}
+
+fn receiving_callee(g: Env, lambda: Int) -> Option[String] uses { State[Body] } {
+  x = g.x
+  begin: Option[String] = None
+  typed().calls.fold(begin, |found, call, args| {
+    if found.is_some() || !args.any(|a| a == Some(lambda)) {
+      found
+    } else {
+      callee = expr_of(x, call).kind match {
+        ECall(callee, _) -> Some(callee)
+        EBinary(_, _, rhs) -> expr_of(x, rhs).kind match {
+          ECall(callee, _) -> Some(callee)
+          _                -> Some(rhs)
+        }
+        _                -> None
+      }
+      callee.map(|e| expr_of(x, e).kind) match {
+        Some(EPath(ResDef(def))) -> Some(qualified_name(x, def))
+        _                        -> None
+      }
+    }
+  })
+}
+
+## Where the capability `id` first entered the set variable `v`.
+fn entered_at(v: Int, id: CapId) -> Option[Span] uses { State[Body] } {
+  rows().entered.get(v).or([]).find(|(c, _)| c == id).and_then(|(_, span)| span)
+}
+
+## Reports the leaks. Call once the sets are solved: a set variable made outside the scope of a
+## capability in its solution, a capability that a binding put into a type variable made outside its scope,
+## and the value of the body of a `with` that has a capability of that `with`.
+pub fn check_leaks(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  check_task_items(g)
+  later().withs.reverse().each(|w| check_with_value(g, w.expr, w.body))
+  Infer.take_escapes().each(|(c, span)| push_leak(g, c, span))
+  Infer.row_solution() match {
+    # A leak is reported where it is found first: with a place if one of its variables has one.
+    Some(solution) -> [True, False].each(|placed| {
+      solution.each(|v, row| check_solution(g, v, row, placed))
+    })
+    None -> ()
+  }
+}
+
+fn check_solution(g: Env, v: Int, row: Row, placed: Bool) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  # The sets that an error tag records count too.
+  in_tags = tags(row).flat_map(|t| t.args).flat_map(|a| {
+    a match {
+      TySet(Caps, r) -> caps_of(resolve_row(r))
+      _              -> []
+    }
+  })
+  found = caps_of(row).append(in_tags)
+  if !found.is_empty() {
+    is_effect = Infer.is_effect_var(v)
+    own = items().set_vars.get(v)
+    found.each(|c| {
+      allowed = c.id match {
+        NamedCap(_, _)      -> is_effect
+        # The set type argument of a built-in handler at an item may have the capabilities of the items
+        # before it (`[task.group]`).
+        ItemCap(site, item) -> own.map(|(w, i)| w == site && item < i).or(False)
+        _                   -> False
+      }
+      if !allowed && !may_hold(v, c) {
+        span = entered_at(v, c.id) match {
+          None -> Infer.row_var_span(v)
+          at   -> at
+        }
+        if span.is_some() == placed { push_leak(g, c, span) }
+      }
+    })
+  }
+}
+
+## The R of the tasks of a group or a background is provided outside its `with`, and by the items before
+## it: its own capability, that of an item after it, one of a `with` inside its body and the name of the
+## effect that it provides leave through the set type argument of the item. Reported at the item, before
+## the same leak is found where the R of the `with` flows.
+fn check_task_items(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  # The inner `with`s first, where the capability of an outer item is entered.
+  items().set_vars.to_list().reverse().each(|(v, (site, i))| {
+    span = with_items(g, site).get(i).map(|item| item.span)
+    row = resolve_row(var_row(v))
+    caps_of(row).each(|c| {
+      (is_own, allowed) = c.id match {
+        ItemCap(w, item) -> (w == site && item == i, w == site && item < i)
+        _                -> (False, False)
+      }
+      if !allowed && !may_hold(v, c) {
+        entered = if is_own { entered_at(v, c.id) } else { None }
+        push_leak(g, c, if entered.is_some() { entered } else { span })
+      }
+    })
+    provided = entries_of(g, site).find(|e| e.origin == i && e.named).map(|e| e.eff.def)
+    tags(row).find(|t| Some(t.def) == provided && is_group(g, t.def)) match {
+      Some(t) -> {
+        push_leak(g, CapElem(ItemCap(site, i), name_of(g.x, t.def), t), span)
+        upd_rows(|r| Rows(leaked: [v, ..r.leaked], ..r))
+      }
+      None -> ()
+    }
+  })
+}
+
+## The value of the body of a `with` cannot have a capability that the `with` made, nor the name of an
+## effect that it provides by name, in its type; neither can the E (the capabilities that an error
+## records) or the R of the `with`.
+fn check_with_value(g: Env, site: Int, body: Int) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  value = held(resolve(type_of(body)))
+  r = rows()
+  in_tags = |row: Row| tags(row).flat_map(|t| t.args).flat_map(held)
+  fails = resolve_row(r.fails.get(site).or(EMPTY_ROW))
+  uses_ = resolve_row(r.uses_.get(site).or(EMPTY_ROW))
+  found = value.append(in_tags(fails)).append(in_tags(uses_)).append(caps_of(uses_).map(RCap))
+  if !found.is_empty() {
+    provided = entries_of(g, site).filter(|e| e.named).map(|e| e.eff.def)
+    span = Some(tail_span(g, body))
+    found.each(|e| {
+      e match {
+        RCap(c) -> {
+          is_own = c.id match {
+            ItemCap(w, _)         -> w == site
+            NamedCap(provider, _) -> provider == site
+            _                     -> False
+          }
+          if is_own { push_leak(g, c, span) }
+        }
+        RTag(t) where provided.any(|d| d == t.def) -> push_leak(
+          g,
+          CapElem(NamedCap(site, t.def), name_of(g.x, t.def), t),
+          span,
+        )
+        _ -> ()
+      }
+    })
+  }
+}
+
+## The elements of the capability sets in `ty`, and the capabilities in the R of its function types.
+fn held(ty: Ty) -> List[RowElem] {
+  own = ty match {
+    TyCap(_, caps)    -> caps.elems
+    TySet(Caps, caps) -> caps.elems
+    TyFn(f)           -> caps_of(f.uses).map(RCap)
+    _                 -> []
+  }
+  own.append(child_types(ty).flat_map(held))
+}
+
+## The last expression of a body: where its value comes from.
+fn tail_span(g: Env, body: Int) -> Span {
+  e = expr_of(g.x, body)
+  e.kind match {
+    EBlock(block) -> block.tail.map(|t| tail_span(g, t)).or(e.span)
+    _             -> e.span
+  }
+}
+
+## Reports the set variables whose solutions contain themselves (E3002). A set that contains itself only
+## through a capability has been reported as a leak, which is the cause.
+pub fn check_infinite_sets(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  Infer.row_solution().map(|s| s.keys()).or([]).each(|v| {
+    _ = resolve_row(var_row(v))
+  })
+  leaked = rows().leaked
+  begin: List[Option[Span]] = []
+  _ = Infer.take_cyclic_rows().filter(|v| !leaked.any(|l| l == v)).sort().fold(begin, |seen, v| {
+    set = resolve_row(var_row(v))
+    # The variables of one cycle are made at the same expressions: one report each.
+    span = Infer.row_var_span(v)
+    if !occurs(set, v) || seen.any(|s| s == span) {
+      seen
+    } else {
+      shown = if Infer.is_effect_var(v) {
+        show_uses(g.x, [], set)
+      } else {
+        show_errors(g.x, [], set)
+      }
+      report(problem(span, "E3002", "infinite type: `?e#{v}` occurs in `#{shown}`"))
+      [span, ..seen]
+    }
+  })
+  _ = Infer.take_cyclic_rows()
+}
+
+## Whether the set variable `v` occurs in `row` other than inside a capability.
+fn occurs(row: Row, v: Int) -> Bool {
+  row.elems.any(|e| {
+    e match {
+      RVar(w)   -> w == v
+      ROf(ty)   -> occurs_in(ty, v)
+      RTag(t)   -> t.args.any(|a| occurs_in(a, v))
+      RCap(_)   -> False
+      RBound(_) -> False
+    }
+  })
+}
+
+fn occurs_in(ty: Ty, v: Int) -> Bool {
+  ty match {
+    TyCap(_, _) -> False
+    TyFn(f) -> (
+      f.params.any(|p| occurs_in(p, v))
+        || occurs_in(f.ret, v)
+        || occurs(f.fails, v)
+        || occurs(f.uses, v)
+    )
+    TySet(_, row) -> occurs(row, v)
+    _ -> child_types(ty).any(|t| occurs_in(t, v))
+  }
+}

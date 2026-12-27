@@ -1,5 +1,7 @@
 ## The kinds of tokens. Trivia (whitespace, newlines and comments) is kept, so the tokens of a
 ## source concatenate back to the source.
+import Std.Array.{Array}
+
 pub enum Kind {
   # Trivia
   Whitespace
@@ -44,11 +46,18 @@ pub enum Kind {
   IfKw
   ElseKw
   MatchKw
+  WhereKw
   FailKw
   EscapeKw
   UseKw
   WithKw
   AssertKw
+  LoopKw
+  ForKw
+  BreakKw
+  ## `ensure` and `instead`, only with the experimental feature `ensure`. Without it, names.
+  EnsureKw
+  InsteadKw
   SelfKw
   SelfTypeKw
   AsKw
@@ -76,10 +85,12 @@ pub enum Kind {
   Slash
   Percent
   Bang
+  Question
   Eq2
   Neq
   Lt
   LtEq
+  LeftArrow
   Gt
   GtEq
   Amp2
@@ -104,9 +115,49 @@ pub fn is_trivia(kind: Kind) -> Bool {
   }
 }
 
-## A token over the code points `start` (inclusive) to `end` (exclusive) of the source.
+## A token over the bytes `start` (inclusive) to `end` (exclusive) of the source.
 pub type Token(kind: Kind, start: Int, end: Int)
   derive Eq, Show
+
+## The tokens of a source, trivia included. They cover it without gaps, so a token ends where the
+## next one starts; `starts` has one more element, the size of the source.
+pub type Tokens(kinds: Array[Kind], starts: Array[Int])
+
+pub fn count(tokens: Tokens) -> Int {
+  tokens.kinds.size()
+}
+
+## The kind of the token at `i`, Eof past the end.
+pub fn kind_at(tokens: Tokens, i: Int) -> Kind {
+  tokens.kinds.get(i) match {
+    Some(kind) -> kind
+    None       -> Eof
+  }
+}
+
+## Where the token at `i` starts. At the number of tokens, the size of the source.
+pub fn start_at(tokens: Tokens, i: Int) -> Int {
+  tokens.starts.get(i) match {
+    Some(start) -> start
+    None        -> 0
+  }
+}
+
+pub fn token_at(tokens: Tokens, i: Int) -> Token {
+  Token(kind_at(tokens, i), start_at(tokens, i), start_at(tokens, i + 1))
+}
+
+## The index of the token that starts at `start`, by binary search.
+pub fn index_at(tokens: Tokens, start: Int) -> Int {
+  loop search(low: 0, high: count(tokens)) {
+    if high - low <= 1 {
+      low
+    } else {
+      mid = (low + high) / 2
+      if start_at(tokens, mid) <= start { search(mid, high) } else { search(low, mid) }
+    }
+  }
+}
 
 ## The name of a kind in diagnostics: punctuation and reserved words in backquotes as written, the
 ## name of the class otherwise.
@@ -145,11 +196,17 @@ pub fn describe(kind: Kind) -> String {
     IfKw        -> "`if`"
     ElseKw      -> "`else`"
     MatchKw     -> "`match`"
+    WhereKw     -> "`where`"
     FailKw      -> "`fail`"
     EscapeKw    -> "`escape`"
     UseKw       -> "`use`"
     WithKw      -> "`with`"
     AssertKw    -> "`assert`"
+    LoopKw      -> "`loop`"
+    ForKw       -> "`for`"
+    BreakKw     -> "`break`"
+    EnsureKw    -> "`ensure`"
+    InsteadKw   -> "`instead`"
     SelfKw      -> "`self`"
     SelfTypeKw  -> "`Self`"
     AsKw        -> "`as`"
@@ -174,10 +231,12 @@ pub fn describe(kind: Kind) -> String {
     Slash       -> "`/`"
     Percent     -> "`%`"
     Bang        -> "`!`"
+    Question    -> "`?`"
     Eq2         -> "`==`"
     Neq         -> "`!=`"
     Lt          -> "`<`"
     LtEq        -> "`<=`"
+    LeftArrow   -> "`<-`"
     Gt          -> "`>`"
     GtEq        -> "`>=`"
     Amp2        -> "`&&`"

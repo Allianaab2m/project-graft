@@ -1,0 +1,340 @@
+## Checks of the whole program around the inference of the bodies. Follow `host_use.rs`,
+## `waiting_handlers.rs`, `entry_main.rs`, `unused_type_params.rs` and `public_absence.rs` of the reference
+## type checker.
+import IntMap
+import IntMap.{IntMap}
+import Std.Map.{Map}
+import Std.State.{State}
+import Body.{host_effect_used}
+import BodyState.{NonSuspending, WaitingPart}
+import Facts.{
+  Facts,
+  Findings,
+  con_def,
+  core_def,
+  def_of,
+  expr_of,
+  is_provided_by_host,
+  item_of,
+  name_of,
+  problem,
+  report,
+  res_def,
+  show,
+  show_errors,
+  type_ref,
+  warning,
+  with_help,
+  with_note,
+}
+import Hir.{
+  EWith,
+  EffectRef,
+  ErrorSet,
+  IFn,
+  IHandler,
+  IMember,
+  IOp,
+  ITraitFn,
+  OPTION_ERROR_OPERATORS,
+  SourceModule,
+  Span,
+  TCap,
+}
+import Layer.{FromHandler, WithInfo}
+import Signature.{Signatures, provides, sig_of}
+import Table
+import Ty.{
+  PUnit,
+  RBound,
+  RTag,
+  Row,
+  Tag,
+  Ty,
+  TyBound,
+  TyError,
+  TyFn,
+  TyNamed,
+  TyNever,
+  TyPrim,
+  TySet,
+  TyVar,
+  child_types,
+  tags,
+}
+import Tylower.{OPERATORS_NOTE}
+
+## `use` of an effect that only the host provides (E4402), in every type written and every effect alias.
+## `use E` written as an expression is reported where its type is inferred.
+pub fn check_host_use(x: Facts) -> () uses { State[Findings] } {
+  check_one = |e: EffectRef| res_def(e.res) match {
+    Some(def) where is_provided_by_host(x, def) -> report(host_effect_used(x, def, e.span))
+    _                                           -> ()
+  }
+  x.program.types.each(|_, ty| {
+    ty.kind match {
+      TCap(effects) -> effects.each(check_one)
+      _             -> ()
+    }
+  })
+  x.program.effect_aliases.each(check_one)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Handlers that wait in their init or release
+
+## The parts of handlers that may suspend, by the handler and whether the part is its release. E4303 for a
+## `with` in a body that must not suspend, whose handler has one. Called once every body is inferred, since a
+## handler may be opened before its group is.
+pub fn check_waiting(
+  x: Facts,
+  sigs: Signatures,
+  withs: IntMap[WithInfo],
+  parts: List[WaitingPart],
+  bodies: List[NonSuspending],
+) -> Map[(Int, Bool), Bool] uses { State[Findings] } {
+  waiting = closure(withs, parts, first_waiting(x, sigs, parts))
+  bodies.each(|b| {
+    b.withs.each(|site| {
+      expr_of(x, site).kind match {
+        EWith(listed, _) -> waiting_items(withs, waiting, site).each(|(item, owner, is_release)| {
+          listed.get(item) match {
+            Some(it) -> report((b.report)(it.span, name_of(x, owner), is_release))
+            None     -> ()
+          }
+        })
+        _ -> ()
+      }
+    })
+  })
+  waiting
+}
+
+## The parts that contain a call that may suspend. Leaving a group or a background waits for its tasks; the
+## runtime implements these handlers, so they have no part.
+fn first_waiting(x: Facts, sigs: Signatures, parts: List[WaitingPart]) -> Map[(Int, Bool), Bool] {
+  tasks = ["Tasks", "Spawn"].filter_map(|n| core_def(x, ["Std", "Task"], n))
+  own: Map[(Int, Bool), Bool] = parts.filter(|p| p.waits).fold(
+    Map.empty(),
+    |m, p| m.insert((p.owner, p.is_release), True),
+  )
+  x.program.items.fold(own, |m, def, item| {
+    item match {
+      IHandler(h) where h.is_intrinsic
+        && provides(sigs, def).any(|t| tasks.any(|d| d == t.def)) -> m.insert((def, True), True)
+      _ -> m
+    }
+  })
+}
+
+fn closure(
+  withs: IntMap[WithInfo],
+  parts: List[WaitingPart],
+  waiting: Map[(Int, Bool), Bool],
+) -> Map[(Int, Bool), Bool] {
+  (more, others) = parts.partition(
+    |p| p.withs.any(|w| !waiting_items(withs, waiting, w).is_empty()),
+  )
+  next = more.fold(waiting, |m, p| m.insert((p.owner, p.is_release), True))
+  if next.size() == waiting.size() { waiting } else { closure(withs, others, next) }
+}
+
+## The items of the `with` expression `site` that open a handler with a waiting part, one part per item: the
+## item, the handler and whether the part is the release.
+fn waiting_items(
+  withs: IntMap[WithInfo],
+  waiting: Map[(Int, Bool), Bool],
+  site: Int,
+) -> List[(Int, Int, Bool)] {
+  none: List[(Int, Int, Bool)] = []
+  binds = withs.get(site).map(|w| w.binds).or([])
+  binds.fold(none, |out, b| {
+    b.source match {
+      FromHandler(def) where !out.any(|(item, _, _)| item == b.origin) -> {
+        [False, True].find(|r| waiting.contains((def, r))) match {
+          Some(is_release) -> [(b.origin, def, is_release), ..out]
+          None             -> out
+        }
+      }
+      _ -> out
+    }
+  }).sort_by(|(a, _, _), (b, _, _)| Ord.compare(a, b))
+}
+
+# ---------------------------------------------------------------------------------------------
+# The entry's main
+
+## Whether `ty` is `ExitCode` of the bundled `Std.Process`.
+pub fn is_exit_code(x: Facts, ty: Ty) -> Bool {
+  ty match {
+    TyNamed(con, []) -> {
+      def = con_def(x, con)
+      in_process = def_of(x, def).module match {
+        SourceModule(m) -> x.program.modules.get(m).map(|i| i.name == ["Std", "Process"]).or(False)
+        _               -> False
+      }
+      in_process && name_of(x, def) == "ExitCode"
+    }
+    _ -> False
+  }
+}
+
+## W3001 for the entry's `main` when it returns a type other than `()`, `ExitCode` and Never: the value is
+## discarded.
+pub fn check_main(x: Facts, sigs: Signatures, main: Option[Int]) -> () uses { State[Findings] } {
+  main match {
+    None -> ()
+    Some(def) -> sig_of(sigs, def).map(|s| s.scheme.ty) match {
+      Some(TyFn(f)) -> {
+        is_fine = f.ret match {
+          TyPrim(PUnit) -> True
+          TyNever       -> True
+          TyError       -> True
+          # A type parameter of main, whose body only panics, has no value.
+          TyBound(_)    -> True
+          TyVar(_)      -> True
+          ty            -> is_exit_code(x, ty)
+        }
+        if !is_fine {
+          annotation = item_of(x, def) match {
+            Some(IFn(item)) -> item.sig.ret.and_then(|t| type_ref(x, t).span)
+            _               -> None
+          }
+          place = if annotation.is_some() { annotation } else { def_of(x, def).span }
+          report(
+            with_help(
+              warning(
+                place,
+                "W3001",
+                "the value of type `#{show(x, [], f.ret)}` returned by `main` is discarded",
+              ),
+              "return `()`, or return an `ExitCode` to choose the exit code",
+            ),
+          )
+        }
+      }
+      _ -> ()
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Type parameters that a call cannot determine
+
+## W3002: a type parameter of a fn that does not appear in its type. A fn whose type has a part that could not
+## be read is skipped: the type parameter may be in it.
+pub fn check_unused_type_params(x: Facts, sigs: Signatures) -> () uses { State[Findings] } {
+  x.program.items.each(|def, item| {
+    # The type parameters of a trait function come after `Self`.
+    found = item match {
+      IFn(f)      -> Some((f, 0))
+      ITraitFn(f) -> Some((f, 1))
+      _           -> None
+    }
+    (found, sig_of(sigs, def)) match {
+      (Some((f, offset)), Some(sig)) where !f.sig.type_params.is_empty() -> {
+        begin: Seen = Seen(IntMap.empty(), False)
+        seen = visit(begin, sig.scheme.ty)
+        if !seen.broken {
+          f.sig.type_params.enumerate().each(|(i, tp)| {
+            if !seen.params.contains(i + offset) {
+              name = name_of(x, tp.def)
+              report(
+                with_help(
+                  warning(
+                    def_of(x, tp.def).span,
+                    "W3002",
+                    "type parameter `#{name}` of `#{name_of(x, def)}` does not appear in its signature",
+                  ),
+                  "a call cannot determine `#{name}`; remove it, or use it in a parameter, the return type, `fails` or `uses`",
+                ),
+              )
+            }
+          })
+        }
+      }
+      _ -> ()
+    }
+  })
+}
+
+type Seen(params: IntMap[Bool], broken: Bool)
+
+fn visit(seen: Seen, ty: Ty) -> Seen {
+  in_row = |s: Seen, row: Row| row.elems.fold(s, |acc, e| {
+    e match {
+      RBound(i) -> Seen(params: acc.params.insert(i, True), ..acc)
+      _         -> acc
+    }
+  })
+  own = ty match {
+    TyBound(i)    -> Seen(params: seen.params.insert(i, True), ..seen)
+    TyError       -> Seen(broken: True, ..seen)
+    TyFn(f)       -> in_row(in_row(seen, f.fails), f.uses)
+    TySet(_, row) -> in_row(seen, row)
+    _             -> seen
+  }
+  child_types(ty).fold(own, visit)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Option.Missing in public signatures
+
+## W3203 (Experimental `option-error-operators`): `Option.Missing` in the E of a public declaration. A postfix
+## `?` cannot tell one that its own `!` raised from one that a called function let through.
+pub fn check_public_absence(x: Facts, sigs: Signatures) -> () uses { State[Findings] } {
+  # Only modules with the feature.
+  modules = x.program.modules.to_list().filter(
+    |(_, m)| !m.is_core && m.features.any(|f| f == OPTION_ERROR_OPERATORS),
+  ).map(|(id, _)| SourceModule(id))
+  x.missing match {
+    Some(missing) where !modules.is_empty() -> x.program.items.each(|def, item| {
+      data = def_of(x, def)
+      if modules.any(|m| m == data.module) {
+        parent_pub = data.parent.map(|p| def_of(x, p).is_pub).or(False)
+        item match {
+          IFn(f) where data.is_pub -> f.sig.fails match {
+            Some(_) -> warn_written(x, missing, def, f.sig.fails)
+            None -> sig_of(sigs, def).map(|s| s.scheme.ty) match {
+              Some(TyFn(t)) where tags(t.fails).any(|tag| tag.def == missing) -> warn_absence(
+                x,
+                missing,
+                def,
+                data.span,
+              )
+              _ -> ()
+            }
+          }
+          ITraitFn(f) where parent_pub -> warn_written(x, missing, def, f.sig.fails)
+          IOp(o) where parent_pub      -> warn_written(x, missing, def, o.sig.fails)
+          IMember(m) where parent_pub  -> warn_written(x, missing, def, m.sig.fails)
+          _                            -> ()
+        }
+      }
+    })
+    _ -> ()
+  }
+}
+
+fn warn_written(x: Facts, missing: Int, def: Int, fails: Option[ErrorSet]) -> ()
+  uses { State[Findings] } {
+  fails.map(|set| set.items).or([]).each(|(res, span)| {
+    if res_def(res) == Some(missing) { warn_absence(x, missing, def, Some(span)) }
+  })
+}
+
+fn warn_absence(x: Facts, missing: Int, def: Int, span: Option[Span]) -> ()
+  uses { State[Findings] } {
+  name = show_errors(x, [], Row([RTag(Tag(missing, []))]))
+  found = warning(
+    span,
+    "W3203",
+    "error `#{name}` is in the public signature of `#{name_of(x, def)}`",
+  )
+  report(
+    with_help(
+      with_note(found, OPERATORS_NOTE),
+      "return `Option`, or turn it into a named error with `escape`",
+    ),
+  )
+}

@@ -23,7 +23,7 @@ pub enum Doc {
   Nesting(f: fn(Int) -> Doc)
 }
 
-pub fn nil() -> Doc {
+pub fn empty() -> Doc {
   Nil
 }
 
@@ -109,45 +109,45 @@ pub fn render(doc: Doc, width: Int) -> String {
   String.concat(out.pieces.reverse())
 }
 
+## The commands are laid out in one tail-recursive function: two that call each other would grow
+## the stack on the JS target.
 fn best(cmds: List[Cmd], width: Int, out: Out) -> Out {
   cmds match {
-    []            -> out
-    [cmd, ..rest] -> step(cmd.indent, cmd.mode, cmd.doc, rest, width, out)
-  }
-}
-
-fn step(indent: Int, mode: Mode, doc: Doc, rest: List[Cmd], width: Int, out: Out) -> Out {
-  doc match {
-    Nil                 -> best(rest, width, out)
-    Append(left, right) -> step(indent, mode, left, [Cmd(indent, mode, right), ..rest], width, out)
-    FlatAlt(broken, flat) -> {
-      next = if mode == Break { broken } else { flat }
-      step(indent, mode, next, rest, width, out)
-    }
-    Group(inner) -> {
-      flat = mode == Break && fits([inner], rest, out.pos, indent, width, Flat)
-      step(indent, if flat { Flat } else { mode }, inner, rest, width, out)
-    }
-    Nest(offset, inner) -> {
-      step(Int.max(indent + offset, 0), mode, inner, rest, width, out)
-    }
-    # The next document may have a different indentation, so the newline takes it.
-    Hardline -> rest match {
-      [next, ..after] -> {
-        written = Out(next.indent, [spaces(next.indent), "\n", ..out.pieces])
-        step(next.indent, next.mode, next.doc, after, width, written)
+    [] -> out
+    [Cmd(indent:, mode:, doc:), ..rest] -> doc match {
+      Nil        -> best(rest, width, out)
+      Append(left, right) -> {
+        best([Cmd(indent, mode, left), Cmd(indent, mode, right), ..rest], width, out)
       }
-      [] -> Out(indent, [spaces(indent), "\n", ..out.pieces])
+      FlatAlt(broken, flat) -> {
+        next = if mode == Break { broken } else { flat }
+        best([Cmd(indent, mode, next), ..rest], width, out)
+      }
+      Group(inner) -> {
+        flat = mode == Break && fits([inner], rest, out.pos, indent, width, Flat)
+        best([Cmd(indent, if flat { Flat } else { mode }, inner), ..rest], width, out)
+      }
+      Nest(offset, inner) -> {
+        best([Cmd(Int.max(indent + offset, 0), mode, inner), ..rest], width, out)
+      }
+      # The next document may have a different indentation, so the newline takes it.
+      Hardline -> {
+        next = rest match {
+          [cmd, ..] -> cmd.indent
+          []        -> indent
+        }
+        best(rest, width, Out(next, [spaces(next), "\n", ..out.pieces]))
+      }
+      Text(s, w) -> best(rest, width, Out(out.pos + w, [s, ..out.pieces]))
+      Column(f)  -> best([Cmd(indent, mode, f(out.pos)), ..rest], width, out)
+      Nesting(f) -> best([Cmd(indent, mode, f(indent)), ..rest], width, out)
     }
-    Text(s, w)          -> best(rest, width, Out(out.pos + w, [s, ..out.pieces]))
-    Column(f)           -> step(indent, mode, f(out.pos), rest, width, out)
-    Nesting(f)          -> step(indent, mode, f(indent), rest, width, out)
   }
 }
 
 ## `n` spaces.
 pub fn spaces(n: Int) -> String {
-  String.concat(List.map(List.range(0, n), |_| " "))
+  String.concat(List.range(0, n).map(|_| " "))
 }
 
 ## Whether the documents in `docs` (flat) and then those in `rest` (as they are) fit on the line

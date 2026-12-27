@@ -1,0 +1,196 @@
+## Handler members (`[effect.decl]`, `[effect.handler]`, `[dyn.with]`). Follows `lower/member.rs` of
+## emela-core.
+##
+## A handler member `M` of an effect is one more operation of its handlers. Calling it runs the init of the
+## inner handler that implements it, and gives the pair of the handler value and a function that releases it.
+##
+## An init that opens members takes a cell that holds a function releasing what it opened so far, newest
+## first. The release of the handler runs that function after its own; if the init does not end with a value, the
+## init runs it. A member opened through the handlers of a `with` inside the init goes into a cell of that
+## `with` instead.
+import Std.State.{State}
+import Check.Facts.{def_of, name_of}
+import Check.Layer.{CapProvider, EffectProvider, MemberProvider}
+import Check.Signature.{base_of}
+import Check.Ty.{Tag, TyCap}
+import Cx.{
+  Build,
+  Cx,
+  Frame,
+  Init,
+  Made,
+  Opened,
+  Release,
+  Value,
+  call_made,
+  effect_key,
+  ev_arg,
+  expr_ty,
+  frame,
+  fresh,
+  handler_item,
+  instance,
+  is_stateful,
+  lookup_effect,
+  member_suspends,
+}
+import Ir.{
+  Expr,
+  MayWait,
+  NoWait,
+  UNIT,
+  XCall,
+  XElement,
+  XFinally,
+  XIf,
+  XLambda,
+  XLet,
+  XRuntime,
+  XTuple,
+  XVar,
+  lets,
+  truth,
+}
+import Mono.{Type}
+import Walk.{holds}
+
+fn wait(suspends: Bool) -> Ir.Wait {
+  if suspends { MayWait } else { NoWait }
+}
+
+## For a handler whose init opens handler members, whether any of them may suspend; None if it opens none.
+pub fn init_opens(c: Cx, handler_def: Int) -> Option[Bool] {
+  opens = c.types.typed.opens
+  if opens.is_empty() {
+    None
+  } else {
+    handler_item(c, handler_def).init.and_then(|init| {
+      if holds(c.x, init, |e| opens.contains(e)) {
+        Some(holds(c.x, init, |e| opens.get(e).map(|m| member_suspends(c, m)).or(False)))
+      } else {
+        None
+      }
+    })
+  }
+}
+
+## A new cell for what is opened, which releases nothing yet.
+pub fn new_cell() -> Expr {
+  XRuntime("$cellNew", [XLambda([], UNIT, False)])
+}
+
+## Releases what was opened, newest first.
+pub fn release_opened(o: Opened) -> Expr {
+  XCall(XRuntime("$cellGet", [XVar(o.cell)]), [], False, wait(o.suspends))
+}
+
+## `body`, the release of the handler `name`, then the release of what its init opened.
+pub fn then_release_opened(body: Expr, o: Opened, name: String) -> Expr {
+  XFinally(body, release_opened(o), name)
+}
+
+## The body of an init that opens handler members: what it opened is released if it does not end with a value.
+pub fn guard_init(body: Expr, o: Opened, name: String) -> Expr uses { State[Build] } {
+  (done, value) = (fresh("done"), fresh("init"))
+  release = XIf(XRuntime("$cellGet", [XVar(done)]), UNIT, release_opened(o))
+  mark = XRuntime("$cellSet", [XVar(done), truth(True)])
+  run = XLet(value, body, XLet(fresh("_"), mark, XVar(value)))
+  XLet(done, XRuntime("$cellNew", [truth(False)]), XFinally(run, release, name))
+}
+
+## Opens the inner handler `inner` of the handler being lowered: the pair of its handler value and the function
+## that releases it. Its functions take the table of the outer handler and are copied for the same types.
+pub fn open_inner(c: Cx, inner: Int, args: List[Expr]) -> Expr uses { State[Build], State[Frame] } {
+  item = handler_item(c, inner)
+  tys = frame().scope.args
+  ev = ev_arg()
+  value = instance(c, inner, tys, Value)
+  if !is_stateful(item) {
+    XTuple([call_made(value, [], ev), XLambda([], UNIT, False)])
+  } else {
+    state = fresh("self")
+    opened = init_opens(c, inner).map(|s| Opened(fresh("opened"), s))
+    given = opened.map(|o| args.append([XVar(o.cell)])).or(args)
+    init = call_made(instance(c, inner, tys, Init), given, ev)
+    own = if item.release.is_some() {
+      release = instance(c, inner, tys, Release)
+      XLet(fresh("_"), call_made(release, [XVar(state)], ev), UNIT)
+    } else {
+      UNIT
+    }
+    body = opened.map(|o| then_release_opened(own, o, name_of(c.x, inner))).or(own)
+    pair = XTuple([call_made(value, [XVar(state)], ev), XLambda([], body, Ir.waits(body))])
+    run = XLet(state, init, pair)
+    opened.map(|o| XLet(o.cell, new_cell(), run)).or(run)
+  }
+}
+
+## The handler that opens the handler member `member`. `earlier` are those bound before in the same `with`,
+## by key; `receiver` is the capability given as a parameter of a layer.
+pub fn provider(
+  c: Cx,
+  member: Int,
+  by: MemberProvider,
+  earlier: List[(String, String)],
+  receiver: Option[String],
+) -> Option[Expr] uses { State[Build], State[Frame] } {
+  by match {
+    EffectProvider(tag) -> {
+      k = effect_key(c, tag)
+      earlier.find(|(e, _)| e == k) match {
+        Some((_, h)) -> Some(XVar(h))
+        None         -> lookup_effect(c, tag)
+      }
+    }
+    CapProvider(cap) -> expr_ty(c, cap) match {
+      TyCap(tags, _) -> {
+        value = receiver match {
+          Some(l) -> XVar(l)
+          None    -> (c.expr)(c, cap)
+        }
+        table_of(c, value, tags, member).map(|(h, _)| h)
+      }
+      _ -> None
+    }
+  }
+}
+
+## The effect among `tags` that declares the operation or handler member `op`; for a label, its base does.
+pub fn op_tag(c: Cx, tags: List[Tag], op: Int) -> Option[Tag] {
+  def_of(c.x, op).parent.and_then(|owner| {
+    tags.find(|t| t.def == owner || base_of(c.sigs, t).def == owner)
+  })
+}
+
+## The handler of the effect that declares `op`, taken from the capability `value` of the effects `tags`.
+pub fn table_of(c: Cx, value: Expr, tags: List[Tag], op: Int) -> Option[(Expr, Tag)] {
+  op_tag(c, tags, op).map(|tag| {
+    if tags.length() == 1 {
+      (value, tag)
+    } else {
+      (XElement(value, tags.find_index(|t| t == tag).or(0)), tag)
+    }
+  })
+}
+
+## Opening the handler member `member` inside an init, by `call`: keeps the release of what it opens, and
+## gives the handler value.
+pub fn open_in_init(c: Cx, call: Expr, callee: Int, member: Int) -> Expr
+  uses { State[Build], State[Frame] } {
+  r = frame()
+  at_with = c.types.typed.open_withs.get(callee).and_then(|w| r.with_cells.get(w))
+  (if at_with.is_some() { at_with } else { r.opened }) match {
+    None -> call
+    Some(o) -> {
+      (pair, previous) = (fresh("opened"), fresh("previous"))
+      release = XCall(XElement(XVar(pair), 1), [], False, wait(member_suspends(c, member)))
+      before = XCall(XVar(previous), [], False, wait(o.suspends))
+      chained = XFinally(release, before, name_of(c.x, member))
+      set = XRuntime("$cellSet", [XVar(o.cell), XLambda([], chained, o.suspends)])
+      lets(
+        [(pair, call), (previous, XRuntime("$cellGet", [XVar(o.cell)])), (fresh("_"), set)],
+        XElement(XVar(pair), 0),
+      )
+    }
+  }
+}

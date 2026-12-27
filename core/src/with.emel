@@ -1,0 +1,611 @@
+## `with` (`[effect.with]`, `[dyn.with]`): providing handlers, their init and release, and the evidence table
+## of the body. Follows `lower/with.rs` of emela-core.
+##
+## The handlers are made in the order that type checking chose, with layers expanded and overridden handlers
+## left out. What a handler needs comes from the handlers before it in the same `with`, and the rest, with
+## what it needs of its own effects, from the table outside.
+##
+## The arguments of the items come first, in the order they are written. A failure there ends the `with` before
+## any init runs, so nothing is released.
+import Std.Map
+import Std.Map.{Map}
+import Std.State
+import Std.State.{State}
+import Check.Facts.{
+  def_of,
+  expr_of,
+  is_core_module,
+  item_of,
+  local_of,
+  name_of,
+  qualified_name,
+  show_tag,
+}
+import Check.Hir.{EPath, IHandler, ILayer, ResLocal, SourceModule, WithItem, supplier}
+import Check.IntMap
+import Check.IntMap.{IntMap}
+import Check.Layer.{
+  ArgsSource,
+  CapProvider,
+  FromEffect,
+  FromHandler,
+  FromMember,
+  ItemArgs,
+  LayerArgs,
+  MemberProvider,
+  WithBind,
+  handler_tags,
+}
+import Check.Signature.{base_of, sig_of}
+import Check.Ty.{
+  EMPTY_ROW,
+  Tag,
+  TyCap,
+  TyFn,
+  TySet,
+  cap,
+  is_empty_row,
+  map_args,
+  substitute_bound,
+  tags,
+}
+import Cx.{
+  is_state,
+  Build,
+  Cx,
+  Frame,
+  Init,
+  OfLayerArg,
+  Opened,
+  Release,
+  Value,
+  bind_local,
+  build,
+  call_made,
+  callee_sets,
+  effect_key,
+  enqueue,
+  ev_arg,
+  frame,
+  fresh,
+  handler_item,
+  handler_params,
+  handler_takes_ev,
+  here,
+  instance,
+  is_stateful,
+  lookup_effect,
+  member_suspends,
+  row_sets,
+  shown_name,
+  unsupported,
+  upd,
+  upd_frame,
+}
+import Fiber.{OnFailure, call_scheduler, in_scope, run_in_place}
+import Ir
+import Ir.{MayWait, NoWait, UNIT, XCall, XElement, XFinally, XLet, XProvide, XVar, mentions, waits}
+import Member.{init_opens, new_cell, provider, release_opened, then_release_opened}
+import Mono.{NO_SETS, Sets}
+import Ops.{
+  BGenerator,
+  BSpawn,
+  BTasks,
+  builtin_effect,
+  state_handler,
+  builtin_handler,
+  call_op,
+  close_generator,
+  generator_driver,
+}
+
+enum Bind {
+  Let(name: String, value: Ir.Expr)
+  ## A handler whose release runs when the rest ends.
+  Managed(name: String, value: Ir.Expr, release: Ir.Expr, shown: String)
+  ## A group or a background: the rest runs in its scope.
+  Tasks(name: String, ev: Ir.Expr, fails: Bool, background: Option[OnFailure])
+}
+
+## A handler that is bound: the key of its effect, its local, and whether it provides the effect by name.
+type Bound(key: String, name: String, named: Bool)
+
+## What an item of several effects made: the tuple of the handlers, and each of them.
+type Several(source: Option[Int], origin: Int, args: ArgsSource, all: String, parts: List[String])
+
+type Acc(
+  ## Newest first.
+  binds: List[Bind],
+  ## In the order of the providers.
+  bound: List[Bound],
+  several: List[Several],
+  ## The arguments written in the `with` → their locals.
+  written: IntMap[String],
+  ## Places in layers → the locals of the arguments given there.
+  in_layers: Map[String, List[String]],
+)
+
+fn acc() -> Acc uses { State[Acc] } {
+  state <- State[Acc]
+  state.get()
+}
+
+fn add(b: Bind) -> () uses { State[Acc] } {
+  state <- State[Acc]
+  old = state.get()
+  state.set(Acc(binds: [b, ..old.binds], ..old))
+}
+
+fn bind(hint: String, value: Ir.Expr) -> String uses { State[Acc], State[Build] } {
+  name = fresh(hint)
+  add(Let(name, value))
+  name
+}
+
+fn fn_def(b: WithBind) -> Option[Int] {
+  b.source match {
+    FromHandler(h) -> Some(h)
+    _              -> None
+  }
+}
+
+pub fn lower_with(c: Cx, id: Int, items: List[WithItem], body: Int) -> Ir.Expr
+  uses { State[Build], State[Frame] } {
+  c.types.withs.get(id) match {
+    None -> unsupported(items.head().map(|i| i.span), "with without handlers")
+    Some(info) -> {
+      is_builtin = |b: WithBind| {
+        fn_def(b).and_then(|h| item_of(c.x, h)) match {
+          Some(IHandler(h)) -> h.is_intrinsic
+          _                 -> False
+        }
+      }
+      outer = frame()
+      start = Acc([], [], [], IntMap.empty(), Map.empty())
+      (value, done) = State.run(start, || {
+        # What the built-in handlers of this `with` make belongs to it,
+        # except a state, which no task waits for.
+        if info.binds.any(|b| is_builtin(b) && !is_state(c, base_of(c.sigs, b.eff).def)) {
+          begin = call_scheduler(c, "with_begin", [], [])
+          name = fresh("with")
+          add(Managed(name, begin, call_scheduler(c, "with_end", [], [XVar(name)]), "with"))
+        }
+        write_args(c, items.zip(info.initialized))
+        info.binds.each(|b| {
+          if !b.layer_path.is_empty() {
+            given_at(c, id, b.origin, b.layer_path)
+            ()
+          }
+        })
+        info.binds.each(|b| {
+          name = if is_builtin(b) {
+            built_in(c, id, items, b)
+          } else {
+            b.source match {
+              FromHandler(h)            -> bind_handler(c, id, b, h)
+              FromMember(member, by, _) -> opened_member(c, id, b, member, by)
+              FromEffect(tag) -> {
+                k = effect_key(c, tag)
+                found = acc().bound.find(|e| e.named && e.key == k).map(|e| XVar(e.name))
+                value = if found.is_some() { found } else { lookup_effect(c, tag) }
+                bind(
+                  "h",
+                  value match {
+                    Some(h) -> h
+                    None    -> unsupported(items.head().map(|i| i.span), "label without a provider")
+                  },
+                )
+              }
+            }
+          }
+          state <- State[Acc]
+          old = state.get()
+          entry = Bound(effect_key(c, b.eff), name, b.named)
+          state.set(Acc(bound: old.bound.append([entry]), ..old))
+        })
+        name_items(items, info.binds)
+        cell = open_cell(c, id)
+        # The body.
+        ctx = fresh("ev")
+        defaults = info.defaults.map(|(tag, i)| {
+          (effect_key(c, tag), acc().bound.get(i).map(|e| e.name).or(""))
+        })
+        provided = acc().bound.filter(|e| e.named).map(|e| (e.key, e.name)).append(defaults)
+        upd_frame(
+          |r| Frame(
+            ev: Some(ctx),
+            bound: provided.fold(r.bound, |list, e| [e, ..list]),
+            with_cells: cell.map(|o| r.with_cells.insert(id, o)).or(r.with_cells),
+            ..r,
+          ),
+        )
+        value = (c.expr)(c, body)
+        upd_frame(|r| Frame(ev: outer.ev, bound: outer.bound, with_cells: outer.with_cells, ..r))
+        # The table is not made when the body reaches only the handlers of this `with`, which it does
+        # directly.
+        if mentions(value, ctx) {
+          table = XProvide(outer.ev.map(XVar), provided.map(|(k, h)| (k, XVar(h))))
+          XLet(ctx, table, value)
+        } else {
+          value
+        }
+      })
+      shown = std_function(c)
+      all = done.binds.fold(value, |rest, b| {
+        b match {
+          Let(name, v)                     -> XLet(name, v, rest)
+          Managed(name, v, release, owner) -> XLet(name, v, XFinally(rest, release, owner))
+          Tasks(name, ev, fails, background) -> in_scope(
+            c,
+            name,
+            rest,
+            ev,
+            fails,
+            background,
+            shown,
+          )
+        }
+      })
+      # What waits only for the tasks of the `with` itself does not suspend the function.
+      if !row_sets(c, c.types.uses_.get(id)).suspends && waits(all) {
+        run_in_place(c, all, row_sets(c, c.types.fails.get(id)).fails)
+      } else {
+        all
+      }
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Arguments
+
+fn write_args(c: Cx, items: List[(WithItem, Bool)]) -> ()
+  uses { State[Build], State[Frame], State[Acc] } {
+  items.each(|(item, initialized)| {
+    if initialized {
+      supplier(item).args.map(|a| a.args).or([]).each(|arg| {
+        name = bind("arg", (c.expr)(c, arg.value))
+        state <- State[Acc]
+        old = state.get()
+        state.set(Acc(written: old.written.insert(arg.value, name), ..old))
+      })
+    }
+  })
+}
+
+## The locals of the arguments that the item at `path` gets: the layers from an item of the `with` in, each
+## with the index of the member. An argument in a layer is computed once, by a function of the parameters of
+## the layer.
+fn given_at(c: Cx, id: Int, origin: Int, path: List[(Int, Int)]) -> List[String]
+  uses { State[Build], State[Frame], State[Acc] } {
+  path.reverse() match {
+    [] -> {
+      written = acc().written
+      args = c.types.typed.with_args.get(id).and_then(|items| items.get(origin)).or([])
+      args.filter_map(|a| a.and_then(|e| written.get(e)))
+    }
+    [(layer_def, member), ..before] -> {
+      key = "#{origin}#{path}"
+      acc().in_layers.get(key) match {
+        Some(names) -> names
+        None -> {
+          outer = given_at(c, id, origin, before.reverse())
+          args = c.types.typed.layer_args.get(layer_def).and_then(|ms| ms.get(member)).or([])
+          names = args.filter_map(|a| a).map(|arg| {
+            f = layer_arg(c, layer_def, arg)
+            bind("arg", Ir.call(f, outer.map(XVar)))
+          })
+          state <- State[Acc]
+          old = state.get()
+          state.set(Acc(in_layers: old.in_layers.insert(key, names), ..old))
+          names
+        }
+      }
+    }
+  }
+}
+
+## The function that computes the argument `arg` of an item of a layer.
+fn layer_arg(c: Cx, layer_def: Int, arg: Int) -> String uses { State[Build] } {
+  build().layer_args.get(arg) match {
+    Some(name) -> name
+    None -> {
+      name = fresh("#{shown_name(c, layer_def)}_arg")
+      upd(|b| Build(layer_args: b.layer_args.insert(arg, name), ..b))
+      enqueue(OfLayerArg(layer_def, arg, name))
+      name
+    }
+  }
+}
+
+fn init_args(c: Cx, id: Int, b: WithBind) -> List[Ir.Expr]
+  uses { State[Build], State[Frame], State[Acc] } {
+  path = b.args match {
+    ItemArgs(_) -> []
+    _           -> b.layer_path
+  }
+  given_at(c, id, b.origin, path).map(XVar)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Handlers
+
+## The tuple that the same item made for another of its effects.
+fn made_by(b: WithBind) -> Option[Several] uses { State[Acc] } {
+  acc().several.find(|s| s.source == fn_def(b) && s.origin == b.origin && s.args == b.args)
+}
+
+fn add_several(b: WithBind, all: String, parts: List[String]) -> () uses { State[Acc] } {
+  state <- State[Acc]
+  old = state.get()
+  state.set(Acc(several: [Several(fn_def(b), b.origin, b.args, all, parts), ..old.several], ..old))
+}
+
+fn part_of(s: Several, at: Int) -> String {
+  s.parts.get(at).or(s.all)
+}
+
+fn sorted_tags(list: List[Tag]) -> List[Tag] {
+  cap(list, EMPTY_ROW) match {
+    TyCap(all, _) -> all
+    _             -> list
+  }
+}
+
+## The table that the handler `h` gets: that outside, with the handlers of other effects bound before it.
+## What it needs of its own effects is outside. A handler plugged into a label provides only the label, so
+## what it needs of the effect itself may be in the same `with`.
+fn table_for(c: Cx, b: WithBind, h: Int) -> Ir.Expr
+  uses { State[Build], State[Frame], State[Acc] } {
+  if handler_takes_ev(c, h) {
+    needs = c.types.handler_uses.get(h).map(tags).or([]).map(|t| {
+      map_args(t, |a| substitute_bound(a, b.ty_args))
+    })
+    own = handler_tags(c.x, c.sigs, h, b.ty_args)
+    others = if own.any(|t| t == b.eff) { own } else { [] }
+    left_out = [b.eff, ..others].map(|t| effect_key(c, t))
+    found = needs.map(|t| effect_key(c, t)).filter(|k| !left_out.any(|o| o == k)).filter_map(|k| {
+      acc().bound.find(|e| e.named && e.key == k).map(|e| (k, XVar(e.name)))
+    })
+    if found.is_empty() { ev_arg() } else { XProvide(frame().ev.map(XVar), found) }
+  } else {
+    UNIT
+  }
+}
+
+## Binds the handler that `H(args)` makes and gives its local.
+fn bind_handler(c: Cx, id: Int, b: WithBind, h: Int) -> String
+  uses { State[Build], State[Frame], State[Acc] } {
+  own = sorted_tags(handler_tags(c.x, c.sigs, h, b.ty_args))
+  base = base_of(c.sigs, b.eff)
+  at = own.find_index(|t| t == b.eff || t == base).or(0)
+  made_by(b) match {
+    Some(s) -> part_of(s, at)
+    None -> {
+      item = handler_item(c, h)
+      tys = b.ty_args.map(|t| here(c, t)).take(handler_params(c, h))
+      table = table_for(c, b, h)
+      value = instance(c, h, tys, Value)
+      name = if is_stateful(item) {
+        ev = table match {
+          XProvide(_, _) -> XVar(bind("ev", table))
+          _              -> table
+        }
+        opened = init_opens(c, h).map(|s| Opened(bind("opened", new_cell()), s))
+        args = init_args(c, id, b)
+        given = opened.map(|o| args.append([XVar(o.cell)])).or(args)
+        state = XVar(bind("self", call_made(instance(c, h, tys, Init), given, ev)))
+        own_release = if item.release.is_some() {
+          Some(call_made(instance(c, h, tys, Release), [state], ev))
+        } else {
+          None
+        }
+        shown = name_of(c.x, h)
+        release = opened match {
+          Some(o) -> Some(then_release_opened(own_release.or(UNIT), o, shown))
+          None    -> own_release
+        }
+        made = call_made(value, [state], ev)
+        release match {
+          Some(r) -> {
+            name = fresh("h")
+            add(Managed(name, made, r, shown))
+            name
+          }
+          None -> bind("h", made)
+        }
+      } else {
+        bind("h", call_made(value, [], table))
+      }
+      if own.length() > 1 {
+        parts = own.enumerate().map(|(i, _)| bind("h", XElement(XVar(name), i)))
+        add_several(b, name, parts)
+        parts.get(at).or(name)
+      } else {
+        name
+      }
+    }
+  }
+}
+
+## Binds the handler that opening the handler member `member` gives.
+fn opened_member(c: Cx, id: Int, b: WithBind, member: Int, by: MemberProvider) -> String
+  uses { State[Build], State[Frame], State[Acc] } {
+  effects = sig_of(c.sigs, member).map(|s| s.scheme.ty) match {
+    Some(TyFn(f)) -> f.ret match {
+      TyCap(all, _) -> all
+      _             -> []
+    }
+    _ -> []
+  }
+  base = base_of(c.sigs, b.eff).def
+  at = effects.find_index(|t| t.def == b.eff.def || t.def == base).or(0)
+  made_by(b) match {
+    Some(s) -> part_of(s, at)
+    None -> {
+      # A later item hides an earlier one of the same effect.
+      earlier = acc().bound.filter(|e| e.named).reverse().map(|e| (e.key, e.name))
+      provider(c, member, by, earlier, receiver(c, id, b, by)) match {
+        None -> bind("h", unsupported(None, "handler member without a provider"))
+        Some(h) -> {
+          fails = sig_of(c.sigs, member).map(|s| s.scheme.ty) match {
+            Some(TyFn(f)) -> !is_empty_row(f.fails)
+            _             -> False
+          }
+          pair = bind("opened", call_op(c, member, h, init_args(c, id, b), fails))
+          wait = if member_suspends(c, member) { MayWait } else { NoWait }
+          name = fresh("h")
+          release = XCall(XElement(XVar(pair), 1), [], False, wait)
+          add(Managed(name, XElement(XVar(pair), 0), release, name_of(c.x, member)))
+          if effects.length() > 1 {
+            parts = effects.enumerate().map(|(i, _)| bind("h", XElement(XVar(name), i)))
+            add_several(b, name, parts)
+            parts.get(at).or(name)
+          } else {
+            name
+          }
+        }
+      }
+    }
+  }
+}
+
+## For a member of a capability that is a parameter of the layer of the item, the local of its argument.
+fn receiver(c: Cx, id: Int, b: WithBind, by: MemberProvider) -> Option[String]
+  uses { State[Build], State[Frame], State[Acc] } {
+  (by, b.layer_path.reverse()) match {
+    (CapProvider(cap), [(layer_def, _), ..before]) -> {
+      at = (expr_of(c.x, cap).kind, item_of(c.x, layer_def)) match {
+        (EPath(ResLocal(l)), Some(ILayer(layer_item))) -> layer_item.params.find_index(
+          |p| p.local == l,
+        )
+        _ -> None
+      }
+      at.and_then(|i| given_at(c, id, b.origin, before.reverse()).get(i))
+    }
+    _ -> None
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Built-in handlers
+
+fn built_in(c: Cx, id: Int, items: List[WithItem], b: WithBind) -> String
+  uses { State[Build], State[Frame], State[Acc] } {
+  args = init_args(c, id, b)
+  name = fresh("h")
+  base = base_of(c.sigs, b.eff).def
+  of_state = is_state(c, base)
+  which = builtin_effect(c, base).or(BTasks)
+  first = args.head().or(UNIT)
+  std = std_function(c)
+  shown = std.or(item_shown(c, items, b))
+  tasks_ev = || {
+    found = acc().bound.filter(|e| e.named).map(|e| (e.key, XVar(e.name)))
+    if found.is_empty() { ev_arg() } else { XProvide(frame().ev.map(XVar), found) }
+  }
+  which match {
+    _ where of_state -> add(Let(name, state_handler(first)))
+    BGenerator -> {
+      sets = arg_sets(c, id, b)
+      driver = generator_driver(c, first, sets, tasks_ev())
+      made = builtin_handler(c, which, [driver], sets.fails, shown, std.is_some())
+      add(Managed(name, made, close_generator(c, XVar(name)), "Generator"))
+    }
+    BTasks           -> add(Tasks(name, tasks_ev(), row_sets(c, c.types.fails.get(id)).fails, None))
+    BSpawn -> {
+      of_tasks = b.ty_args.head() match {
+        Some(TySet(_, row)) -> row_sets(c, Some(row)).fails
+        _                   -> False
+      }
+      fails = of_tasks || row_sets(c, c.types.fails.get(id)).fails
+      add(Tasks(name, tasks_ev(), fails, Some(OnFailure(first, arg_sets(c, id, b)))))
+    }
+    _                -> add(Let(name, builtin_handler(c, which, args, False, shown, std.is_some())))
+  }
+  name
+}
+
+## How the function that is the first argument of a built-in handler is called.
+fn arg_sets(c: Cx, id: Int, b: WithBind) -> Sets uses { State[Frame] } {
+  typed = c.types.typed
+  list = b.args match {
+    ItemArgs(i)         -> typed.with_args.get(id).and_then(|items| items.get(i))
+    LayerArgs(owner, i) -> typed.layer_args.get(owner).and_then(|ms| ms.get(i))
+  }
+  list.and_then(|l| l.head()).and_then(|a| a).map(|e| callee_sets(c, e)).or(NO_SETS)
+}
+
+## The function being lowered as a program calls it (`Task.race`), if it is a public fn of std: the notes of an
+## exhaustion show it for a wait of what it makes.
+fn std_function(c: Cx) -> Option[String] uses { State[Frame] } {
+  def = frame().scope.def
+  data = def_of(c.x, def)
+  is_core = data.module match {
+    SourceModule(m) -> is_core_module(c.x, m)
+    _               -> False
+  }
+  if is_core && data.is_pub { Some(qualified_name(c.x, def)) } else { None }
+}
+
+## What the notes of an exhaustion call the capability of `b`: the name of its item, or its effect.
+fn item_shown(c: Cx, items: List[WithItem], b: WithBind) -> String uses { State[Frame] } {
+  named = if b.layer_path.is_empty() {
+    items.get(b.origin).and_then(|i| i.bind)
+  } else {
+    None
+  }
+  named match {
+    Some(l) -> local_of(c.x, l).name
+    None -> {
+      params = sig_of(c.sigs, frame().scope.def).map(|s| s.scheme.params).or([])
+      show_tag(c.x, params, b.eff)
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Names
+
+## The name of an item is its handler, the tuple of them for a handler of several effects; through a label
+## (`x = L by H`) it is the handler of the label.
+fn name_items(items: List[WithItem], binds: List[WithBind]) -> ()
+  uses { State[Frame], State[Acc] } {
+  binds.zip(acc().bound).each(|(b, e)| {
+    b.args match {
+      ItemArgs(origin) -> items.get(origin) match {
+        Some(item) -> item.bind match {
+          Some(l) -> bind_local(
+            l,
+            if item.by.is_some() {
+              e.name
+            } else {
+              made_by(b).map(|s| s.all).or(e.name)
+            },
+          )
+          None -> ()
+        }
+        None -> ()
+      }
+      _ -> ()
+    }
+  })
+}
+
+## The cell of the handler members that the init around opens through the handlers of this `with`: they are
+## released when it ends, before its handlers.
+fn open_cell(c: Cx, id: Int) -> Option[Opened]
+  uses { State[Build], State[Frame], State[Acc] } {
+  typed = c.types.typed
+  none: List[Int] = []
+  members = typed.open_withs.fold(none, |list, callee, w| {
+    if w == id { typed.opens.get(callee).map(|m| [m, ..list]).or(list) } else { list }
+  })
+  if members.is_empty() {
+    None
+  } else {
+    o = Opened(fresh("opened"), members.any(|m| member_suspends(c, m)))
+    add(Managed(o.cell, new_cell(), release_opened(o), "opened"))
+    Some(o)
+  }
+}

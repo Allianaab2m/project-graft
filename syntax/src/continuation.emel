@@ -1,213 +1,283 @@
-## Line continuation (`[lex.continuation]`). Retags as NewlineCont each Newline that continues the
-## previous line. Follows `mark_continuations` of the reference implementation.
+## Decides which newlines end a statement (`[lex.continuation]`), and lists the tokens for the
+## parser, without trivia.
+##
+## Whether a newline continues its line depends on the tokens after it and on the brackets around
+## it. The reference implementation looks ahead from each newline; here one pass from the end of
+## the source carries what follows, and one pass from the start carries the brackets, so runs of
+## blank lines and comments are read once. Both change the kinds of the newlines in place.
+import Std.Array
 import Std.Array.{Array}
-import Source.{slice}
-import Token.{
-  Kind,
-  Token,
-  is_trivia,
-  Newline,
-  NewlineCont,
-  LowerName,
-  TypeName,
-  UpperName,
-  LParen,
-  RParen,
-  LBrack,
-  RBrack,
-  LBrace,
-  RBrace,
-  InterpStart,
-  InterpEnd,
-  Dot,
-  Pipe,
-  MatchKw,
-  Star,
-  Slash,
-  Percent,
-  Plus,
-  Eq2,
-  Neq,
-  Lt,
-  LtEq,
-  Gt,
-  GtEq,
-  Amp2,
-  PipeGt,
-  EscapeKw,
-  ElseKw,
-  ThinArrow,
+import Std.Bytes.{Bytes}
+import Source.{is_text}
+import Token.{Kind, Tokens, is_trivia}
+
+pub type Marked(
+  tokens: Tokens,
+  ## The indices of the tokens that are not trivia.
+  significant: Array[Int],
+  ## Every `{` has a matching `}` and every `}` a matching `{`.
+  braces_balance: Bool,
+)
+
+pub fn mark(src: Bytes, tokens: Tokens) -> Marked {
+  Tokens(kinds, starts) = tokens
+  n = Array.size(kinds)
+  marked = backward(src, starts, n - 1, kinds, Kind.Eof, n, Kind.Eof, Kind.Eof, Kind.Eof)
+  forward(src, n, starts, 0, [], ErrorSet.Outside, marked, 0, Array.repeat(0, n), 0, False)
 }
 
-## Rule 5 follows the tokens of the error set of a fails clause: `fails` followed by an error item
-## (a type name, possibly qualified, or an uppercase name), then `|` and error items. A line that
-## ends right after an item continues when the next line starts with `|`.
-enum ErrorSet {
-  Outside
-  ## Right after `fails`, or after `|` inside the set.
-  BeforeItem
-  ## Right after an error item (`NotFound`, `Http.Error`, `E`).
-  AfterItem
-  ## After the `.` of a qualified item.
-  AfterDot
-} derive Eq
-
-pub fn mark(src: Array[Int], tokens: Array[Token]) -> List[Token] {
-  run(src, tokens, 0, [], Outside, []).reverse()
-}
-
-fn run(
-  src: Array[Int],
-  tokens: Array[Token],
+## The pass from the end marks the newlines that continue their line whatever is around them. What it carries
+## are arguments, not a record: a record would be made anew for each token.
+##
+## - `near`: the next token that is not trivia, newlines included.
+## - `first`: the index of the next token that is neither trivia nor a newline, and its kind.
+## - `after_first`: the token that is not trivia after that one, newlines included.
+## - `second`: the token after it that is neither trivia nor a newline.
+fn backward(
+  src: Bytes,
+  starts: Array[Int],
   i: Int,
-  stack: List[Kind],
-  error_set: ErrorSet,
-  acc: List[Token],
-) -> List[Token] {
-  tokens.get(i) match {
-    None -> acc
-    Some(token) -> {
-      kind = token.kind
-      set = if is_trivia(kind) || kind == Newline {
-        error_set
-      } else {
-        next_error_set(error_set, src, token)
-      }
-      if opens(kind) {
-        run(src, tokens, i + 1, [kind, ..stack], set, [token, ..acc])
-      } else if closes(kind) {
-        run(src, tokens, i + 1, stack.tail(), set, [token, ..acc])
-      } else if kind == Newline {
-        inside = stack match {
-          [LParen, ..]      -> True
-          [LBrack, ..]      -> True
-          [InterpStart, ..] -> True
-          _                 -> False
-        }
-        next = next_significant(tokens, i)
-        continues = (
-          inside
-            || next.map(|t| starts_continuation(t.kind)) == Some(True)
-            || postfix_match_follows(tokens, i)
-            || starts_clause(src, tokens, i)
-            || (set == AfterItem && next.map(|t| t.kind) == Some(Pipe))
-        )
-        if continues {
-          cont = Token(NewlineCont, token.start, token.end)
-          run(src, tokens, i + 1, stack, set, [cont, ..acc])
-        } else {
-          run(src, tokens, i + 1, stack, Outside, [token, ..acc])
-        }
-      } else {
-        run(src, tokens, i + 1, stack, set, [token, ..acc])
-      }
-    }
-  }
-}
-
-fn opens(kind: Kind) -> Bool {
-  kind == LParen || kind == LBrack || kind == LBrace || kind == InterpStart
-}
-
-fn closes(kind: Kind) -> Bool {
-  kind == RParen || kind == RBrack || kind == RBrace || kind == InterpEnd
-}
-
-fn next_error_set(set: ErrorSet, src: Array[Int], token: Token) -> ErrorSet {
-  kind = token.kind
-  if kind == LowerName && slice(src, token.start, token.end) == "fails" {
-    BeforeItem
-  } else if (set == BeforeItem || set == AfterDot) && kind == TypeName {
-    AfterItem
-  } else if set == BeforeItem && kind == UpperName {
-    AfterItem
-  } else if set == AfterItem && kind == Dot {
-    AfterDot
-  } else if set == AfterItem && kind == Pipe {
-    BeforeItem
+  kinds: Array[Kind],
+  near: Kind,
+  first: Int,
+  first_kind: Kind,
+  after_first: Kind,
+  second: Kind,
+) -> Array[Kind] {
+  if i < 0 {
+    kinds
   } else {
-    Outside
-  }
-}
-
-## The position of the first token after `i` that is neither trivia nor a newline.
-fn next_significant_index(tokens: Array[Token], i: Int) -> Option[Int] {
-  tokens.get(i + 1) match {
-    None                                              -> None
-    Some(t) if is_trivia(t.kind) || t.kind == Newline -> next_significant_index(tokens, i + 1)
-    Some(_)                                           -> Some(i + 1)
-  }
-}
-
-fn next_significant(tokens: Array[Token], i: Int) -> Option[Token] {
-  next_significant_index(tokens, i) match {
-    None    -> None
-    Some(j) -> tokens.get(j)
-  }
-}
-
-## Rule 1 for `match`: a line starting with `match {` continues the previous one. Otherwise the
-## line is a prefix match (E0142) and starts a new statement, so that the parser can report it.
-fn postfix_match_follows(tokens: Array[Token], i: Int) -> Bool {
-  next_significant_index(tokens, i) match {
-    None -> False
-    Some(j) -> {
-      is_match = tokens.get(j).map(|t| t.kind) == Some(MatchKw)
-      is_match && next_significant(tokens, j).map(|t| t.kind) == Some(LBrace)
+    kind = Array.get(kinds, i).or(Kind.Eof)
+    if kind == Kind.Newline {
+      if continues_line(src, starts, first, first_kind, after_first, second) {
+        backward(
+          src,
+          starts,
+          i - 1,
+          Array.set(kinds, i, Kind.NewlineCont),
+          Kind.Newline,
+          first,
+          first_kind,
+          after_first,
+          second,
+        )
+      } else {
+        backward(src, starts, i - 1, kinds, Kind.Newline, first, first_kind, after_first, second)
+      }
+    } else if is_trivia(kind) {
+      backward(src, starts, i - 1, kinds, near, first, first_kind, after_first, second)
+    } else {
+      backward(src, starts, i - 1, kinds, kind, i, kind, near, first_kind)
     }
   }
 }
 
-## Rule 4: a line starting with `fails` or `uses` followed, on that line, by a type name, an
-## uppercase name or `{` continues the previous one.
-fn starts_clause(src: Array[Int], tokens: Array[Token], i: Int) -> Bool {
-  next_significant_index(tokens, i) match {
-    None -> False
-    Some(j) -> {
-      first = tokens.get(j)
-      word = Option.map(
-        first,
-        |t| if t.kind == LowerName { slice(src, t.start, t.end) } else { "" },
-      )
-      if word == Some("fails") || word == Some("uses") {
-        after = next_on_line(tokens, j + 1)
-        after == Some(TypeName) || after == Some(UpperName) || after == Some(LBrace)
+## Whether a line that starts with the token at `first` continues the one before.
+fn continues_line(
+  src: Bytes,
+  starts: Array[Int],
+  first: Int,
+  kind: Kind,
+  after: Kind,
+  second: Kind,
+) -> Bool {
+  is = |word: String| is_word(src, starts, first, word)
+  kind match {
+    Kind.LowerName -> {
+      if after == Kind.LBrace {
+        is("uses") || is("fails") || is("instead")
+      } else if after == Kind.TypeName || after == Kind.UpperName {
+        is("uses") || is("fails")
       } else {
         False
       }
     }
+    # `match` starts a line only as the postfix `match {`.
+    Kind.MatchKw   -> second == Kind.LBrace
+    Kind.Star      -> True
+    Kind.Slash     -> True
+    Kind.Percent   -> True
+    Kind.Plus      -> True
+    Kind.Eq2       -> True
+    Kind.Neq       -> True
+    Kind.Lt        -> True
+    Kind.LtEq      -> True
+    Kind.Gt        -> True
+    Kind.GtEq      -> True
+    Kind.Amp2      -> True
+    Kind.PipeGt    -> True
+    Kind.Dot       -> True
+    Kind.EscapeKw  -> True
+    Kind.ElseKw    -> True
+    Kind.InsteadKw -> True
+    Kind.ThinArrow -> True
+    _              -> False
   }
 }
 
-## The kind of the first token from `i` that is not trivia. A Newline counts, as it ends the line.
-fn next_on_line(tokens: Array[Token], i: Int) -> Option[Kind] {
-  tokens.get(i) match {
-    None                         -> None
-    Some(t) if is_trivia(t.kind) -> next_on_line(tokens, i + 1)
-    Some(t)                      -> Some(t.kind)
+## Whether the text of the token at `i` is `word`.
+fn is_word(src: Bytes, starts: Array[Int], i: Int, word: String) -> Bool {
+  is_text(src, starts.get(i).or(0), starts.get(i + 1).or(0), word)
+}
+
+## Where a token is in the error set of a `fails` clause: a line that starts with `|` continues one
+## that ends with an item of the set.
+enum ErrorSet {
+  Outside
+  BeforeItem
+  AfterItem
+  AfterDot
+} derive Eq
+
+## The pass from the start marks the newlines in brackets and in error sets, and lists the tokens that are not
+## trivia.
+##
+## - `i`: the number of tokens so far, of `n`.
+## - `brackets`: the open brackets, innermost first; `depth`: how many of them are `{`.
+## - `count`: how many tokens are in `significant`.
+## - `unmatched`: whether a `}` came without its `{`.
+fn forward(
+  src: Bytes,
+  n: Int,
+  starts: Array[Int],
+  i: Int,
+  brackets: List[Kind],
+  error_set: ErrorSet,
+  kinds: Array[Kind],
+  count: Int,
+  significant: Array[Int],
+  depth: Int,
+  unmatched: Bool,
+) -> Marked {
+  if i >= n {
+    Marked(
+      tokens: Tokens(kinds:, starts:),
+      significant: Array.slice(significant, 0, count),
+      braces_balance: !unmatched && depth == 0,
+    )
+  } else {
+    kind = Array.get(kinds, i).or(Kind.Eof)
+    if kind == Kind.Newline {
+      in_brackets = brackets match {
+        [Kind.LParen, ..]      -> True
+        [Kind.LBrack, ..]      -> True
+        [Kind.InterpStart, ..] -> True
+        _                      -> False
+      }
+      if in_brackets || (error_set == ErrorSet.AfterItem && is_before_pipe(kinds, i + 1)) {
+        forward(
+          src,
+          n,
+          starts,
+          i + 1,
+          brackets,
+          error_set,
+          Array.set(kinds, i, Kind.NewlineCont),
+          count,
+          significant,
+          depth,
+          unmatched,
+        )
+      } else {
+        forward(
+          src,
+          n,
+          starts,
+          i + 1,
+          brackets,
+          ErrorSet.Outside,
+          kinds,
+          count + 1,
+          Array.set(significant, count, i),
+          depth,
+          unmatched,
+        )
+      }
+    } else if is_trivia(kind) {
+      forward(
+        src,
+        n,
+        starts,
+        i + 1,
+        brackets,
+        error_set,
+        kinds,
+        count,
+        significant,
+        depth,
+        unmatched,
+      )
+    } else {
+      now = kind match {
+        Kind.LBrace -> depth + 1
+        Kind.RBrace -> depth - 1
+        _           -> depth
+      }
+      forward(
+        src,
+        n,
+        starts,
+        i + 1,
+        after_bracket(brackets, kind),
+        after_token(src, starts, error_set, i, kind),
+        kinds,
+        count + 1,
+        Array.set(significant, count, i),
+        now,
+        unmatched || now < 0,
+      )
+    }
   }
 }
 
-## Rules 1 and 3. `-` and `||` can also start an operand, so a line starting with them starts a new
-## statement.
-fn starts_continuation(kind: Kind) -> Bool {
-  [
-    Star,
-    Slash,
-    Percent,
-    Plus,
-    Eq2,
-    Neq,
-    Lt,
-    LtEq,
-    Gt,
-    GtEq,
-    Amp2,
-    PipeGt,
-    Dot,
-    EscapeKw,
-    ElseKw,
-    ThinArrow,
-  ]
-    |> List.any(|k| k == kind)
+## Whether the next token from `i` that is neither trivia nor a newline is `|`.
+fn is_before_pipe(kinds: Array[Kind], i: Int) -> Bool {
+  kind = kinds.get(i).or(Kind.Eof)
+  if kind == Kind.Newline || is_trivia(kind) {
+    is_before_pipe(kinds, i + 1)
+  } else {
+    kind == Kind.Pipe
+  }
+}
+
+fn after_bracket(brackets: List[Kind], kind: Kind) -> List[Kind] {
+  kind match {
+    Kind.LParen      -> [kind, ..brackets]
+    Kind.LBrack      -> [kind, ..brackets]
+    Kind.LBrace      -> [kind, ..brackets]
+    Kind.InterpStart -> [kind, ..brackets]
+    Kind.RParen      -> brackets.tail()
+    Kind.RBrack      -> brackets.tail()
+    Kind.RBrace      -> brackets.tail()
+    Kind.InterpEnd   -> brackets.tail()
+    _                -> brackets
+  }
+}
+
+fn after_token(src: Bytes, starts: Array[Int], state: ErrorSet, i: Int, kind: Kind) -> ErrorSet {
+  kind match {
+    Kind.LowerName -> if is_word(src, starts, i, "fails") {
+      ErrorSet.BeforeItem
+    } else {
+      ErrorSet.Outside
+    }
+    Kind.TypeName -> state match {
+      BeforeItem -> ErrorSet.AfterItem
+      AfterDot   -> ErrorSet.AfterItem
+      _          -> ErrorSet.Outside
+    }
+    Kind.UpperName -> state match {
+      BeforeItem -> ErrorSet.AfterItem
+      _          -> ErrorSet.Outside
+    }
+    Kind.Dot -> state match {
+      AfterItem -> ErrorSet.AfterDot
+      _         -> ErrorSet.Outside
+    }
+    Kind.Pipe -> state match {
+      AfterItem -> ErrorSet.BeforeItem
+      _         -> ErrorSet.Outside
+    }
+    _ -> ErrorSet.Outside
+  }
 }

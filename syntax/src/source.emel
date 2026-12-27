@@ -1,10 +1,22 @@
-## Sources as arrays of code points.
-import Std.Array.{Array}
+## Sources as UTF-8. Positions are byte offsets, as in the reference implementation.
+import Std.Bytes
+import Std.Bytes.{Bytes}
 
-## The text of the code points from `start` (inclusive) to `end` (exclusive).
-pub fn slice(src: Array[Int], start: Int, end: Int) -> String {
-  src.slice(start, end)
-    |> Array.to_list
-    |> List.filter_map(String.from_code_point)
-    |> String.concat
+## The text of the bytes from `start` (inclusive) to `end` (exclusive).
+pub fn slice(src: Bytes, start: Int, end: Int) -> String {
+  Bytes.slice(src, start, end) |> Bytes.decode_utf8 |> Option.or("")
+}
+
+## The byte at `i`, or -1 outside the source.
+pub fn byte(src: Bytes, i: Int) -> Int {
+  Bytes.get(src, i) match {
+    Some(b) -> b
+    None    -> -1
+  }
+}
+
+## Whether the bytes from `start` to `end` are `word`. The lengths are compared first, so that most
+## calls read no text.
+pub fn is_text(src: Bytes, start: Int, end: Int, word: String) -> Bool {
+  end - start == String.byte_size(word) && slice(src, start, end) == word
 }

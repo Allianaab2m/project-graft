@@ -1,0 +1,146 @@
+## Handlers. Follows `lower/handler.rs` of emela-core.
+##
+## `handler H(..): E` becomes up to three functions. `H(self?, ev?)` gives the handler value, one function
+## for each operation. A handler with a state also has `H_init(args.., opened?, ev?)`, which makes the state, and
+## `H_release(self, ev?)`.
+import Std.State.{State}
+import Check.Facts.{def_of, item_of, name_of}
+import Check.Hir.{HandlerItem, IHandler, IOp, ResDef}
+import Check.Signature.{base_of, provides}
+import Check.Ty.{EMPTY_ROW, Tag, TyCap, cap}
+import Cx.{
+  Build,
+  Cx,
+  Frame,
+  Init,
+  Made,
+  Opened,
+  Part,
+  Release,
+  SelfCap,
+  Value,
+  Whole,
+  bind_local,
+  ctor,
+  frame,
+  fresh,
+  handler_item,
+  handler_takes_ev,
+  is_stateful,
+  local,
+  row_sets,
+  unsupported,
+  upd_frame,
+}
+import Ir.{Expr, UNIT, XCtor, XHandler, XLambda, XTuple, waits}
+import Member.{guard_init, init_opens, open_inner}
+
+## The parameters and the body of a function of the handler `def`.
+pub fn handler_part(c: Cx, def: Int, part: Part, made: Made) -> (List[String], Expr)
+  uses { State[Build], State[Frame] } {
+  h = handler_item(c, def)
+  ev = if handler_takes_ev(c, def) { Some(fresh("ev")) } else { None }
+  upd_frame(|r| Frame(ev:, ..r))
+  table = ev.map(|e| [e]).or([])
+  part match {
+    Init    -> init(c, def, h, table)
+    Release -> release(c, h, made, table)
+    _       -> value(c, def, h, made, table)
+  }
+}
+
+fn init(c: Cx, def: Int, h: HandlerItem, table: List[String]) -> (List[String], Expr)
+  uses { State[Build], State[Frame] } {
+  params = h.init_params.map(|p| local(c, p.local))
+  opened = init_opens(c, def).map(|s| Opened(fresh("opened"), s))
+  upd_frame(|r| Frame(opened:, ..r))
+  body = (h.init, h.ctor) match {
+    (Some(b), _) -> {
+      made = (c.expr)(c, b)
+      opened.map(|o| guard_init(made, o, name_of(c.x, def))).or(made)
+    }
+    (None, Some(k)) -> XCtor(ctor(c, k), [])
+    (None, None)    -> UNIT
+  }
+  cell = opened.map(|o| [o.cell]).or([])
+  (params.append(cell).append(table), body)
+}
+
+fn release(c: Cx, h: HandlerItem, made: Made, table: List[String]) -> (List[String], Expr)
+  uses { State[Build], State[Frame] } {
+  h.release match {
+    Some((own, body)) -> {
+      state = local(c, own)
+      upd_frame(|r| Frame(self_cap: Some(SelfCap(value_of(c, r.scope), Some(state), r.ev)), ..r))
+      ([state, ..table], (c.expr)(c, body))
+    }
+    None -> (table, UNIT)
+  }
+}
+
+## The function that gives the handler value of the handler being lowered.
+fn value_of(c: Cx, s: Cx.Scope) -> Made uses { State[Build] } {
+  Cx.instance(c, s.def, s.args, Value)
+}
+
+fn value(c: Cx, def: Int, h: HandlerItem, made: Made, table: List[String]) -> (List[String], Expr)
+  uses { State[Build], State[Frame] } {
+  state = if is_stateful(h) { Some(fresh("self")) } else { None }
+  state match {
+    Some(s) -> h.ops.each(|o| bind_local(o.self_local, s))
+    None    -> ()
+  }
+  upd_frame(|r| Frame(self_cap: Some(SelfCap(made, state, r.ev)), ..r))
+  own = cap(provides(c.sigs, def), EMPTY_ROW) match {
+    TyCap(all, _) -> all
+    _             -> []
+  }
+  none: List[(Int, String, Expr)] = []
+  ops = h.ops.fold(none, |list, o| {
+    (o.op, o.body) match {
+      (ResDef(op), Some(body)) -> {
+        params = o.params.map(|p| local(c, p.local))
+        lowered = (c.expr)(c, body)
+        # An operation written `suspend` may wait for the scheduler without Async in its R (`sleep_until`).
+        may = row_sets(c, c.types.uses_.get(body)).suspends || is_suspend(c, op)
+        [(op, name_of(c.x, op), XLambda(params, lowered, may && waits(lowered))), ..list]
+      }
+      _ -> list
+    }
+  })
+  all = h.inner.fold(ops, |list, inner| {
+    item_of(c.x, inner) match {
+      Some(IHandler(i)) -> i.member match {
+        Some(ResDef(member)) -> {
+          # Its own frame of names, as it is a function that the outer handler holds.
+          params = i.init_params.map(|_| fresh("x"))
+          pair = open_inner(c, inner, params.map(Ir.XVar))
+          [(member, name_of(c.x, member), XLambda(params, pair, waits(pair))), ..list]
+        }
+        _ -> list
+      }
+      _ -> list
+    }
+  })
+  handlers = own.map(|t| {
+    base = base_of(c.sigs, t).def
+    XHandler(
+      all.filter_map(|(op, name, f)| {
+        parent = def_of(c.x, op).parent
+        if parent == Some(t.def) || parent == Some(base) { Some((name, f)) } else { None }
+      }),
+    )
+  })
+  shown = handlers match {
+    [one] -> one
+    many  -> XTuple(many)
+  }
+  (state.map(|s| [s, ..table]).or(table), shown)
+}
+
+fn is_suspend(c: Cx, op: Int) -> Bool {
+  item_of(c.x, op) match {
+    Some(IOp(o)) -> o.sig.is_suspend
+    _            -> False
+  }
+}
