@@ -1,0 +1,50 @@
+import Entry
+import Entry.{Address, Data, Text, Word}
+import Layout
+import Layout.{EVENT, FUTURE, BINS, SMALL, STATIC}
+
+@test
+fn regions_do_not_overlap() {
+  assert EVENT >= 4
+  assert EVENT + 8 <= FUTURE
+  assert FUTURE + 8 <= BINS
+  assert STATIC == Layout.align8(Layout.bins_end())
+}
+
+@test
+fn every_small_size_has_a_bin() {
+  assert BINS + 4 * (SMALL / 8) < Layout.bins_end()
+}
+
+@test
+fn slots_follow_the_header() {
+  assert Layout.slot(0) == 8
+  assert Layout.slot(3) == 32
+  assert Layout.size(0) == 8
+  assert Layout.size(2) == 24
+}
+
+@test
+fn sizes_are_rounded_up_to_8() {
+  assert [0, 1, 7, 8, 9].map(Layout.align8) == [0, 8, 8, 8, 16]
+}
+
+@test
+fn a_descriptor_has_the_offsets_of_its_references() {
+  cell = Entry.descriptor("cell", 1, 3, [0, 2])
+  assert cell.part == Data([Word(32), Word(1), Word(2), Word(8), Word(24)])
+  assert cell.needs == []
+}
+
+@test
+fn static_objects_have_the_count_0() {
+  none = Entry.object("none", "none_desc")
+  assert none.part == Data([Word(0), Address("none_desc")])
+  assert none.needs == ["none_desc"]
+}
+
+@test
+fn a_static_string_has_its_size_in_bytes_and_room_for_a_line_break() {
+  text = Entry.string("text", "aé")
+  assert text.part == Data([Word(0), Address("string"), Word(3), Word(0), Text("aé"), Text("\n")])
+}

@@ -1,0 +1,10 @@
+[pome]
+name = "github.com/Allianaab2m/project-graft/wasm-runtime-programs"
+version = "0.1.0"
+emela = "0.29.3"
+
+[dependencies]
+"github.com/Allianaab2m/project-graft/wasm-runtime" = "v0.1.0"
+
+[replace]
+"github.com/Allianaab2m/project-graft/wasm-runtime" = { path = ".." }

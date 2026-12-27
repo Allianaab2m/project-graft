@@ -1,0 +1,102 @@
+## The memory of a program on wasm32, and the objects in it. The runtime and the code that the compiler
+## emits both take the layout from here.
+##
+## ```text
+## 0           a zero word: the null reference
+## EVENT       the event that `waitable-set.wait` stores: a handle, then its payload
+## FUTURE      the result of a write to an output, which is read and not looked at
+## BINS        the free blocks, a list for each size
+## STATIC      static data: of the runtime, then of the program
+## ($heap)     objects, then what is not used yet; `$heap` is where that starts
+## ```
+##
+## A reference is the address of an object. An object is a header of two words of 4 bytes and what
+## it holds:
+##
+## ```text
+## COUNT  0  the number of references to the object; 0 in static data, which is never counted
+## DESC   4  the address of its descriptor
+## SLOTS  8  slots of 8 bytes, a reference being in the low 4
+## ```
+##
+## The word at address 0 stays 0, so the null reference (the empty list) reads as static data, and
+## counting needs no test for it.
+##
+## A descriptor is static data that says what objects are, one for each constructor, closure and so
+## on:
+##
+## ```text
+## DESC_SIZE     0  the size of the object in bytes, the header included; 0 if objects differ in size
+## DESC_TAG      4  the index of the constructor
+## DESC_REFS     8  the number of references in the object
+## DESC_OFFSETS 12  the offset of each from the start of the object, 4 bytes for one
+## ```
+##
+## An object whose size its descriptor does not say has it in BLOCK_SIZE. A String is one:
+##
+## ```text
+## LENGTH      8  the number of bytes of its text
+## BLOCK_SIZE 12  the size of the block in bytes, as the allocator rounded it
+## BYTES      16  the text in UTF-8, then one byte where a line break goes when it is printed
+## ```
+##
+## Blocks have sizes of a multiple of 8 up to SMALL, and four sizes for each power of 2 above. A
+## free block goes to the bin of its size and is only used again for that size: blocks are neither
+## split nor merged. The first word of a free block, and of an object waiting to be freed, is the
+## address of the next one, so freeing needs no stack.
+
+pub const EVENT = 8
+
+pub const FUTURE = 16
+
+pub const BINS = 24
+
+## The largest size with a bin of its own for each multiple of 8.
+pub const SMALL = 512
+
+## The bin at 0 is not used: 64 bins of small sizes, and four for each power of 2 from 512 to 2^31.
+const BIN_COUNT = 1 + 64 + 4 * 23
+
+## The start of the static data.
+pub const STATIC = 656
+
+pub const PAGE = 65536
+
+pub const COUNT = 0
+
+pub const DESC = 4
+
+pub const SLOTS = 8
+
+pub const DESC_SIZE = 0
+
+pub const DESC_TAG = 4
+
+pub const DESC_REFS = 8
+
+pub const DESC_OFFSETS = 12
+
+pub const LENGTH = 8
+
+pub const BLOCK_SIZE = 12
+
+pub const BYTES = 16
+
+## Where the bins end.
+pub fn bins_end() -> Int {
+  BINS + 4 * BIN_COUNT
+}
+
+pub fn align8(n: Int) -> Int {
+  Int.bit_and(n + 7, -8)
+}
+
+## The offset of slot `index` from the start of the object.
+pub fn slot(index: Int) -> Int {
+  SLOTS + 8 * index
+}
+
+## The size in bytes of an object with `slots` slots.
+pub fn size(slots: Int) -> Int {
+  slot(slots)
+}

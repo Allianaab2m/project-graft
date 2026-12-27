@@ -1,0 +1,120 @@
+import Component
+import Component.{Program}
+import Entry
+import Entry.{Address, Code, Data, Entry, Text, Word}
+import Layout.{STATIC}
+import Std.Set
+
+fn names(entries: List[Entry]) -> List[String] {
+  entries.map(|e| e.name)
+}
+
+fn uses(name: String, needs: List[String]) -> Entry {
+  Entry.code(name, needs, "")
+}
+
+@test
+fn only_what_the_roots_reach_is_kept() {
+  all = [uses("a", []), uses("b", ["a"]), uses("c", ["b"]), uses("d", ["a"])]
+  assert names(Component.reached(all, [])) == []
+  assert names(Component.reached(all, ["a"])) == ["a"]
+  assert names(Component.reached(all, ["c"])) == ["a", "b", "c"]
+  assert names(Component.reached(all, ["d", "b"])) == ["a", "b", "d"]
+}
+
+@test
+fn entries_may_need_each_other() {
+  all = [uses("a", ["b"]), uses("b", ["a", "b"]), uses("c", [])]
+  assert names(Component.reached(all, ["b"])) == ["a", "b"]
+}
+
+## The names that the WAT uses as functions and globals of the runtime.
+fn used(wat: String) -> List[String] {
+  ["(call $", "(global.get $", "(global.set $"].flat_map(|form| {
+    wat.split(form).drop(1).filter_map(|rest| {
+      rest.split(")").flat_map(|part| part.split("\n")).flat_map(|part| part.split(" ")).head()
+    })
+  })
+}
+
+@test
+fn entries_need_just_what_their_wat_uses() {
+  # From the assembly itself, or the program.
+  given = |name: String| name.starts_with("host.") || name == "heap" || name == "main"
+  Component.runtime().each(|e| {
+    e.part match {
+      Code(wat) -> {
+        found = Set.from_list(used(wat).filter(|name| !given(name)))
+        assert (e.name, found.to_list()) == (e.name, Set.from_list(e.needs).to_list())
+      }
+      Data(_) -> ()
+    }
+  })
+}
+
+@test
+fn the_names_of_the_runtime_are_unique() {
+  all = names(Component.runtime())
+  assert Set.from_list(all).size() == all.length()
+  assert !all.any(|name| name.contains("."))
+}
+
+@test
+fn static_data_is_aligned_and_knows_its_addresses() {
+  statics = Component.place(
+    [
+      Entry.data("first", [Text("123456789")]),
+      uses("code", []),
+      Entry.data("second", [Address("third"), Word(-2)]),
+      Entry.data("third", [Address("first")]),
+    ],
+  )
+  assert STATIC == 656
+  assert statics.end == 656 + 16 + 8 + 8
+  assert statics.lines
+    == [
+      "(global $first i32 (i32.const 656))",
+      "(data (i32.const 656) \"123456789\")",
+      "(global $second i32 (i32.const 672))",
+      "(data (i32.const 672) \"\\a8\\02\\00\\00\\fe\\ff\\ff\\ff\")",
+      "(global $third i32 (i32.const 680))",
+      "(data (i32.const 680) \"\\90\\02\\00\\00\")",
+    ]
+}
+
+@test
+fn text_is_escaped_for_wat() {
+  statics = Component.place([Entry.data("text", [Text("a \"b\" \\ \n é ~\u{7F}")])])
+  assert statics.lines.get(1)
+    == Some("(data (i32.const 656) \"a \\22b\\22 \\5c \\0a \\c3\\a9 ~\\7f\")")
+}
+
+fn defines(wat: String, name: String) -> Bool {
+  ["(func $#{name}", "(global $#{name}"].any(|form| {
+    [" ", ")", "\n"].any(|after| wat.contains("#{form}#{after}"))
+  })
+}
+
+@test
+fn a_program_has_the_runtime_it_reaches() {
+  silent = Component.assemble(Program("(func $main)", [], []))
+  assert ["run", "main", "finish", "close_stdout", "heap"].all(|name| defines(silent, name))
+  assert !["alloc", "extend_heap", "raise", "write_stdout"].any(|name| defines(silent, name))
+
+  printing = Component.assemble(
+    Program("(func $main)", [Entry.string("t.text", "hi")], ["print_line"]),
+  )
+  assert ["t.text", "string", "print_line", "write_stdout"].all(|name| defines(printing, name))
+  assert !["alloc", "print"].any(|name| defines(printing, name))
+}
+
+@test
+fn the_memory_holds_the_static_data() {
+  big = Entry.data("t.big", [Text(String.join(List.range(0, 7000).map(|_| "0123456789"), ""))])
+  assert Component.assemble(Program("(func $main)", [], [])).contains(
+    "(memory (export \"memory\") 1)",
+  )
+  assert Component.assemble(Program("(func $main)", [big], [])).contains(
+    "(memory (export \"memory\") 2)",
+  )
+}

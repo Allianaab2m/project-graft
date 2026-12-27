@@ -7,7 +7,7 @@ import Std.Map.{Map}
 import Std.State.{State}
 import Check.Facts
 import Check.Facts.{def_of, is_prelude, item_of, name_of, prelude_def, res_def}
-import Check.Hir.{IImpl, NamedFields, NoFields, TraitFnKind}
+import Check.Hir.{ICtor, IImpl, NamedFields, NoFields, TraitFnKind}
 import Check.Signature.{sig_of}
 import Check.Traits.{ImplHead, head_of}
 import Check.Ty.{
@@ -99,6 +99,7 @@ import Ir.{
 }
 import Mono.{
   MArray,
+  MBOOL,
   MBytes,
   MCap,
   MFn,
@@ -107,6 +108,7 @@ import Mono.{
   MNever,
   MPrim,
   MSet,
+  MSTRING,
   MTuple,
   MUNIT,
   NO_SETS,
@@ -154,6 +156,7 @@ fn helper(
   hint: String,
   ty: Type,
   params: Int,
+  ret: Type,
   make: fn(List[Expr]) -> Expr fails {} uses { State[Build] },
 ) -> String uses { State[Build] } {
   id = "#{what}:#{key(ty, True)}"
@@ -163,6 +166,7 @@ fn helper(
       name = fresh(hint)
       upd(|b| Build(helpers: b.helpers.insert(id, name), ..b))
       names = List.range(0, params).map(|_| fresh("x"))
+      Cx.sign(name, names.map(|_| ty), False, ret)
       define(Function(name, name, names, Code(make(names.map(XVar))), False))
       name
     }
@@ -280,11 +284,13 @@ fn generated(c: Cx, trait_def: Int, trait_fn: Int, ty: Type, args: List[Type]) -
   plain = |name: String| Some(Made(name, NO_SETS))
   is = |t: String, f: String| is_prelude(c.x, trait_def, t) && name_of(c.x, trait_fn) == f
   if is("Eq", "eq") {
-    plain(helper("eq", "eq", ty, 2, |ps| of_two(ps, |a, b| eq(c, ty, a, b))))
+    plain(helper("eq", "eq", ty, 2, MBOOL, |ps| of_two(ps, |a, b| eq(c, ty, a, b))))
   } else if is("Ord", "compare") {
-    plain(helper("compare", "compare", ty, 2, |ps| of_two(ps, |a, b| compare(c, ty, a, b))))
+    plain(
+      helper("compare", "compare", ty, 2, order(c), |ps| of_two(ps, |a, b| compare(c, ty, a, b))),
+    )
   } else if is("Show", "show") {
-    plain(helper("show", "show", ty, 1, |ps| show(c, ty, ps.head().or(UNIT))))
+    plain(helper("show", "show", ty, 1, MSTRING, |ps| show(c, ty, ps.head().or(UNIT))))
   } else if !DERIVED.any(|n| n == name_of(c.x, trait_fn)) {
     None
   } else {
@@ -396,7 +402,7 @@ pub fn eq(c: Cx, ty: Type, a: Expr, b: Expr) -> Expr uses { State[Build] } {
       None -> if is_plain_enum(c, ty) {
         XBinary(BEq, OpTag, a, b)
       } else {
-        name = helper("eq_of", hint_of(c, "eq", ty), ty, 2, |ps| {
+        name = helper("eq_of", hint_of(c, "eq", ty), ty, 2, MBOOL, |ps| {
           of_two(ps, |x, y| eq_parts(c, ty, x, y))
         })
         call(name, [a, b])
@@ -470,11 +476,19 @@ pub fn compare(c: Cx, ty: Type, a: Expr, b: Expr) -> Expr uses { State[Build] } 
   by_impl(c, "Ord", "compare", ty, [a, b]) match {
     Some(e) -> e
     None -> {
-      name = helper("compare_of", hint_of(c, "compare", ty), ty, 2, |ps| {
+      name = helper("compare_of", hint_of(c, "compare", ty), ty, 2, order(c), |ps| {
         of_two(ps, |x, y| compare_parts(c, ty, x, y))
       })
       call(name, [a, b])
     }
+  }
+}
+
+## The type of what `compare` gives.
+fn order(c: Cx) -> Type {
+  item_of(c.x, known(c, "Less")) match {
+    Some(ICtor(i)) -> MNamed(i.owner, [])
+    _              -> MUNIT
   }
 }
 
@@ -544,7 +558,16 @@ fn compare_parts(c: Cx, ty: Type, a: Expr, b: Expr) -> Expr uses { State[Build] 
               # None is less than any Some, though it is declared after it.
               (s, t) = if is_option(c, def) { (r, l) } else { (l, r) }
               filled = all.filter(|(_, _, tys)| !tys.is_empty())
-              arms = filled.map(|(_, k, tys)| arm(QCtor(k, tys.map(|_| QWild)), fields(k, tys)))
+              arms = filled.map(|(_, k, tys)| {
+                pat = QCtor(k, tys.map(|_| QWild))
+                # The tags are the same here, which a target that needs types has to be told.
+                body = if Cx.is_typed(c) {
+                  XMatch(b, [arm(pat, fields(k, tys)), arm(QWild, ordering(c, "Equal"))])
+                } else {
+                  fields(k, tys)
+                }
+                arm(pat, body)
+              })
               rest = if filled.length() == all.length() {
                 []
               } else {
@@ -625,7 +648,7 @@ pub fn show_nested(c: Cx, ty: Type, e: Expr) -> Expr uses { State[Build] } {
       done match {
         Some(shown) -> shown
         None -> call(
-          helper("show_of", hint_of(c, "show", ty), ty, 1, |ps| {
+          helper("show_of", hint_of(c, "show", ty), ty, 1, MSTRING, |ps| {
             show_parts(c, ty, ps.head().or(UNIT))
           }),
           [e],
@@ -714,7 +737,7 @@ fn between(before: String, parts: List[List[Expr]], after: String) -> Expr {
 pub fn error_show(c: Cx, def: Int) -> Option[String] uses { State[Build] } {
   ty = MNamed(def, [])
   if satisfies(c, known(c, "Show"), ty) {
-    Some(helper("error", "show_error", ty, 1, |ps| show(c, ty, ps.head().or(UNIT))))
+    Some(helper("error", "show_error", ty, 1, MSTRING, |ps| show(c, ty, ps.head().or(UNIT))))
   } else {
     None
   }

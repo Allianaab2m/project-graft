@@ -15,7 +15,7 @@ import Check.Hir.{
   TraitFnKind,
 }
 import Check.Layer.{CapProvider, EffectProvider}
-import Check.Signature.{sig_of}
+import Check.Signature.{base_of, sig_of}
 import Check.Ty.{RTag, TyCap, TyFn, is_empty_row}
 import Cx.{
   Build,
@@ -31,6 +31,8 @@ import Cx.{
   fresh,
   full_name,
   here,
+  is_typed,
+  op_id,
   known,
   local,
   ty_args,
@@ -62,8 +64,8 @@ import Ir.{
   is_atomic,
   lets,
 }
-import Member.{open_in_init, provider, table_of}
-import Mono.{MFn, MUNIT, NO_SETS}
+import Member.{op_tag, open_in_init, provider, table_of}
+import Mono.{MFn, MUNIT, NO_SETS, Type}
 import Ops.{BSpawn, BTasks, builtin_effect, call_op}
 
 ## What a call calls: what is evaluated before the arguments, and the call for them.
@@ -139,7 +141,12 @@ pub fn lifted_value(c: Cx, id: Int, f: Lifted) -> Expr uses { State[Build], Stat
   params = List.range(0, n).map(|_| fresh("x"))
   ev = fresh("ev")
   args = captured(c, f).append(params.map(XVar))
-  XLambda(params.append([ev]), call_lifted(f, args, XVar(ev)), f.sets.suspends)
+  # Where the target needs no types, a table that the lambda does not take is dropped by its callers.
+  if is_typed(c) && !callee_sets(c, id).ev {
+    XLambda(params, call_lifted(f, args, UNIT), f.sets.suspends)
+  } else {
+    XLambda(params.append([ev]), call_lifted(f, args, XVar(ev)), f.sets.suspends)
+  }
 }
 
 fn captured(c: Cx, f: Lifted) -> List[Expr] uses { State[Build], State[Frame] } {
@@ -228,7 +235,7 @@ fn member_target(c: Cx, callee: Int, member: Int) -> Target uses { State[Build],
         Some(TyFn(f)) -> !is_empty_row(f.fails)
         _             -> False
       }
-      on_handler(h, |v, args| call_op(c, member, v, args, fails))
+      on_handler(h, |v, args| call_op(c, member, v, args, fails, [], op_id(c, member, [])))
     }
     None -> {
       done = unsupported(Some(e.span), "handler member without a provider")
@@ -261,20 +268,31 @@ fn handler_of(c: Cx, id: Int, op: Int) -> Option[Expr] uses { State[Build], Stat
   }
 }
 
+## The type arguments of the effect of `op` in the capability that the reference `id` takes it from.
+fn effect_args(c: Cx, id: Int, op: Int) -> List[Type] uses { State[Frame] } {
+  tag = expr_of(c.x, id).kind match {
+    EField(base, _) -> expr_ty(c, base) match {
+      TyCap(tags, _) -> op_tag(c, tags, op)
+      _              -> None
+    }
+    _ -> None
+  }
+  tag.map(|t| base_of(c.sigs, t).args.map(|a| here(c, a))).or([])
+}
+
 fn op_on(c: Cx, id: Int, op: Int, h: Expr) -> Target uses { State[Build], State[Frame] } {
   owner = def_of(c.x, op).parent.and_then(|e| builtin_effect(c, e))
   if owner == Some(BTasks) || owner == Some(BSpawn) {
-    sets = here(c, expr_ty(c, id)) match {
-      MFn(f) -> f.params.head() match {
-        Some(MFn(g)) -> g.sets
-        _            -> NO_SETS
-      }
-      _ -> NO_SETS
+    ty = here(c, expr_ty(c, id)) match {
+      MFn(f) -> f.params.head().or(MUNIT)
+      _      -> MUNIT
     }
-    on_handler(h, |v, args| start(v, args.head().or(UNIT), sets))
+    on_handler(h, |v, args| start(v, args.head().or(UNIT), ty))
   } else {
     fails = callee_sets(c, id).fails
-    on_handler(h, |v, args| call_op(c, op, v, args, fails))
+    args_of = effect_args(c, id, op)
+    of = if is_typed(c) { args_of } else { [] }
+    on_handler(h, |v, args| call_op(c, op, v, args, fails, of, op_id(c, op, args_of)))
   }
 }
 

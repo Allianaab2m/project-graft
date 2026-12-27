@@ -108,6 +108,7 @@ import Core.Ir.{
   XRuntime,
   XStop,
   XTuple,
+  XTyped,
   XUnary,
   XUse,
   XVar,
@@ -928,7 +929,7 @@ fn checked(v: String) -> String uses { State[Em] } {
 ## A call, without a look at whether it failed.
 fn call(callee: Expr, args: List[Expr], wait: Wait) -> String uses { State[Em] } {
   callee match {
-    XOp(h, name) -> values([h, ..args]) match {
+    XOp(h, name, _) -> values([h, ..args]) match {
       [target, ..vs] -> waiting("#{target}#{member(name)}(#{commas(vs)})", wait)
       []             -> "undefined"
     }
@@ -1043,10 +1044,11 @@ fn value(e: Expr) -> String uses { State[Em] } {
       "{ __proto__: #{proto}#{String.concat(entries)} }"
     }
     XHandler(ops) -> {
-      vs = values(ops.map(|(_, f)| f))
-      "{ #{commas(ops.zip(vs).map(|((name, _), v)| "#{key(name)}: #{v}"))} }"
+      vs = values(ops.map(|o| o.value))
+      "{ #{commas(ops.zip(vs).map(|(o, v)| "#{key(o.name)}: #{v}"))} }"
     }
-    XOp(h, name)                        -> "#{value(h)}#{member(name)}"
+    XOp(h, name, _)                     -> "#{value(h)}#{member(name)}"
+    XTyped(v, _)                        -> value(v)
     _ -> {
       t = tmp()
       line("let #{t};")

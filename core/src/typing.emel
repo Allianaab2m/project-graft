@@ -1,0 +1,762 @@
+## The types of the values of a module that was lowered for a target that needs them (`Cx.is_typed`): checks
+## that the types that lowering wrote down agree, and finds those of the other locals.
+##
+## Values are allowed to differ from what is wanted in ways that a backend turns into code:
+##
+## - a value of any type where `MAny` is wanted, which is put in a box, and the other way round;
+## - a function with other sets (one that cannot fail where one that may is wanted), or whose arguments or
+##   result differ in one of these ways, which is wrapped in another;
+## - a value where the result of a function is `()`, which is dropped.
+##
+## Inside another type neither is possible, as that would take a new list, tuple and so on. A mismatch there is
+## a mistake of lowering.
+import Std.Map
+import Std.Map.{Map}
+import Std.State
+import Std.State.{State}
+import Ir.{
+  Arm,
+  BAdd,
+  BAnd,
+  BDiv,
+  BMul,
+  BRem,
+  BSub,
+  BinOp,
+  Code,
+  Constant,
+  Ctor,
+  Expr,
+  Function,
+  Host,
+  Lit,
+  Module,
+  OpBool,
+  OpFloat,
+  OpInt,
+  OpInt64,
+  OpString,
+  OpTag,
+  OpTy,
+  OpUInt,
+  OpUInt64,
+  OpUInt8,
+  Pat,
+  QBind,
+  QCtor,
+  QList,
+  QLit,
+  QTuple,
+  QWild,
+  VBool,
+  VFloat,
+  VInt,
+  VString,
+  VUnit,
+  VWide,
+  XBinary,
+  XCall,
+  XCapture,
+  XConcat,
+  XCtor,
+  XElement,
+  XEscape,
+  XFail,
+  XField,
+  XFinally,
+  XHandler,
+  XIf,
+  XLambda,
+  XLet,
+  XList,
+  XLit,
+  XLoop,
+  XMatch,
+  XOp,
+  XProvide,
+  XRecur,
+  XRuntime,
+  XStop,
+  XTuple,
+  XTyped,
+  XUnary,
+  XUse,
+  XVar,
+}
+import Mono.{
+  Effect,
+  FnType,
+  MAny,
+  MArray,
+  MBOOL,
+  MCap,
+  MEvidence,
+  MFn,
+  MINT,
+  MList,
+  MNamed,
+  MNever,
+  MPrim,
+  MSTRING,
+  MSet,
+  MTuple,
+  MUNIT,
+  NO_SETS,
+  Sets,
+  Type,
+  key,
+}
+import Check.Ty.{PFloat, PInt64, PUInt, PUInt64, PUInt8}
+
+## What lowering knows of the types in a module.
+pub type Shapes(
+  ## The locals of the source and parameters, by name.
+  names: Map[String, Type],
+  ## Functions → their parameters, the evidence table included, and their result.
+  signatures: Map[String, (List[Type], Type)],
+  ## The keys of evidence tables → the effects.
+  effects: Map[String, Effect],
+  ## The type that a constructor makes, if it has no type parameters.
+  made: fn(Ctor) -> Option[Type] fails {} uses {},
+  ## The types of the fields of a constructor of the type.
+  fields: fn(Ctor, Type) -> List[Type] fails {} uses {},
+  ## The constructor of a type that has one.
+  only: fn(Type) -> Option[Ctor] fails {} uses {},
+  ## The operation of an effect in its handler values.
+  op: fn(Effect, String) -> Option[Type] fails {} uses {},
+  ## The cell of a value (`Rootstock.Kernel.Cell`).
+  cell: fn(Type) -> Type fails {} uses {},
+  ## Whether two types that are not the same are held in the same way.
+  alike: fn(Int, Int) -> Bool fails {} uses {},
+)
+
+## The types of all locals, and what does not agree.
+pub type Typing(locals: Map[String, Type], problems: List[String])
+
+type St(
+  locals: Map[String, Type],
+  ## Newest first.
+  problems: List[String],
+  ## Locals → the constructor that a match around found them to have.
+  known: Map[String, Ctor],
+  ## The variables of the loop around.
+  turn: List[Type],
+  ## The function that is looked at.
+  at: String,
+)
+
+pub fn check(module: Module, shapes: Shapes) -> Typing {
+  start = St(shapes.names, [], Map.empty(), [], "")
+  ((), done) = State.run(start, || module.functions.each(|f| function(shapes, f)))
+  Typing(done.locals, done.problems.reverse())
+}
+
+fn if_some[A](given: Option[A], f: fn(A) -> () fails {} uses { State[St] }) -> ()
+  uses { State[St] } {
+  given match {
+    Some(v) -> f(v)
+    None    -> ()
+  }
+}
+
+fn st() -> St uses { State[St] } {
+  state <- State[St]
+  state.get()
+}
+
+fn upd(f: fn(St) -> St) -> () uses { State[St] } {
+  state <- State[St]
+  state.set(f(state.get()))
+}
+
+fn problem(text: String) -> () uses { State[St] } {
+  upd(|s| St(problems: ["#{s.at}: #{text}", ..s.problems], ..s))
+}
+
+fn bind(name: String, ty: Type) -> () uses { State[St] } {
+  upd(|s| St(locals: s.locals.insert(name, ty), ..s))
+}
+
+fn function(shapes: Shapes, f: Function) -> () uses { State[St] } {
+  upd(|s| St(at: f.name, known: Map.empty(), turn: [], ..s))
+  shapes.signatures.get(f.name) match {
+    None -> problem("no signature")
+    Some((params, ret)) -> f.body match {
+      Host(..) -> ()
+      Constant(value) -> {
+        wanted(shapes, value, ret, "the value")
+        ()
+      }
+      Code(value) -> {
+        if params.length() != f.params.length() {
+          problem("#{f.params.length()} parameters, #{params.length()} in the signature")
+        }
+        f.params.zip(params).each(|(p, t)| bind_known(shapes, p, t))
+        # What a release gives is dropped.
+        if ret == MUNIT {
+          type_of(shapes, value, None)
+        } else {
+          wanted(shapes, value, ret, "the result")
+        }
+        ()
+      }
+    }
+  }
+}
+
+## Binds a parameter or a variable of a pattern that holds a value of the type `ty`. One of the source may have
+## been given its own type.
+fn bind_known(shapes: Shapes, name: String, ty: Type) -> () uses { State[St] } {
+  shapes.names.get(name) match {
+    Some(own) where own != MAny -> {
+      agree(shapes, own, ty, "`#{name}`")
+      bind(name, own)
+    }
+    _ -> bind(name, ty)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Agreeing
+
+fn agree(shapes: Shapes, want: Type, got: Type, what: String) -> () uses { State[St] } {
+  if !fits(shapes, want, got) {
+    problem("#{what} is #{key(got, True)}, not #{key(want, True)}")
+  }
+}
+
+## Whether a value of the type `got` can be used where `want` is wanted.
+pub fn fits(shapes: Shapes, want: Type, got: Type) -> Bool {
+  (want, got) match {
+    (MAny, _)                          -> True
+    (_, MAny)                          -> True
+    (MNever, _)                        -> True
+    # Of a function that takes no table, or a handler without a state.
+    (MEvidence, _)                     -> got == MEvidence || got == MUNIT
+    (MNamed(..), _) where got == MUNIT -> (shapes.only)(want).is_none()
+    (MFn(f), MFn(g)) -> {
+      # A function around it does the same to the arguments and the result.
+      f.params.length() == g.params.length()
+        && f.params.zip(g.params).all(|(x, y)| fits(shapes, y, x))
+        && (f.ret == MUNIT || fits(shapes, f.ret, g.ret))
+    }
+    _                                  -> same(shapes, want, got)
+  }
+}
+
+fn same_all(shapes: Shapes, xs: List[Type], ys: List[Type]) -> Bool {
+  xs.length() == ys.length() && xs.zip(ys).all(|(x, y)| same(shapes, x, y))
+}
+
+## Whether values of the types are held in the same way.
+fn same(shapes: Shapes, a: Type, b: Type) -> Bool {
+  (a, b) match {
+    (MNever, _)              -> True
+    (_, MNever)              -> True
+    (MSet(_), MSet(_))       -> True
+    (MList(x), MList(y))     -> same(shapes, x, y)
+    (MArray(x), MArray(y))   -> same(shapes, x, y)
+    (MTuple(xs), MTuple(ys)) -> same_all(shapes, xs, ys)
+    (MCap(xs), MCap(ys))     -> xs.length() == ys.length()
+    (MFn(f), MFn(g))         -> same_all(shapes, f.params, g.params) && same(shapes, f.ret, g.ret)
+    (MNamed(d, xs), MNamed(e, ys)) -> d == e && same_all(shapes, xs, ys) || (shapes.alike)(d, e)
+    _                        -> a == b
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Expressions
+
+## Checks `e`, whose value is used as one of the type `want`.
+fn wanted(shapes: Shapes, e: Expr, want: Type, what: String) -> Type uses { State[St] } {
+  got = type_of(shapes, e, Some(want))
+  agree(shapes, want, got, what)
+  want
+}
+
+fn all_wanted(shapes: Shapes, es: List[Expr], wants: List[Type], what: String) -> ()
+  uses { State[St] } {
+  if es.length() != wants.length() {
+    problem("#{what}: #{es.length()} given, #{wants.length()} wanted")
+  }
+  es.zip(wants).enumerate().each(|(i, (e, t))| {
+    wanted(shapes, e, t, "#{what} #{i}")
+    ()
+  })
+}
+
+fn unknown(what: String) -> Type uses { State[St] } {
+  problem("#{what} has no type")
+  MAny
+}
+
+fn or_unknown(ty: Option[Type], what: String) -> Type uses { State[St] } {
+  ty match {
+    Some(t) -> t
+    None    -> unknown(what)
+  }
+}
+
+## The type of the value of `e`. `want` is the type that it is used as, if that is known.
+fn type_of(shapes: Shapes, e: Expr, want: Option[Type]) -> Type uses { State[St] } {
+  go = |x: Expr| type_of(shapes, x, None)
+  use_as = |x: Expr, t: Type, what: String| {
+    wanted(shapes, x, t, what)
+    ()
+  }
+  e match {
+    XLit(l)                         -> literal(l, want)
+    XTyped(v, t)                    -> wanted(shapes, v, t, "a typed value")
+    XVar(x)                         -> variable(shapes, x)
+    XLet(name, value, body) -> {
+      given = shapes.names.get(name)
+      ty = given match {
+        Some(t) -> wanted(shapes, value, t, "`#{name}`")
+        None    -> go(value)
+      }
+      bind(name, ty)
+      type_of(shapes, body, want)
+    }
+    XCall(callee, args, _, _)       -> called(shapes, callee, args, want)
+    XRuntime(name, args)            -> runtime(shapes, name, args, want)
+    XStop                           -> MUNIT
+    XCapture(run, _) -> {
+      go(run)
+      or_unknown(want, "a capture")
+    }
+    XCtor(k, args) -> {
+      ty = (shapes.made)(k) match {
+        Some(t) -> Some(t)
+        None    -> want.and_then(|t| if t == MAny { None } else { Some(t) })
+      }
+      ty match {
+        Some(t) -> {
+          all_wanted(shapes, args, (shapes.fields)(k, t), "field of #{k.name}")
+          t
+        }
+        None -> {
+          args.each(|a| {
+            go(a)
+            ()
+          })
+          unknown("the constructor #{k.name}")
+        }
+      }
+    }
+    XField(base, name) -> {
+      ty = go(base)
+      if name == "$tag" { MINT } else { field(shapes, base, ty, name) }
+    }
+    XTuple(elems) -> want match {
+      Some(MTuple(ts)) -> {
+        all_wanted(shapes, elems, ts, "element")
+        MTuple(ts)
+      }
+      Some(MCap(effects)) where effects.length() == elems.length() -> {
+        all_wanted(shapes, elems, effects.map(|f| MCap([f])), "handler")
+        MCap(effects)
+      }
+      _ -> MTuple(elems.map(go))
+    }
+    XElement(base, i) -> go(base) match {
+      MTuple(ts)    -> or_unknown(ts.get(i), "element #{i}")
+      MCap(effects) -> or_unknown(effects.get(i).map(|f| MCap([f])), "handler #{i}")
+      other         -> unknown("element #{i} of #{key(other, True)}")
+    }
+    XList(elems, tail) -> {
+      ty = want match {
+        Some(MList(t)) -> t
+        _ -> elems.head() match {
+          Some(first) -> go(first)
+          None -> tail.map(go) match {
+            Some(MList(t)) -> t
+            _              -> unknown("an empty list")
+          }
+        }
+      }
+      elems.each(|x| use_as(x, ty, "an element of a list"))
+      if_some(tail, |t| use_as(t, MList(ty), "the rest of a list"))
+      MList(ty)
+    }
+    XIf(c, t, f) -> {
+      use_as(c, MBOOL, "a condition")
+      joined(shapes, [|| type_of(shapes, t, want), || type_of(shapes, f, want)], want)
+    }
+    XMatch(scrutinee, arms) -> {
+      ty = go(scrutinee)
+      matched(shapes, scrutinee, Some(ty), arms, want)
+    }
+    XEscape(body, arms) -> {
+      first = type_of(shapes, body, want)
+      rest = matched(shapes, XStop, None, arms, if want.is_some() { want } else { Some(first) })
+      if first == MNever { rest } else { first }
+    }
+    XBinary(op, ty, l, r) -> {
+      operand = operand_type(ty)
+      operand match {
+        Some(t) -> use_as(l, t, "an operand")
+        None -> {
+          go(l)
+          ()
+        }
+      }
+      outer = st().known
+      if op == BAnd { refine(l) }
+      operand match {
+        Some(t) -> use_as(r, t, "an operand")
+        None -> {
+          go(r)
+          ()
+        }
+      }
+      upd(|s| St(known: outer, ..s))
+      if is_arithmetic(op) { operand.or(MAny) } else { MBOOL }
+    }
+    XUnary(_, ty, v) -> {
+      t = operand_type(ty).or(MAny)
+      use_as(v, t, "an operand")
+      t
+    }
+    XLambda(params, body, suspends) -> lambda(shapes, params, body, suspends, want)
+    XConcat(parts) -> {
+      parts.each(|p| use_as(p, MSTRING, "a part of a string"))
+      MSTRING
+    }
+    XLoop(vars, inits, body) -> {
+      types = vars.zip(inits).map(|(v, i)| {
+        t = go(i)
+        bind(v, t)
+        t
+      })
+      outer = st().turn
+      upd(|s| St(turn: types, ..s))
+      ty = type_of(shapes, body, want)
+      upd(|s| St(turn: outer, ..s))
+      ty
+    }
+    XRecur(args) -> {
+      all_wanted(shapes, args, st().turn, "variable of the loop")
+      MNever
+    }
+    XFail(err) -> {
+      go(err)
+      MNever
+    }
+    XUse(ev, name) -> {
+      use_as(ev, MEvidence, "an evidence table")
+      or_unknown(shapes.effects.get(name).map(|f| MCap([f])), "the effect #{name}")
+    }
+    XProvide(base, bindings) -> {
+      if_some(base, |b| use_as(b, MEvidence, "an evidence table"))
+      bindings.each(|(name, h)| {
+        shapes.effects.get(name) match {
+          Some(f) -> use_as(h, MCap([f]), "the handler of #{name}")
+          None -> {
+            unknown("the effect #{name}")
+            ()
+          }
+        }
+      })
+      MEvidence
+    }
+    XHandler(ops) -> want match {
+      Some(MCap([of])) -> {
+        ops.each(|o| {
+          (shapes.op)(of, o.name) match {
+            Some(t) -> use_as(o.value, t, "the operation #{o.name}")
+            None -> {
+              unknown("the operation #{o.name}")
+              ()
+            }
+          }
+        })
+        MCap([of])
+      }
+      _ -> unknown("a handler")
+    }
+    XOp(target, name, _) -> go(target) match {
+      MCap([of]) -> or_unknown((shapes.op)(of, name), "the operation #{name}")
+      other      -> unknown("the operation #{name} of #{key(other, True)}")
+    }
+    XFinally(body, cleanup, _) -> {
+      go(cleanup)
+      type_of(shapes, body, want)
+    }
+  }
+}
+
+fn variable(shapes: Shapes, x: String) -> Type uses { State[St] } {
+  st().locals.get(x) match {
+    Some(t) -> t
+    None -> shapes.signatures.get(x) match {
+      Some((params, ret)) -> {
+        ev = params.last() == Some(MEvidence)
+        given = if ev { params.take(params.length() - 1) } else { params }
+        MFn(FnType(given, ret, Sets(False, False, ev)))
+      }
+      None -> unknown("`#{x}`")
+    }
+  }
+}
+
+## The type of the first branch that gives a value.
+fn joined(
+  shapes: Shapes,
+  branches: List[fn() -> Type fails {} uses { State[St] }],
+  want: Option[Type],
+) -> Type uses { State[St] } {
+  types = branches.map(|b| b()).filter(|t| t != MNever)
+  types match {
+    [] -> MNever
+    [first, ..rest] -> {
+      ty = want.or(first)
+      [first, ..rest].each(|t| agree(shapes, ty, t, "a branch"))
+      ty
+    }
+  }
+}
+
+fn literal(l: Lit, want: Option[Type]) -> Type {
+  # The digits do not say which of the types of their width it is.
+  narrow = [MINT, MPrim(PUInt8), MPrim(PUInt)]
+  wide = [MPrim(PInt64), MPrim(PUInt64)]
+  one_of = |all: List[Type], default: Type| {
+    want.and_then(|w| all.find(|t| t == w)).or(default)
+  }
+  l match {
+    VInt(_)    -> one_of(narrow, MINT)
+    VWide(_)   -> one_of(wide, MPrim(PInt64))
+    VFloat(_)  -> MPrim(PFloat)
+    VBool(_)   -> MBOOL
+    VString(_) -> MSTRING
+    VUnit      -> MUNIT
+  }
+}
+
+fn operand_type(ty: OpTy) -> Option[Type] {
+  ty match {
+    OpInt    -> Some(MINT)
+    OpInt64  -> Some(MPrim(PInt64))
+    OpUInt8  -> Some(MPrim(PUInt8))
+    OpUInt   -> Some(MPrim(PUInt))
+    OpUInt64 -> Some(MPrim(PUInt64))
+    OpFloat  -> Some(MPrim(PFloat))
+    OpBool   -> Some(MBOOL)
+    OpString -> Some(MSTRING)
+    OpTag    -> None
+  }
+}
+
+fn is_arithmetic(op: BinOp) -> Bool {
+  [BAdd, BSub, BMul, BDiv, BRem].any(|o| o == op)
+}
+
+fn lambda(
+  shapes: Shapes,
+  params: List[String],
+  body: Expr,
+  suspends: Bool,
+  want: Option[Type],
+) -> Type uses { State[St] } {
+  outer = st()
+  upd(|s| St(turn: [], ..s))
+  ty = want match {
+    Some(MFn(f)) -> {
+      all = if f.sets.ev { f.params.append([MEvidence]) } else { f.params }
+      if all.length() != params.length() {
+        problem("a lambda of #{params.length()} parameters is used as #{key(MFn(f), True)}")
+      }
+      params.zip(all).each(|(p, t)| bind_known(shapes, p, t))
+      # What a function gives where `()` is wanted is dropped.
+      if f.ret == MUNIT {
+        type_of(shapes, body, None)
+      } else {
+        wanted(shapes, body, f.ret, "the result of a lambda")
+      }
+      MFn(f)
+    }
+    _ -> {
+      types = params.map(|p| {
+        t = or_unknown(shapes.names.get(p), "the parameter `#{p}`")
+        bind(p, t)
+        t
+      })
+      MFn(FnType(types, type_of(shapes, body, None), Sets(False, suspends, False)))
+    }
+  }
+  upd(|s| St(turn: outer.turn, ..s))
+  ty
+}
+
+fn called(shapes: Shapes, callee: Expr, args: List[Expr], want: Option[Type]) -> Type
+  uses { State[St] } {
+  callee match {
+    XVar("$causeRaise") -> {
+      args.each(|a| {
+        type_of(shapes, a, None)
+        ()
+      })
+      MNever
+    }
+    _ -> type_of(shapes, callee, None) match {
+      MFn(f) -> {
+        all = if f.sets.ev { f.params.append([MEvidence]) } else { f.params }
+        all_wanted(shapes, args, all, "argument")
+        f.ret
+      }
+      other -> {
+        args.each(|a| {
+          type_of(shapes, a, None)
+          ()
+        })
+        problem("a call of #{key(other, True)}")
+        want.or(MAny)
+      }
+    }
+  }
+}
+
+fn runtime(shapes: Shapes, name: String, args: List[Expr], want: Option[Type]) -> Type
+  uses { State[St] } {
+  if name == "$cellNew" {
+    # The function in a cell of releases (`Member.new_cell`), or a value.
+    inner = want.and_then(|w| {
+      w match {
+        MNamed(_, [t]) -> Some(t)
+        _              -> None
+      }
+    })
+    ty = args.head().map(|a| {
+      inner match {
+        Some(t) -> wanted(shapes, a, t, "the value of a cell")
+        None    -> type_of(shapes, a, None)
+      }
+    })
+    (shapes.cell)(ty.or(MUNIT))
+  } else {
+    types = args.map(|a| type_of(shapes, a, None))
+    held = types.head() match {
+      Some(MNamed(_, [t])) -> Some(t)
+      _                    -> None
+    }
+    name match {
+      "$cellGet"                        -> or_unknown(held, "the value of a cell")
+      "$cellSet" -> {
+        (held, types.get(1)) match {
+          (Some(t), Some(v)) -> agree(shapes, t, v, "the new value of a cell")
+          _                  -> ()
+        }
+        MUNIT
+      }
+      "$assertFail"                     -> MNever
+      "$assertCmp"                      -> MNever
+      "$debugPrint"                     -> MUNIT
+      "$arrayToList" -> types.head() match {
+        Some(MArray(t)) -> MList(t)
+        _               -> unknown("the array")
+      }
+      _ where name.starts_with("$show") -> MSTRING
+      _                                 -> or_unknown(want, "the runtime function #{name}")
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Fields and patterns
+
+fn field(shapes: Shapes, base: Expr, ty: Type, name: String) -> Type uses { State[St] } {
+  found = base match {
+    XVar(x) -> st().known.get(x)
+    _       -> None
+  }
+  k = if found.is_some() { found } else { (shapes.only)(ty) }
+  k.and_then(|k| {
+    k.fields.zip((shapes.fields)(k, ty)).find(|(f, _)| f == name).map(|(_, t)| t)
+  }) match {
+    Some(t) -> t
+    None    -> unknown("the field #{name} of #{key(ty, True)}")
+  }
+}
+
+fn know(e: Expr, pat: Pat) -> () uses { State[St] } {
+  (e, pat) match {
+    (XVar(x), QCtor(k, _)) -> upd(|s| St(known: s.known.insert(x, k), ..s))
+    (XTyped(v, _), _)      -> know(v, pat)
+    _                      -> ()
+  }
+}
+
+## What is known where the test `e` is true: `x match { K(..) -> True, _ -> False }` says that `x` is a `K`.
+fn refine(e: Expr) -> () uses { State[St] } {
+  e match {
+    XMatch(v, [Arm(pat:, body: XLit(VBool(True)), ..), Arm(pat: QWild, ..)]) -> know(v, pat)
+    _                                                                        -> ()
+  }
+}
+
+## The arms of a match on a value of the type `ty`, or of an `escape`, whose errors are of several types.
+fn matched(
+  shapes: Shapes,
+  scrutinee: Expr,
+  ty: Option[Type],
+  arms: List[Arm],
+  want: Option[Type],
+) -> Type uses { State[St] } {
+  joined(
+    shapes,
+    arms.map(|a| {
+      || {
+        outer = st().known
+        know(scrutinee, a.pat)
+        pattern(shapes, a.pat, ty)
+        if_some(a.guard, |g| {
+          wanted(shapes, g, MBOOL, "a guard")
+          ()
+        })
+        t = type_of(shapes, a.body, want)
+        upd(|s| St(known: outer, ..s))
+        t
+      }
+    }),
+    want,
+  )
+}
+
+fn pattern(shapes: Shapes, pat: Pat, ty: Option[Type]) -> () uses { State[St] } {
+  pat match {
+    QWild -> ()
+    QBind(x) -> ty match {
+      Some(t) -> bind_known(shapes, x, t)
+      None    -> bind(x, shapes.names.get(x).or(MAny))
+    }
+    QLit(l) -> ty match {
+      Some(t) -> agree(shapes, t, literal(l, ty), "a pattern")
+      None    -> ()
+    }
+    QCtor(k, args) -> {
+      own = (shapes.made)(k)
+      found = ty match {
+        Some(t) where t != MAny -> {
+          if_some(own, |o| agree(shapes, t, o, "the pattern #{k.name}"))
+          Some(t)
+        }
+        _ -> own
+      }
+      found match {
+        Some(t) -> args.zip((shapes.fields)(k, t)).each(|(p, f)| pattern(shapes, p, Some(f)))
+        None    -> problem("the pattern #{k.name} is of a value without a type")
+      }
+    }
+    QTuple(ps) -> ty match {
+      Some(MTuple(ts)) -> ps.zip(ts).each(|(p, t)| pattern(shapes, p, Some(t)))
+      _                -> problem("a pattern of a tuple is of a value without its type")
+    }
+    QList(ps, rest) -> ty match {
+      Some(MList(t)) -> {
+        ps.each(|p| pattern(shapes, p, Some(t)))
+        if_some(rest, |r| pattern(shapes, r, ty))
+      }
+      _ -> problem("a pattern of a list is of a value without its type")
+    }
+  }
+}

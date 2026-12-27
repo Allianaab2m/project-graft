@@ -50,6 +50,7 @@ import Check.Ty.{
   tags,
 }
 import Cx.{
+  op_id,
   is_state,
   Build,
   Cx,
@@ -74,8 +75,10 @@ import Cx.{
   here,
   instance,
   is_stateful,
+  is_typed,
   lookup_effect,
   member_suspends,
+  note,
   row_sets,
   shown_name,
   unsupported,
@@ -452,7 +455,10 @@ fn opened_member(c: Cx, id: Int, b: WithBind, member: Int, by: MemberProvider) -
             Some(TyFn(f)) -> !is_empty_row(f.fails)
             _             -> False
           }
-          pair = bind("opened", call_op(c, member, h, init_args(c, id, b), fails))
+          pair = bind(
+            "opened",
+            call_op(c, member, h, init_args(c, id, b), fails, [], op_id(c, member, [])),
+          )
           wait = if member_suspends(c, member) { MayWait } else { NoWait }
           name = fresh("h")
           release = XCall(XElement(XVar(pair), 1), [], False, wait)
@@ -494,7 +500,14 @@ fn built_in(c: Cx, id: Int, items: List[WithItem], b: WithBind) -> String
   uses { State[Build], State[Frame], State[Acc] } {
   args = init_args(c, id, b)
   name = fresh("h")
-  base = base_of(c.sigs, b.eff).def
+  tag = base_of(c.sigs, b.eff)
+  base = tag.def
+  of = if is_typed(c) {
+    note(name, here(c, cap([b.eff], EMPTY_ROW)))
+    tag.args.map(|t| here(c, t))
+  } else {
+    []
+  }
   of_state = is_state(c, base)
   which = builtin_effect(c, base).or(BTasks)
   first = args.head().or(UNIT)
@@ -508,11 +521,11 @@ fn built_in(c: Cx, id: Int, items: List[WithItem], b: WithBind) -> String
     _ where of_state -> add(Let(name, state_handler(first)))
     BGenerator -> {
       sets = arg_sets(c, id, b)
-      driver = generator_driver(c, first, sets, tasks_ev())
-      made = builtin_handler(c, which, [driver], sets.fails, shown, std.is_some())
-      add(Managed(name, made, close_generator(c, XVar(name)), "Generator"))
+      driver = generator_driver(c, first, sets, tasks_ev(), of)
+      made = builtin_handler(c, which, [driver], sets.fails, shown, std.is_some(), of)
+      add(Managed(name, made, close_generator(c, XVar(name), of), "Generator"))
     }
-    BTasks           -> add(Tasks(name, tasks_ev(), row_sets(c, c.types.fails.get(id)).fails, None))
+    BTasks -> add(Tasks(name, tasks_ev(), row_sets(c, c.types.fails.get(id)).fails, None))
     BSpawn -> {
       of_tasks = b.ty_args.head() match {
         Some(TySet(_, row)) -> row_sets(c, Some(row)).fails
@@ -521,7 +534,7 @@ fn built_in(c: Cx, id: Int, items: List[WithItem], b: WithBind) -> String
       fails = of_tasks || row_sets(c, c.types.fails.get(id)).fails
       add(Tasks(name, tasks_ev(), fails, Some(OnFailure(first, arg_sets(c, id, b)))))
     }
-    _                -> add(Let(name, builtin_handler(c, which, args, False, shown, std.is_some())))
+    _      -> add(Let(name, builtin_handler(c, which, args, False, shown, std.is_some(), of)))
   }
   name
 }

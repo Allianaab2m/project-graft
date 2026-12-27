@@ -1,0 +1,66 @@
+## The pending defect and how the program ends.
+##
+## `$defect` is the message of the pending defect, a String, or 0. The code that the compiler emits
+## looks at it after each call that can raise one, and returns.
+import Entry
+import Entry.{Entry, Text}
+import Layout.{BYTES, LENGTH}
+
+const PREFIX = "defect: "
+
+pub fn entries() -> List[Entry] {
+  [
+    Entry.code("defect", [], "(global $defect (mut i32) (i32.const 0))"),
+    Entry.data("defect_text", [Text(PREFIX)]),
+    raise(),
+    take_defect(),
+    finish(),
+  ]
+}
+
+## `raise(message)`: makes the message, whose reference it takes, the pending defect, in place of the
+## one before.
+fn raise() -> Entry {
+  Entry.code(
+    "raise",
+    ["defect", "drop"],
+    """
+    (func $raise (param $message i32)
+      (call $drop (global.get $defect))
+      (global.set $defect (local.get $message)))
+    """,
+  )
+}
+
+## `take_defect() -> message`: the message of the pending defect, which is no longer pending, or 0.
+## The caller gets the reference.
+fn take_defect() -> Entry {
+  Entry.code(
+    "take_defect",
+    ["defect"],
+    """
+    (func $take_defect (result i32)
+      (local $message i32)
+      (local.set $message (global.get $defect))
+      (global.set $defect (i32.const 0))
+      (local.get $message))
+    """,
+  )
+}
+
+## `finish()`: if a defect is pending at the end of the program, writes it and exits with 101.
+fn finish() -> Entry {
+  Entry.code(
+    "finish",
+    ["take_defect", "drop", "defect_text", "write_stderr", "print_error_line", "exit"],
+    """
+    (func $finish
+      (local $message i32)
+      (if (local.tee $message (call $take_defect)) (then
+        (call $write_stderr (global.get $defect_text) (i32.const #{PREFIX.byte_size()}))
+        (call $print_error_line (local.get $message))
+        (call $drop (local.get $message))
+        (call $exit (i32.const 101)))))
+    """,
+  )
+}

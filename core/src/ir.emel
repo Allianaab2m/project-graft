@@ -141,14 +141,20 @@ pub enum Expr {
   XUse(ev: Expr, key: String)
   ## An evidence table: `base` (or none) with the effects of `bindings` provided by the handlers.
   XProvide(base: Option[Expr], bindings: List[(String, Expr)])
-  ## A handler value: its operations by name.
-  XHandler(ops: List[(String, Expr)])
-  ## The operation `name` of a handler value.
-  XOp(target: Expr, name: String)
+  ## A handler value.
+  XHandler(ops: List[Operation])
+  ## The operation `name` of a handler value. `id` is that of the `Operation`.
+  XOp(target: Expr, name: String, id: String)
   ## `body`, then the release `cleanup` however `body` ends (`[effect.with]`). A defect of the
   ## release notes a defect of the body; `name` is the handler's.
   XFinally(body: Expr, cleanup: Expr, name: String)
+  ## `value`, which has the type `ty`. Only where the target needs types (`Cx.is_typed`), so never for JS.
+  XTyped(value: Expr, ty: Type)
 }
+
+## What a handler value does for an operation. `id` tells operations of the same name apart, by the effect and its
+## type arguments (`Cx.op_id`). It is empty for what the compiler makes itself.
+pub type Operation(name: String, id: String, value: Expr)
 
 pub type Arm(pat: Pat, guard: Option[Expr], body: Expr)
 
@@ -227,6 +233,7 @@ pub fn is_atomic(e: Expr) -> Bool {
     XVar(_)          -> True
     XLambda(..)      -> True
     XCtor(args:, ..) -> args.is_empty()
+    XTyped(v, _)     -> is_atomic(v)
     _                -> False
   }
 }
@@ -269,9 +276,10 @@ pub fn children(e: Expr) -> List[Expr] {
       handlers = bindings.map(|(_, h)| h)
       base.map(|b| [b, ..handlers]).or(handlers)
     }
-    XHandler(ops)              -> ops.map(|(_, f)| f)
-    XOp(target, _)             -> [target]
+    XHandler(ops)              -> ops.map(|o| o.value)
+    XOp(target, _, _)          -> [target]
     XFinally(body, cleanup, _) -> [body, cleanup]
+    XTyped(v, _)               -> [v]
   }
 }
 
@@ -322,8 +330,9 @@ pub fn map_children(e: Expr, f: fn(Expr) -> Expr) -> Expr {
     XEscape(body, xs)                -> XEscape(f(body), arms(xs))
     XUse(ev, key)                    -> XUse(f(ev), key)
     XProvide(base, bindings)         -> XProvide(base.map(f), bindings.map(|(k, h)| (k, f(h))))
-    XHandler(ops)                    -> XHandler(ops.map(|(n, h)| (n, f(h))))
-    XOp(target, name)                -> XOp(f(target), name)
+    XHandler(ops)                    -> XHandler(ops.map(|o| Operation(value: f(o.value), ..o)))
+    XOp(target, name, id)            -> XOp(f(target), name, id)
     XFinally(body, cleanup, name)    -> XFinally(f(body), f(cleanup), name)
+    XTyped(v, ty)                    -> XTyped(f(v), ty)
   }
 }

@@ -9,6 +9,8 @@ Stages (all but the last two by default):
   check     every diagnostic (code, place, message, help, note), on the programs, the projects, the
             code in the tests of the checkout (Rust strings) and in its Markdown
   run       the exit code, stdout and stderr of the JS that each builds, for what `emela` accepts
+  types     the types in the Core IR for native and wasm (`graft types`), on what `check` accepts; there is
+            nothing of `emela` to compare with
   selfhost  Graft built by Graft: the JS build and what it builds itself are the same
   mutants   `syntax` on files broken at random (--count, --seed)
   reflow    `fmt` on files with whitespace moved and names stretched at random
@@ -510,6 +512,32 @@ def run_programs(graft, report, paths):
             report.add(path, found)
 
 
+def core_types(graft, report, paths):
+    """Each program is checked for the targets that need types."""
+    has_main = [p for p in paths if
+                p.is_dir() and (p / "src/main.emel").exists() or p.is_file() and "fn main" in p.read_text()]
+    lib = runtime(report.checkout)[0]
+
+    def part(job):
+        target, k = job
+        some = has_main[k::20]
+        if not some:
+            return []
+        list_file = listed(f"types-{target}-{k}", some)
+        code, out, err = run([*graft, "types", list_file, lib, target], timeout=300)
+        if code != 0:
+            sys.exit(f"`graft types` failed ({code}): {err[-900:]}")
+        answers = re.split(r"^## ", out, flags=re.M)[1:]
+        return [(target, *a.rstrip("\n").split("\n")) for a in answers]
+
+    for target, head, *mistakes in sum(each(part, [(t, k) for t in ("native", "wasm") for k in range(20)]), []):
+        path, _, skipped = head.partition("\t")
+        if skipped:
+            report.skip(pathlib.Path(path))
+        else:
+            report.add(pathlib.Path(path), [f"{target}: {m}" for m in mistakes])
+
+
 def selfhost(graft, report, _):
     first, second = WORK / "self/1", WORK / "self/2"
     command = graft
@@ -528,6 +556,7 @@ STAGES = {
     "fmt": (fmt, sources),
     "check": (check, programs),
     "run": (run_programs, programs),
+    "types": (core_types, programs),
     "selfhost": (selfhost, lambda _: [ROOT]),
     "mutants": (syntax, lambda c: random_inputs(c, "mutants", broken)),
     "reflow": (fmt, lambda c: random_inputs(c, "reflow", moved)),

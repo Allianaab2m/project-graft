@@ -1,0 +1,59 @@
+## What a program is assembled from: functions, globals and static data, each with a name (`$name` in
+## the WAT) and the names of what it uses.
+import Layout
+
+pub type Entry(name: String, needs: List[String], part: Part)
+
+pub enum Part {
+  ## The WAT of a function or a global.
+  Code(wat: String)
+  ## Static data. The global `$name` is its address, a multiple of 8.
+  Data(pieces: List[Piece])
+} derive Eq, Show
+
+pub enum Piece {
+  ## 4 bytes, little-endian.
+  Word(value: Int)
+  ## The address of the static data with the name.
+  Address(name: String)
+  Text(text: String)
+} derive Eq, Show
+
+pub fn code(name: String, needs: List[String], wat: String) -> Entry {
+  Entry(name, needs, Code(wat))
+}
+
+pub fn data(name: String, pieces: List[Piece]) -> Entry {
+  needs = pieces.filter_map(|p| {
+    p match {
+      Address(other) -> Some(other)
+      _              -> None
+    }
+  })
+  Entry(name, needs, Data(pieces))
+}
+
+## The descriptor of objects of `slots` slots, of which `refs` hold references.
+pub fn descriptor(name: String, tag: Int, slots: Int, refs: List[Int]) -> Entry {
+  offsets = refs.map(|i| Word(Layout.slot(i)))
+  data(name, [Word(Layout.size(slots)), Word(tag), Word(refs.length()), ..offsets])
+}
+
+## A static object without slots, such as a constructor without fields.
+pub fn object(name: String, desc: String) -> Entry {
+  data(name, [Word(0), Address(desc)])
+}
+
+## A static String.
+pub fn string(name: String, text: String) -> Entry {
+  data(name, [Word(0), Address("string"), Word(text.byte_size()), Word(0), Text(text), Text("\n")])
+}
+
+## The size of a piece in bytes.
+pub fn piece_size(piece: Piece) -> Int {
+  piece match {
+    Word(_)    -> 4
+    Address(_) -> 4
+    Text(text) -> text.byte_size()
+  }
+}

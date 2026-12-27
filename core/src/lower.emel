@@ -9,8 +9,11 @@ import Check.Export
 import Check.Facts.{
   Facts,
   def_of,
+  effect_members,
+  effect_ops,
   is_core_module,
   is_immediate_effect,
+  is_intrinsic_effect,
   is_provided_by_host,
   item_of,
   local_of,
@@ -27,6 +30,7 @@ import Check.Hir.{
   IEnum,
   IError,
   IFn,
+  IHandler,
   ILayer,
   ITraitFn,
   IType,
@@ -36,8 +40,8 @@ import Check.Hir.{
 import Check.IntMap
 import Check.IntMap.{IntMap}
 import Check.Program.{is_exit_code}
-import Check.Signature.{sig_of}
-import Check.Ty.{TyFn}
+import Check.Signature.{base_of, provides, sig_of}
+import Check.Ty.{EMPTY_ROW, SetParamKind, Tag, TyFn, cap}
 import Check.Typeck
 import Cx.{
   Build,
@@ -51,24 +55,36 @@ import Cx.{
   OfDef,
   OfDerived,
   OfLayerArg,
+  Part,
   Problem,
   Release,
   Scope,
+  Target,
   Value,
   Whole,
   build,
   call_made,
+  cell_type,
+  ctors_of,
   define,
   field_scope,
   fresh,
   full_name,
+  here,
+  host_language,
   init_scope,
   instance,
+  is_known,
+  is_typed,
   known,
   layer_scope,
   local,
   mono,
   new_frame,
+  release_type,
+  sign,
+  target_name,
+  type_of,
   unsupported,
   upd,
   upd_frame,
@@ -97,12 +113,20 @@ import Ir.{
   XLet,
   XVar,
 }
-import Mono.{MUNIT, NO_SETS, Sets}
+import Reach
+import Typing.{Shapes}
+import Mono.{Effect, FnType, MAny, MFn, MNamed, MTuple, MUNIT, NO_SETS, Sets, Type}
 
 ## The module, and what could not be lowered.
-pub type Lowered(module: Module, problems: List[Problem])
+pub type Lowered(
+  module: Module,
+  problems: List[Problem],
+  ## For a target that needs types.
+  shapes: Option[Shapes],
+)
 
 pub fn lower(
+  target: Target,
   typed: Typeck.Checked,
   entry: Option[Int],
   files: IntMap[String],
@@ -120,6 +144,7 @@ pub fn lower(
     }
   })
   c = Cx(
+    target,
     x,
     typed.sigs,
     typed.traits,
@@ -135,7 +160,7 @@ pub fn lower(
   (module, done) = State.run(new_build(typed.types), || {
     main = typed.main.map(|m| entry_main(c, m))
     exports = Export.host_exports(x.program, entry, typed.entry_exports).filter_map(|e| {
-      names = e.exports.filter(|a| a.target == "js").map(|a| a.args)
+      names = e.exports.filter(|a| a.target == host_language(target)).map(|a| a.args)
       if names.is_empty() { None } else { Some(host_export(c, e.def, names)) }
     })
     drain(c)
@@ -160,7 +185,110 @@ pub fn lower(
       Export.is_http_service(x.program, typed.entry_exports),
     )
   })
-  Lowered(module, done.problems.sort_by(|p, q| Ord.compare(place_of(p), place_of(q))))
+  # Its copies for several types are one definition.
+  begin = done.problems
+  problems = Reach.reached(module, done.missing).fold(begin, |all, p| {
+    if all.any(|q| q == p) { all } else { [p, ..all] }
+  })
+  Lowered(
+    module,
+    problems.sort_by(|p, q| Ord.compare(place_of(p), place_of(q))),
+    if is_typed(c) { Some(shapes(c, done)) } else { None },
+  )
+}
+
+# ---------------------------------------------------------------------------------------------
+# Types
+
+fn shapes(c: Cx, done: Build) -> Shapes {
+  no_defs: Map[String, Int] = Map.empty()
+  defs = done.ctors.fold(no_defs, |m, def, k| m.insert(k.name, def))
+  owner = |def: Int| item_of(c.x, def) match {
+    Some(ICtor(i)) -> i.owner
+    _              -> def
+  }
+  # What a program calls a Task is a Child of the scheduler.
+  is_task = |def: Int| {
+    is_known(c, def, "Std.Task.Task") || Some(def) == type_def(c, "Rootstock.Scheduler.Child")
+  }
+  Shapes(
+    done.names,
+    done.signatures,
+    done.effects,
+    |k| defs.get(k.name).and_then(|def| {
+      if is_generic(c, def) { None } else { Some(MNamed(owner(def), [])) }
+    }),
+    |k, ty| defs.get(k.name).map(|def| Derive.field_types(c, def, ty)).or([]),
+    |ty| {
+      ty match {
+        MNamed(def, _) -> ctors_of(c, def) match {
+          [one] -> done.ctors.get(one)
+          _     -> None
+        }
+        _ -> None
+      }
+    },
+    |of, name| op_type(c, of, name),
+    |ty| cell_type(c, ty),
+    |a, b| is_task(a) && is_task(b),
+  )
+}
+
+## Whether the type that the constructor `def` makes has type parameters.
+fn is_generic(c: Cx, def: Int) -> Bool {
+  sig_of(c.sigs, def).map(|s| s.scheme.params.any(|p| p.kind != SetParamKind)).or(False)
+}
+
+## The bundled type `name`. The table has its constructor if that has the same name.
+fn type_def(c: Cx, name: String) -> Option[Int] {
+  c.bundled.get(name).map(|def| {
+    item_of(c.x, def) match {
+      Some(ICtor(i)) -> i.owner
+      _              -> def
+    }
+  })
+}
+
+## The type of the operation `name` in the handler values of `effect`. A handler member gives the pair of the
+## handler and the function that releases it.
+fn op_type(c: Cx, of: Effect, name: String) -> Option[Type] {
+  def = base_of(c.sigs, Tag(of.def, [])).def
+  runtime = |f: String| MNamed(type_def(c, "Rootstock.Runtime.#{f}").or(-1), of.args)
+  (name, name_of(c.x, def)) match {
+    ("$cell", "Queue")     -> Some(MFn(FnType([], runtime("Queue"), NO_SETS)))
+    ("$cell", "Semaphore") -> Some(MFn(FnType([], runtime("Semaphore"), NO_SETS)))
+    ("$cell", "Generator") -> Some(MFn(FnType([], runtime("Generator"), NO_SETS)))
+    ("$cell", "Yield")     -> Some(MFn(FnType([], runtime("Yields"), NO_SETS)))
+    ("start", _) where is_intrinsic_effect(c.x, def) -> {
+      # The functions for tasks take the evidence table (`Fiber.start`), and what they give is in a box.
+      task = MFn(FnType([], MAny, Sets(True, True, True)))
+      ret = if name_of(c.x, def) == "Tasks" {
+        MNamed(known(c, "Std.Task.Task"), [MAny])
+      } else {
+        MUNIT
+      }
+      Some(MFn(FnType([task], ret, NO_SETS)))
+    }
+    _ -> effect_ops(c.x, def).append(effect_members(c.x, def)).find(|op| {
+      name_of(c.x, op) == name
+    }).and_then(|op| {
+      s = Scope(op, of.args, None)
+      sig_of(c.sigs, op).map(|g| mono(c, s, g.scheme.ty)).map(|ty| {
+        ty match {
+          MFn(f) where effect_members(c.x, def).any(|m| m == op) -> {
+            MFn(FnType(f.params, MTuple([f.ret, release_type()]), without_ev(f.sets)))
+          }
+          MFn(f) -> MFn(FnType(f.params, f.ret, without_ev(f.sets)))
+          other  -> other
+        }
+      })
+    })
+  }
+}
+
+## An operation has what it needs of effects from where its handler was made.
+fn without_ev(s: Sets) -> Sets {
+  Sets(s.fails, s.suspends, False)
 }
 
 fn place_of(p: Problem) -> (Int, Int) {
@@ -246,6 +374,7 @@ fn run_job(c: Cx, job: Job) -> () uses { State[Build] } {
             (ps, Code(place(c, e, made.sets.suspends)))
           }
         }
+        if is_typed(c) { sign_part(c, def, args, part, made, params) }
         define(Function(made.name, name_of(c.x, def), params, body, made.sets.suspends))
       })
     }
@@ -258,6 +387,7 @@ fn run_job(c: Cx, job: Job) -> () uses { State[Build] } {
           _               -> []
         }
         body = place(c, lower_expr(c, arg), False)
+        if is_typed(c) { sign(name, params.map(noted), False, type_of(c, arg)) }
         define(
           Function(
             name,
@@ -271,8 +401,49 @@ fn run_job(c: Cx, job: Job) -> () uses { State[Build] } {
     )
     OfDerived(trait_fn, args, name) -> {
       (params, body) = derived(c, trait_fn, args)
+      if is_typed(c) {
+        (tys, ret) = signature(c, Scope(trait_fn, args, None))
+        sign(name, tys, False, ret)
+      }
       define(Function(name, name_of(c.x, trait_fn), params, Code(body), False))
     }
+  }
+}
+
+## The type of the local `name`.
+fn noted(name: String) -> Type uses { State[Build] } {
+  build().names.get(name).or(MAny)
+}
+
+## The types of the parameters and of the result that the definition of `s` is declared with; for a const, its
+## type.
+fn signature(c: Cx, s: Scope) -> (List[Type], Type) {
+  sig_of(c.sigs, s.def).map(|g| g.scheme.ty) match {
+    Some(TyFn(f)) -> (f.params.map(|p| mono(c, s, p)), mono(c, s, f.ret))
+    Some(ty)      -> ([], mono(c, s, ty))
+    None          -> ([], MUNIT)
+  }
+}
+
+## Keeps the type of the function of a part of a definition, whose parameters are `params`.
+fn sign_part(c: Cx, def: Int, args: List[Type], part: Part, made: Made, params: List[String]) -> ()
+  uses { State[Build], State[Frame] } {
+  state = item_of(c.x, def) match {
+    Some(IHandler(_)) -> MNamed(def, args)
+    _                 -> MUNIT
+  }
+  given = if made.sets.ev { params.take(params.length() - 1) } else { params }
+  part match {
+    Whole -> {
+      (tys, ret) = signature(c, Scope(def, args, None))
+      sign(made.name, tys, made.sets.ev, ret)
+    }
+    Init    -> sign(made.name, given.map(noted), made.sets.ev, state)
+    Value -> {
+      own = here(c, cap(provides(c.sigs, def), EMPTY_ROW))
+      sign(made.name, given.map(|_| state), made.sets.ev, own)
+    }
+    Release -> sign(made.name, given.map(|_| state), made.sets.ev, MUNIT)
   }
 }
 
@@ -303,7 +474,9 @@ fn whole(c: Cx, def: Int, scope: Scope, made: Made) -> (List[String], Body)
     Some(IFn(f)) -> f.body match {
       Some(b) -> code(f.sig.params, b)
       None -> {
-        if !f.externals.any(|e| e.target == "js") { missing_external(c, def) }
+        if !f.externals.any(|e| e.target == host_language(c.target)) {
+          missing_external(c, def, made.name)
+        }
         (f.sig.params.map(|p| local(c, p.local)), host(c, def, f, scope))
       }
     }
@@ -325,18 +498,18 @@ fn whole(c: Cx, def: Int, scope: Scope, made: Made) -> (List[String], Body)
 # ---------------------------------------------------------------------------------------------
 # The host
 
-fn missing_external(c: Cx, def: Int) -> () uses { State[Build] } {
-  message = "external function `#{name_of(c.x, def)}` has no `@external(js, ...)` for target `js`"
-  help = "add `@external(js, ...)`, or avoid calling it from the entry"
+fn missing_external(c: Cx, def: Int, name: String) -> () uses { State[Build] } {
+  language = host_language(c.target)
+  message = "external function `#{name_of(c.x, def)}` has no `@external(#{language}, ...)` for target `#{target_name(c.target)}`"
+  help = "add `@external(#{language}, ...)`, or avoid calling it from the entry"
   problem = Problem(def_of(c.x, def).span, "E5001", message, help)
-  # Its copies for several types are one definition.
-  if !build().problems.any(|p| p == problem) {
-    upd(|b| Build(problems: [problem, ..b.problems], ..b))
-  }
+  upd(|b| Build(missing: [(name, problem), ..b.missing], ..b))
 }
 
 fn host(c: Cx, def: Int, f: FnItem, scope: Scope) -> Body {
-  target = f.externals.find(|e| e.target == "js").and_then(|e| host_ref(c, def, e))
+  target = f.externals.find(|e| e.target == host_language(c.target)).and_then(
+    |e| host_ref(c, def, e),
+  )
   sig_of(c.sigs, def).map(|s| s.scheme.ty) match {
     Some(TyFn(t)) -> Host(target, t.params.map(|p| mono(c, scope, p)), mono(c, scope, t.ret))
     _             -> Host(target, [], MUNIT)
@@ -398,6 +571,7 @@ fn entry_main(c: Cx, def: Int) -> String uses { State[Build] } {
     code = fresh("code")
     exit = instance(c, known(c, "Std.Process.exit_with"), [], Whole)
     body = XLet(code, call_made(made, [], UNIT), call_made(exit, [XVar(code)], UNIT))
+    if is_typed(c) { sign(name, [], False, MUNIT) }
     define(Function(name, "main", [], Code(body), made.sets.suspends))
     name
   } else {

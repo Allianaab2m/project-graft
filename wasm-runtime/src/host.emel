@@ -1,0 +1,170 @@
+## The host: standard output and error, the end of the program, and `run`, which the component
+## exports.
+##
+## Each output is one stream, made at the first write. A write waits until the host has the bytes, so
+## what a program writes to both outputs keeps its order. The imports (`$host.*`) are declared by
+## `Component`.
+import Entry
+import Entry.{Entry}
+import Layout.{BYTES, EVENT, FUTURE, LENGTH}
+
+## The status of a stream or future operation that has to wait.
+const BLOCKED = -1
+
+## The most bytes that one `stream.write` takes: the count is in the high 28 bits of its result.
+const MOST = 0x0FFFFFFF
+
+## `$stderr` when its reader is gone.
+const LOST = -1
+
+## The exit code of a program whose standard output nobody reads any more.
+const STDOUT_LOST = 141
+
+pub fn entries() -> List[Entry] {
+  List.flatten(
+    [
+      output("stdout", "(call $exit (i32.const #{STDOUT_LOST}))", ["exit"]),
+      output("stderr", "(global.set $stderr (i32.const #{LOST}))", []),
+      [
+        print("print_line", "stdout"),
+        print("print_error_line", "stderr"),
+        Entry.code("events", [], "(global $events (mut i32) (i32.const 0))"),
+        wait(),
+        send(),
+        exit(),
+        run(),
+      ],
+    ],
+  )
+}
+
+## An output: `$stdout` is the writable end of its stream (0 before the first write),
+## `$stdout_done` the future of the host's result, `$write_stdout` writes `length` bytes at `from`,
+## and `$close_stdout` ends the stream and waits until the host has written it. `lost` is run when
+## the reader of the output is gone.
+fn output(name: String, lost: String, lost_needs: List[String]) -> List[Entry] {
+  [
+    Entry.code(name, [], "(global $#{name} (mut i32) (i32.const 0))"),
+    Entry.code("#{name}_done", [], "(global $#{name}_done (mut i32) (i32.const 0))"),
+    Entry.code(
+      "write_#{name}",
+      [name, "#{name}_done", "send", ..lost_needs],
+      """
+      (func $write_#{name} (param $from i32) (param $length i32)
+        (local $ends i64)
+        (if (i32.eqz (global.get $#{name})) (then
+          (local.set $ends (call $host.stream_new))
+          (global.set $#{name} (i32.wrap_i64 (i64.shr_u (local.get $ends) (i64.const 32))))
+          (global.set $#{name}_done (call $host.#{name} (i32.wrap_i64 (local.get $ends))))))
+        (if (i32.gt_s (global.get $#{name}) (i32.const 0)) (then
+          (if (i32.eqz (call $send (global.get $#{name}) (local.get $from) (local.get $length)))
+            (then
+              (global.set $#{name} (i32.const 0))
+              #{lost})))))
+      """,
+    ),
+    Entry.code(
+      "close_#{name}",
+      [name, "#{name}_done", "wait"],
+      """
+      (func $close_#{name}
+        (if (i32.gt_s (global.get $#{name}) (i32.const 0)) (then
+          (call $host.stream_drop (global.get $#{name}))
+          (global.set $#{name} (i32.const 0))
+          (drop (call $wait (global.get $#{name}_done)
+            (call $host.future_read (global.get $#{name}_done) (i32.const #{FUTURE})))))))
+      """,
+    ),
+  ]
+}
+
+## `print_line(string)`: writes a String and a line break to `output`. The line break is put in the
+## byte that a String has after its text, so that one write is enough.
+fn print(name: String, output: String) -> Entry {
+  Entry.code(
+    name,
+    ["write_#{output}"],
+    """
+    (func $#{name} (param $string i32)
+      (local $length i32)
+      (local.set $length (i32.load offset=#{LENGTH} (local.get $string)))
+      (i32.store8 offset=#{BYTES} (i32.add (local.get $string) (local.get $length)) (i32.const 10))
+      (call $write_#{output}
+        (i32.add (local.get $string) (i32.const #{BYTES}))
+        (i32.add (local.get $length) (i32.const 1))))
+    """,
+  )
+}
+
+## `wait(handle, status) -> status`: when `status`, that of an operation on the stream or future, says
+## that it has to wait, waits for the end of the operation.
+fn wait() -> Entry {
+  Entry.code(
+    "wait",
+    ["events"],
+    """
+    (func $wait (param $handle i32) (param $status i32) (result i32)
+      (if (i32.ne (local.get $status) (i32.const #{BLOCKED})) (then (return (local.get $status))))
+      (if (i32.eqz (global.get $events)) (then (global.set $events (call $host.set_new))))
+      (call $host.join (local.get $handle) (global.get $events))
+      (drop (call $host.set_wait (global.get $events) (i32.const #{EVENT})))
+      (call $host.join (local.get $handle) (i32.const 0))
+      (i32.load offset=#{EVENT + 4} (i32.const 0)))
+    """,
+  )
+}
+
+## `send(stream, from, length) -> sent`: writes all the bytes; 0 if the reader is gone.
+fn send() -> Entry {
+  Entry.code(
+    "send",
+    ["wait"],
+    """
+    (func $send (param $stream i32) (param $from i32) (param $length i32) (result i32)
+      (local $status i32) (local $count i32)
+      (loop $more
+        (if (i32.eqz (local.get $length)) (then (return (i32.const 1))))
+        (local.set $status (call $wait (local.get $stream)
+          (call $host.stream_write (local.get $stream) (local.get $from)
+            (select (local.get $length) (i32.const #{MOST})
+              (i32.lt_u (local.get $length) (i32.const #{MOST}))))))
+        (local.set $count (i32.shr_u (local.get $status) (i32.const 4)))
+        (local.set $from (i32.add (local.get $from) (local.get $count)))
+        (local.set $length (i32.sub (local.get $length) (local.get $count)))
+        (br_if $more (i32.eqz (i32.and (local.get $status) (i32.const 15)))))
+      (i32.const 0))
+    """,
+  )
+}
+
+## `exit(code)`: ends the program, after the host has written its output.
+fn exit() -> Entry {
+  Entry.code(
+    "exit",
+    ["close_stdout", "close_stderr"],
+    """
+    (func $exit (param $code i32)
+      (call $close_stdout)
+      (call $close_stderr)
+      (call $host.exit (local.get $code))
+      (unreachable))
+    """,
+  )
+}
+
+## The export: runs `$main` of the program, then reports how it ended.
+fn run() -> Entry {
+  Entry.code(
+    "run",
+    ["finish", "close_stdout", "close_stderr"],
+    """
+    (func $run (export "run") (result i32)
+      (call $main)
+      (call $finish)
+      (call $close_stdout)
+      (call $close_stderr)
+      (call $host.return (i32.const 0))
+      (i32.const 0))
+    """,
+  )
+}

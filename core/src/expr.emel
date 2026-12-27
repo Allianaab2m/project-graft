@@ -94,6 +94,7 @@ import Cx.{
   SelfCap,
   Whole,
   bind_local,
+  build,
   call_made,
   ctor,
   ctors_of,
@@ -105,9 +106,13 @@ import Cx.{
   fresh,
   full_name,
   instance,
+  is_typed,
   known,
   lookup_effect,
   local,
+  local_type,
+  note,
+  sign,
   here,
   ty_args,
   type_of,
@@ -173,6 +178,7 @@ import Ir.{
   XMatch,
   XRuntime,
   XTuple,
+  XTyped,
   XUnary,
   XVar,
   is_atomic,
@@ -180,13 +186,13 @@ import Ir.{
   text,
   truth,
 }
-import Mono.{NO_SETS, Type}
+import Mono.{MAny, MUNIT, NO_SETS, Type}
 import Syntax.Source.{slice}
 import Walk.{child_exprs}
 import With.{lower_with}
 
 pub fn lower_expr(c: Cx, id: Int) -> Expr uses { State[Build], State[Frame] } {
-  value = kind(c, id)
+  value = typed(c, id, kind(c, id))
   narrowings = c.types.typed.narrowings
   if narrowings.is_empty() {
     value
@@ -195,6 +201,17 @@ pub fn lower_expr(c: Cx, id: Int) -> Expr uses { State[Build], State[Frame] } {
       Some(wanted) -> narrow(c, id, value, wanted)
       None         -> value
     }
+  }
+}
+
+## `value` with the type of the expression `id`, unless it is plain to see or the target needs none.
+fn typed(c: Cx, id: Int, value: Expr) -> Expr uses { State[Frame] } {
+  value match {
+    _ where !is_typed(c) -> value
+    XVar(_)              -> value
+    XLit(_)              -> value
+    XTyped(..)           -> value
+    _                    -> XTyped(value, type_of(c, id))
   }
 }
 
@@ -712,6 +729,7 @@ fn local_fn(c: Cx, f: LocalFn) -> () uses { State[Build], State[Frame] } {
   )
   params = taken.map(|l| {
     p = fresh(local_of(c.x, l).name)
+    if is_typed(c) { note(p, local_type(c, l)) }
     bind_local(l, p)
     p
   })
@@ -719,6 +737,15 @@ fn local_fn(c: Cx, f: LocalFn) -> () uses { State[Build], State[Frame] } {
   ev = if sets.ev { Some(fresh("ev")) } else { None }
   upd_frame(|r| Frame(self_cap: r.self_cap.map(|s| SelfCap(ev:, ..s)), ..r))
   body = with_ev(ev, || lower_expr(c, f.body))
+  if is_typed(c) {
+    types = build().names
+    all = params.append(own).map(|p| types.get(p).or(MAny))
+    ret = c.types.typed.locals.get(f.local) match {
+      Some(TyFn(t)) -> here(c, t.ret)
+      _             -> MUNIT
+    }
+    sign(name, all, sets.ev, ret)
+  }
   define(
     Function(
       name,

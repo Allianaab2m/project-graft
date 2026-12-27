@@ -32,7 +32,8 @@ import Cx.{
   unsupported,
   upd_frame,
 }
-import Ir.{Expr, UNIT, XCtor, XHandler, XLambda, XTuple, waits}
+import Ir.{Expr, Operation, UNIT, XCtor, XHandler, XLambda, XTuple, waits}
+import Mono.{MNamed}
 import Member.{guard_init, init_opens, open_inner}
 
 ## The parameters and the body of a function of the handler `def`.
@@ -53,6 +54,10 @@ fn init(c: Cx, def: Int, h: HandlerItem, table: List[String]) -> (List[String], 
   uses { State[Build], State[Frame] } {
   params = h.init_params.map(|p| local(c, p.local))
   opened = init_opens(c, def).map(|s| Opened(fresh("opened"), s))
+  opened match {
+    Some(o) where Cx.is_typed(c) -> Cx.note(o.cell, Cx.cell_type(c, Cx.release_type()))
+    _                            -> ()
+  }
   upd_frame(|r| Frame(opened:, ..r))
   body = (h.init, h.ctor) match {
     (Some(b), _) -> {
@@ -87,8 +92,11 @@ fn value(c: Cx, def: Int, h: HandlerItem, made: Made, table: List[String]) -> (L
   uses { State[Build], State[Frame] } {
   state = if is_stateful(h) { Some(fresh("self")) } else { None }
   state match {
-    Some(s) -> h.ops.each(|o| bind_local(o.self_local, s))
-    None    -> ()
+    Some(s) -> {
+      if Cx.is_typed(c) { Cx.note(s, MNamed(def, frame().scope.args)) }
+      h.ops.each(|o| bind_local(o.self_local, s))
+    }
+    None -> ()
   }
   upd_frame(|r| Frame(self_cap: Some(SelfCap(made, state, r.ev)), ..r))
   own = cap(provides(c.sigs, def), EMPTY_ROW) match {
@@ -123,11 +131,17 @@ fn value(c: Cx, def: Int, h: HandlerItem, made: Made, table: List[String]) -> (L
     }
   })
   handlers = own.map(|t| {
-    base = base_of(c.sigs, t).def
+    tag = base_of(c.sigs, t)
+    base = tag.def
+    of = tag.args.map(|a| Cx.here(c, a))
     XHandler(
       all.filter_map(|(op, name, f)| {
         parent = def_of(c.x, op).parent
-        if parent == Some(t.def) || parent == Some(base) { Some((name, f)) } else { None }
+        if parent == Some(t.def) || parent == Some(base) {
+          Some(Operation(name, Cx.op_id(c, op, of), f))
+        } else {
+          None
+        }
       }),
     )
   })

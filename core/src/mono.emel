@@ -29,6 +29,10 @@ pub enum Type {
   ## A capability of one or more effects.
   MCap(effects: List[Effect])
   MSet(set: Sets)
+  ## A value of any type, held in a box. Never for JS, where a value needs none.
+  MAny
+  ## The evidence table.
+  MEvidence
 } derive Eq
 
 pub type FnType(params: List[Type], ret: Type, sets: Sets) derive Eq
@@ -76,6 +80,8 @@ pub fn key(ty: Type, sets: Bool) -> String {
     }
     MCap(effects)     -> "use #{String.join(effects.map(|e| effect_key(e, sets)), "+")}"
     MSet(set)         -> if sets { set_key(set) } else { "_" }
+    MAny              -> "?"
+    MEvidence         -> "ev"
   }
 }
 

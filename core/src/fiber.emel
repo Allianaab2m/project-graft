@@ -1,8 +1,9 @@
 ## Tasks and waiting (spec chapter 11). The scheduler is written in Emela (`Rootstock.Scheduler`), and
 ## lowering calls its functions. Follows `lower/fiber.rs` and `lower/place.rs` of emela-core.
 import Std.State.{State}
-import Cx.{Build, Cx, Frame, Made, Whole, fresh, instance, known, known_ctor}
+import Cx.{Build, Cx, Frame, Made, Whole, erased, fresh, instance, known, known_ctor}
 import Ir.{
+  Operation,
   Arm,
   Expr,
   Interruptible,
@@ -28,7 +29,8 @@ import Ir.{
   truth,
   waits,
 }
-import Mono.{MSet, MUNIT, Sets, Type}
+import Mono
+import Mono.{MSet, Sets, Type}
 
 ## The set argument for an E that is empty or not.
 pub fn errors_arg(fails: Bool) -> Type {
@@ -36,7 +38,7 @@ pub fn errors_arg(fails: Bool) -> Type {
 }
 
 ## A function of the scheduler. What it does is the same for every type of a value, so all share the
-## copy for `()`.
+## copy for one type (`erased`).
 pub fn scheduler(c: Cx, name: String, args: List[Type]) -> Made uses { State[Build] } {
   instance(c, known(c, "Rootstock.Scheduler.#{name}"), args, Whole)
 }
@@ -72,7 +74,7 @@ pub fn raise_exit(c: Cx, exit: Expr, fails: Bool) -> Expr uses { State[Build] } 
 ## Runs `e`, which may wait, to its end on the spot.
 pub fn run_in_place(c: Cx, e: Expr, fails: Bool) -> Expr uses { State[Build] } {
   run = XLambda([], e, True)
-  raise_exit(c, call_scheduler(c, "in_place", [MUNIT, errors_arg(fails)], [run]), fails)
+  raise_exit(c, call_scheduler(c, "in_place", [erased(c), errors_arg(fails)], [run]), fails)
 }
 
 ## `e`, the body of a function that suspends or not, with every call that may wait where it cannot run in
@@ -98,9 +100,9 @@ fn move(c: Cx, e: Expr, suspends: Bool) -> Expr uses { State[Build] } {
     ) match {
       XCall(callee, args, fails, _) -> {
         (lets, target) = callee match {
-          XOp(h, name) -> {
+          XOp(h, name, id) -> {
             (l, value) = named("h", h)
-            (l, XOp(value, name))
+            (l, XOp(value, name, id))
           }
           _ -> named("f", callee)
         }
@@ -134,14 +136,18 @@ fn named(hint: String, e: Expr) -> (List[(String, Expr)], Expr) uses { State[Bui
 # ---------------------------------------------------------------------------------------------
 # Tasks
 
-## The call `tasks.start(f)`, where `sets` are those of `f`. The implementation of `start` calls the
-## function that it gets with the table of the `with` that made the group.
-pub fn start(handler_value: Expr, f: Expr, sets: Sets) -> Expr uses { State[Build] } {
+## The call `tasks.start(f)`, where `ty` is the type that the operation declares for `f`. The
+## implementation of `start` calls the function that it gets with the table of the `with` that made the
+## group.
+pub fn start(handler_value: Expr, f: Expr, ty: Type) -> Expr uses { State[Build] } {
+  sets = Mono.sets_of(ty)
   (tasks, run, ev) = (fresh("tasks"), fresh("f"), fresh("ev"))
+  # What is given may have fewer sets than the operation declares.
+  Cx.note(run, ty)
   given = if sets.ev { [XVar(ev)] } else { [] }
   wait = if sets.suspends { MayWait } else { NoWait }
   g = XLambda([ev], XCall(XVar(run), given, sets.fails, wait), sets.suspends)
-  XLet(tasks, handler_value, XLet(run, f, XCall(XOp(XVar(tasks), "start"), [g], False, NoWait)))
+  XLet(tasks, handler_value, XLet(run, f, XCall(XOp(XVar(tasks), "start", ""), [g], False, NoWait)))
 }
 
 ## What a background does with the failure of a task: a variable that holds it, and how it is called.
@@ -173,7 +179,7 @@ pub fn in_scope(
   exit = call_scheduler(
     c,
     "scope",
-    [MUNIT, errors_arg(fails)],
+    [erased(c), errors_arg(fails)],
     [truth(background.is_some()), name, body],
   )
   run = raise_exit(c, exit, fails)
@@ -201,7 +207,7 @@ fn handler_of_tasks(
   fork = |task: Expr, may_fail: Bool| call_scheduler(
     c,
     "fork",
-    [MUNIT, errors_arg(may_fail)],
+    [erased(c), errors_arg(may_fail)],
     [XVar(scope), XLambda([], task, True)],
   )
   start_op = on_failure match {
@@ -213,7 +219,7 @@ fn handler_of_tasks(
       attempt = call_scheduler(
         c,
         "attempt",
-        [MUNIT, errors_arg(fails), MSet(Sets(False, True, False))],
+        [erased(c), errors_arg(fails), MSet(Sets(False, True, False))],
         [XLambda([], run, True)],
       )
       failed = QCtor(known_ctor(c, "Std.Exit.Failure"), [QBind(cause)])
@@ -221,7 +227,7 @@ fn handler_of_tasks(
       XLet(fresh("_"), fork(task, False), UNIT)
     }
   }
-  XHandler([("start", XLambda([g], start_op, False))])
+  XHandler([Operation("start", "", XLambda([g], start_op, False))])
 }
 
 # ---------------------------------------------------------------------------------------------

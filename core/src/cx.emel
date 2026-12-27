@@ -12,6 +12,7 @@ import Std.State.{State}
 import Check.Facts
 import Check.Facts.{Facts, con_def, core_def, def_of, is_provided_by_host, item_of, name_of}
 import Check.Hir.{
+  IOp,
   CtorKind,
   EffectKind,
   FnKind,
@@ -67,9 +68,11 @@ import Ir.{Ctor, Expr, Function, NoWait, UNIT, Waits, XCall, XUse, XVar}
 import Mono.{
   Effect,
   FnType,
+  MAny,
   MArray,
   MBytes,
   MCap,
+  MEvidence,
   MFn,
   MList,
   MNamed,
@@ -85,8 +88,46 @@ import Mono.{
   keys,
 }
 
+## What the program is built for.
+pub enum Target {
+  Js
+  Native
+  Wasm
+} derive Eq
+
+## The name of the target on the command line.
+pub fn target_name(t: Target) -> String {
+  t match {
+    Js     -> "js"
+    Native -> "native"
+    Wasm   -> "wasm"
+  }
+}
+
+## What `@external` and `@export` call the host of the target.
+pub fn host_language(t: Target) -> String {
+  t match {
+    Js     -> "js"
+    Native -> "c"
+    Wasm   -> "wasm"
+  }
+}
+
+## Whether the target needs the types of values, which are then kept (`note`, `sign`) and written into
+## the IR (`XTyped`).
+pub fn is_typed(c: Cx) -> Bool {
+  c.target != Js
+}
+
+## The type argument for a type that a function shared by all types does not look at: values of it are in
+## boxes where the target needs types.
+pub fn erased(c: Cx) -> Type {
+  if is_typed(c) { MAny } else { MUNIT }
+}
+
 ## What is only read.
 pub type Cx(
+  target: Target,
   x: Facts,
   sigs: Signatures,
   traits: Traits,
@@ -146,9 +187,17 @@ pub type Build(
   helpers: Map[String, String],
   layer_args: IntMap[String],
   problems: List[Problem],
+  ## The functions that the host lacks for the target.
+  missing: List[(String, Problem)],
   ## What type checking knows, with the bodies inferred since (`Typeck.with_body`), and whose those are.
   types: Types,
   inferred: IntMap[Bool],
+  ## The types of locals by their names in the IR: those of the source, and parameters.
+  names: Map[String, Type],
+  ## Functions → the types of the parameters, the evidence table included, and of the result.
+  signatures: Map[String, (List[Type], Type)],
+  ## The keys of evidence tables → the effects.
+  effects: Map[String, Effect],
 )
 
 pub fn new_build(types: Types) -> Build {
@@ -162,8 +211,12 @@ pub fn new_build(types: Types) -> Build {
     Map.empty(),
     IntMap.empty(),
     [],
+    [],
     types,
     IntMap.empty(),
+    Map.empty(),
+    Map.empty(),
+    Map.empty(),
   )
 }
 
@@ -182,6 +235,18 @@ pub fn fresh(hint: String) -> String uses { State[Build] } {
   n = build().next
   upd(|b| Build(next: n + 1, ..b))
   "#{hint}$#{n}"
+}
+
+## Keeps the type of the local `name`.
+pub fn note(name: String, ty: Type) -> () uses { State[Build] } {
+  upd(|b| Build(names: b.names.insert(name, ty), ..b))
+}
+
+## Keeps the type of the function `name`. `takes_ev` tells whether it takes the evidence table.
+pub fn sign(name: String, params: List[Type], takes_ev: Bool, ret: Type) -> ()
+  uses { State[Build] } {
+  all = if takes_ev { params.append([MEvidence]) } else { params }
+  upd(|b| Build(signatures: b.signatures.insert(name, (all, ret)), ..b))
 }
 
 ## The context for lowering `def`: with the types of its body.
@@ -277,9 +342,25 @@ pub fn local(c: Cx, id: Int) -> String uses { State[Build], State[Frame] } {
       data = Facts.local_of(c.x, id)
       name = fresh(if data.kind == PatParamLocal { "arg" } else { data.name })
       bind_local(id, name)
+      if is_typed(c) { note(name, local_type(c, id)) }
       name
     }
   }
+}
+
+## The type of a cell that holds a value of the type `ty`.
+pub fn cell_type(c: Cx, ty: Type) -> Type {
+  MNamed(c.bundled.get("Rootstock.Kernel.Cell").or(-1), [ty])
+}
+
+## A function without parameters that releases something.
+pub fn release_type() -> Type {
+  MFn(FnType([], MUNIT, NO_SETS))
+}
+
+## The type of a local of the source.
+pub fn local_type(c: Cx, id: Int) -> Type uses { State[Frame] } {
+  c.types.typed.locals.get(id).map(|t| mono(c, frame().scope, t)).or(MAny)
 }
 
 pub fn bind_local(id: Int, name: String) -> () uses { State[Frame] } {
@@ -331,10 +412,10 @@ pub fn mono(c: Cx, s: Scope, ty: Ty) -> Type {
     TyPrim(p)      -> MPrim(p)
     TyNever        -> MNever
     TyVar(v) -> c.types.generalized_tys.get(s.def).or([]).find(|(w, _)| w == v) match {
-      Some((_, i)) -> s.args.get(i).or(MUNIT)
-      None         -> MUNIT
+      Some((_, i)) -> s.args.get(i).or(erased(c))
+      None         -> erased(c)
     }
-    TyBound(i)     -> s.args.get(i).or(MUNIT)
+    TyBound(i)     -> s.args.get(i).or(erased(c))
     TyFn(f)        -> MFn(FnType(all(f.params), mono(c, s, f.ret), fn_sets(c, s, f.fails, f.uses)))
     TyTuple(es)    -> MTuple(all(es))
     TyList(e)      -> MList(mono(c, s, e))
@@ -345,6 +426,8 @@ pub fn mono(c: Cx, s: Scope, ty: Ty) -> Type {
           [elem, ..] -> MArray(mono(c, s, elem))
           []         -> MBytes
         }
+      } else if is_typed(c) && is_known(c, def, "Rootstock.Kernel.Value") {
+        MAny
       } else {
         MNamed(def, all(args.take(visible(c, def, args.length()))))
       }
@@ -445,6 +528,11 @@ pub fn full_name(c: Cx, def: Int) -> String {
   }
 }
 
+## Whether `def` is the bundled definition `name`, whose module the program may not reach.
+pub fn is_known(c: Cx, def: Int, name: String) -> Bool {
+  c.bundled.get(name) == Some(def)
+}
+
 pub fn known(c: Cx, name: String) -> Int {
   c.bundled.get(name) match {
     Some(def) -> def
@@ -467,8 +555,21 @@ pub fn key_of(c: Cx, s: Scope, tag: Tag) -> String uses { State[Build] } {
     None -> {
       name = fresh(output_name(c, tag.def))
       upd(|b| Build(effect_keys: b.effect_keys.insert(id, name), ..b))
+      if is_typed(c) {
+        to = Effect(tag.def, tag.args.map(|t| mono(c, s, t)))
+        upd(|b| Build(effects: b.effects.insert(name, to), ..b))
+      }
       name
     }
+  }
+}
+
+## The `Operation.id` of the operation `op` of an effect with the type arguments `of`. A handler member has one
+## for all type arguments, as `of` is not at hand where it is opened.
+pub fn op_id(c: Cx, op: Int, of: List[Type]) -> String {
+  item_of(c.x, op) match {
+    Some(IOp(_)) -> "#{op}[#{keys(of, False)}]"
+    _            -> "#{op}"
   }
 }
 
@@ -620,7 +721,7 @@ pub fn ty_args(c: Cx, def: Int, expr: Int) -> List[Type] uses { State[Frame] } {
         } else {
           recorded.get(i) match {
             Some(t) -> mono(c, s, t)
-            None    -> at(variables, i).map(|v| mono(c, s, TyVar(v))).or(MUNIT)
+            None    -> at(variables, i).map(|v| mono(c, s, TyVar(v))).or(erased(c))
           }
         }
       })

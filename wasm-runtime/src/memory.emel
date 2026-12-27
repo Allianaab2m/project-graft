@@ -1,0 +1,220 @@
+## The allocator and reference counting, on the layout of `Layout`.
+import Entry
+import Entry.{Entry, Text, Word}
+import Layout.{BINS, BLOCK_SIZE, COUNT, DESC, DESC_OFFSETS, DESC_REFS, DESC_SIZE, PAGE, SMALL}
+
+const OUT_OF_MEMORY = "emela: out of memory\n"
+
+pub fn entries() -> List[Entry] {
+  [
+    Entry.code("live", [], "(global $live (mut i32) (i32.const 0))"),
+    # The descriptor of String: its size is in the object, and it holds no references.
+    Entry.data("string", [Word(0), Word(0), Word(0)]),
+    Entry.data("out_of_memory_text", [Text(OUT_OF_MEMORY)]),
+    alloc(),
+    alloc_sized(),
+    block_size(),
+    bin(),
+    extend_heap(),
+    out_of_memory(),
+    dup(),
+    drop(),
+    free(),
+  ]
+}
+
+## `alloc(size, descriptor) -> object`: a new object of `size` bytes with one reference. `size`
+## is a multiple of 8, and what the object holds is not set. `$live` is the number of objects that
+## are allocated and not freed.
+fn alloc() -> Entry {
+  Entry.code(
+    "alloc",
+    ["live", "bin", "block_size", "extend_heap"],
+    """
+    (func $alloc (param $size i32) (param $desc i32) (result i32)
+      (local $bin i32) (local $object i32)
+      (local.set $bin (call $bin (local.get $size)))
+      (if (local.tee $object (i32.load (local.get $bin)))
+        (then (i32.store (local.get $bin) (i32.load (local.get $object))))
+        (else (local.set $object (call $extend_heap (call $block_size (local.get $size))))))
+      (i32.store offset=#{COUNT} (local.get $object) (i32.const 1))
+      (i32.store offset=#{DESC} (local.get $object) (local.get $desc))
+      (global.set $live (i32.add (global.get $live) (i32.const 1)))
+      (local.get $object))
+    """,
+  )
+}
+
+## `alloc_sized(size, descriptor) -> object`: a new object that keeps the size of its block, for a
+## descriptor that says none. `size` is any number of bytes, the header included.
+fn alloc_sized() -> Entry {
+  Entry.code(
+    "alloc_sized",
+    ["alloc", "block_size"],
+    """
+    (func $alloc_sized (param $size i32) (param $desc i32) (result i32)
+      (local $object i32)
+      (local.set $size (call $block_size (local.get $size)))
+      (local.set $object (call $alloc (local.get $size) (local.get $desc)))
+      (i32.store offset=#{BLOCK_SIZE} (local.get $object) (local.get $size))
+      (local.get $object))
+    """,
+  )
+}
+
+## `block_size(size) -> size`: the size of the block for `size` bytes: rounded up to a multiple of 8,
+## or above SMALL to 5, 6, 7 or 8 quarters of a power of 2. It is 0 when that is 2^32.
+fn block_size() -> Entry {
+  Entry.code(
+    "block_size",
+    [],
+    """
+    (func $block_size (param $size i32) (result i32)
+      (local $rest i32)
+      (local.set $rest (i32.const 7))
+      (local.set $size (i32.sub (local.get $size) (i32.const 1)))
+      (if (i32.ge_u (local.get $size) (i32.const #{SMALL})) (then
+        (local.set $rest
+          (i32.shr_u (i32.const 0x1fffffff) (i32.clz (local.get $size))))))
+      (i32.add (i32.or (local.get $size) (local.get $rest)) (i32.const 1)))
+    """,
+  )
+}
+
+## `bin(size) -> address`: the bin of the blocks for `size` bytes, a multiple of 8.
+fn bin() -> Entry {
+  Entry.code(
+    "bin",
+    [],
+    """
+    (func $bin (param $size i32) (result i32)
+      (local $log i32)
+      (if (i32.le_u (local.get $size) (i32.const #{SMALL}))
+        (then (return (i32.add (i32.const #{BINS}) (i32.shr_u (local.get $size) (i32.const 1))))))
+      (local.set $size (i32.sub (local.get $size) (i32.const 1)))
+      (local.set $log (i32.sub (i32.const 31) (i32.clz (local.get $size))))
+      (i32.add
+        (i32.const #{BINS + 4 * (SMALL / 8 + 1 - 4)})
+        (i32.shl
+          (i32.add
+            (i32.shl (i32.sub (local.get $log) (i32.const 9)) (i32.const 2))
+            (i32.shr_u (local.get $size) (i32.sub (local.get $log) (i32.const 2))))
+          (i32.const 2))))
+    """,
+  )
+}
+
+## `extend_heap(size) -> address`: a new block at the end of the heap. `$heap` is where it ends.
+fn extend_heap() -> Entry {
+  Entry.code(
+    "extend_heap",
+    ["out_of_memory"],
+    """
+    (func $extend_heap (param $size i32) (result i32)
+      (local $block i32) (local $end i64) (local $limit i64)
+      (local.set $block (global.get $heap))
+      (local.set $end
+        (i64.add (i64.extend_i32_u (local.get $block)) (i64.extend_i32_u (local.get $size))))
+      (local.set $limit (i64.mul (i64.extend_i32_u (memory.size)) (i64.const #{PAGE})))
+      (if (i32.or (i32.eqz (local.get $size)) (i64.gt_u (local.get $end) (i64.const 0xffffffff)))
+        (then (call $out_of_memory)))
+      (if (i64.gt_u (local.get $end) (local.get $limit)) (then
+        (if (i32.eq (i32.const -1) (memory.grow (i32.wrap_i64 (i64.div_u
+              (i64.add (i64.sub (local.get $end) (local.get $limit)) (i64.const #{PAGE - 1}))
+              (i64.const #{PAGE})))))
+          (then (call $out_of_memory)))))
+      (global.set $heap (i32.wrap_i64 (local.get $end)))
+      (local.get $block))
+    """,
+  )
+}
+
+## Ends the program with a trap, as nothing that needs memory can run any more.
+fn out_of_memory() -> Entry {
+  Entry.code(
+    "out_of_memory",
+    ["out_of_memory_text", "write_stderr"],
+    """
+    (func $out_of_memory
+      (call $write_stderr (global.get $out_of_memory_text)
+        (i32.const #{OUT_OF_MEMORY.byte_size()}))
+      (unreachable))
+    """,
+  )
+}
+
+## `dup(object)`: counts one more reference.
+fn dup() -> Entry {
+  Entry.code(
+    "dup",
+    [],
+    """
+    (func $dup (param $object i32)
+      (local $count i32)
+      (if (local.tee $count (i32.load offset=#{COUNT} (local.get $object))) (then
+        (i32.store offset=#{COUNT} (local.get $object)
+          (i32.add (local.get $count) (i32.const 1))))))
+    """,
+  )
+}
+
+## `drop(object)`: gives up a reference, and frees the object if it was the last one.
+fn drop() -> Entry {
+  Entry.code(
+    "drop",
+    ["free"],
+    """
+    (func $drop (param $object i32)
+      (local $count i32)
+      (if (local.tee $count (i32.load offset=#{COUNT} (local.get $object))) (then
+        (if (i32.eq (local.get $count) (i32.const 1))
+          (then (call $free (local.get $object)))
+          (else (i32.store offset=#{COUNT} (local.get $object)
+            (i32.sub (local.get $count) (i32.const 1))))))))
+    """,
+  )
+}
+
+## `free(object)`: frees an object without other references, and all that only it kept. `$next` is the
+## first of the objects still to free, which are linked through their first word.
+fn free() -> Entry {
+  Entry.code(
+    "free",
+    ["live", "bin"],
+    """
+    (func $free (param $object i32)
+      (local $next i32) (local $desc i32) (local $offset i32) (local $end i32)
+      (local $inner i32) (local $count i32) (local $size i32) (local $bin i32)
+      (loop $objects
+        (local.set $desc (i32.load offset=#{DESC} (local.get $object)))
+        (local.set $offset (local.get $desc))
+        (local.set $end (i32.add (local.get $desc)
+          (i32.shl (i32.load offset=#{DESC_REFS} (local.get $desc)) (i32.const 2))))
+        (block $done
+          (loop $refs
+            (br_if $done (i32.eq (local.get $offset) (local.get $end)))
+            (local.set $inner (i32.load (i32.add (local.get $object)
+              (i32.load offset=#{DESC_OFFSETS} (local.get $offset)))))
+            (local.set $offset (i32.add (local.get $offset) (i32.const 4)))
+            (br_if $refs (i32.eqz
+              (local.tee $count (i32.load offset=#{COUNT} (local.get $inner)))))
+            (if (i32.eq (local.get $count) (i32.const 1))
+              (then
+                (i32.store (local.get $inner) (local.get $next))
+                (local.set $next (local.get $inner)))
+              (else
+                (i32.store offset=#{COUNT} (local.get $inner)
+                  (i32.sub (local.get $count) (i32.const 1)))))
+            (br $refs)))
+        (if (i32.eqz (local.tee $size (i32.load offset=#{DESC_SIZE} (local.get $desc))))
+          (then (local.set $size (i32.load offset=#{BLOCK_SIZE} (local.get $object)))))
+        (local.set $bin (call $bin (local.get $size)))
+        (i32.store (local.get $object) (i32.load (local.get $bin)))
+        (i32.store (local.get $bin) (local.get $object))
+        (global.set $live (i32.sub (global.get $live) (i32.const 1)))
+        (if (local.tee $object (local.get $next)) (then
+          (local.set $next (i32.load (local.get $object)))
+          (br $objects)))))
+    """,
+  )
+}

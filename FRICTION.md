@@ -93,6 +93,8 @@ arm を並べられない条件（`at_pattern_start` など）は `kind == A || 
 
 本来の形: `Eq2 | Neq | Lt | LtEq | Gt | GtEq -> 4`．
 
+書いてしまったときの診断も悪い．`Word(_) | Text(_) -> None` は構文エラー 8 件になり（`|` が無名関数の始まりと読まれる），どれもパターンの話だと言わない．
+
 行き先: proposal．
 
 ### L5. 値を捨てて `()` にする書き方がない
@@ -240,6 +242,21 @@ state.set(Program(exprs: p.exprs.set(id, e), ..p))
 本来の形: `..p` が `p` の最後の使用なら、置き換えるフィールドを先に取り出したものとして扱う．
 
 行き先: 本体 issue（native の最適化）を検討．大きな状態を `State` で持つプログラムなら同じ遅さに当たる．
+
+### L14. List の spread が末尾にしか書けない
+
+やりたかったこと: リストの後ろや途中に要素を足す．
+
+```emel
+[..xs, a]
+[a, ..xs, b]
+```
+
+起きたこと: どちらも E1104（`..` は最後，その前に要素が 1 つ以上要る）．`List.flatten([xs, [a]])` と書いた（`WasmRuntime` の `Host.entries`，`Component.assemble`）．
+
+本来の形: 式では spread をどこにでも，いくつでも書ける．制限に意味があるのはパターンだけ．
+
+行き先: proposal．
 
 ## std
 

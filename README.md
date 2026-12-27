@@ -24,7 +24,7 @@ rootstock. The reference implementation in Rust is the rootstock; Graft is the s
 
 ## Layout
 
-The repository holds six Pomes. Each is used from its directory (`[replace]` in `Pome.toml`), and its tests
+The repository holds seven Pomes. Each is used from its directory (`[replace]` in `Pome.toml`), and its tests
 are in its `test/`.
 
 | Pome | Root name | Contents |
@@ -34,6 +34,7 @@ are in its `test/`.
 | `check/` | `Check` | Modules and dependencies, HIR, name resolution and types (`Pipeline` runs them) |
 | `core/` | `Core` | The Core IR and lowering from the typed HIR |
 | `js/` | `Js` | The JS output of the Core IR |
+| `wasm-runtime/` | `WasmRuntime` | The runtime of the wasm target, as WAT, and the assembly of a component. Nothing uses it yet |
 | `.` | | The command line, `src/main.emel` |
 
 `fmt` and `check` depend on `syntax`, `core` on `check`, `js` on `core`; the root depends on all of them.
@@ -50,6 +51,8 @@ $ graft build <path> <lib> <runtime> <out dir>  # JS: `node <out dir>/main.mjs` 
 $ graft fmt <file> [width]                 # prints the file formatted
 $ (cd check && emela test)                 # unit tests, per Pome
 ```
+
+`scripts/wasm-runtime.py` runs programs written by hand on the wasm runtime, with wasmtime.
 
 `scripts/compare.py <checkout>` compares Graft with the `emela` on `PATH`, which has to be built from the same
 commit as the checkout. It has a stage for each part, described at its top.
@@ -112,7 +115,8 @@ Graft for JS in 0.52 s, so Graft is slower at the same work. The JS that Graft m
 
 What is missing:
 
-- The targets native and wasm. Graft builds JS only.
+- The targets native and wasm. Graft builds JS only. The Core IR can be lowered for them with the types of
+  its values (`Core.Typing`), and the first part of the wasm runtime is there.
 - `emela test`, `emela pome`, `emela doc`, `emela new`, the language server and the REPL-like commands.
 - Downloading dependencies. A Pome is read from `[replace]`, or from the cache that `emela pome install`
   fills, at the version in `Pome.lock`; the hashes are not checked.
