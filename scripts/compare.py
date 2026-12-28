@@ -538,13 +538,20 @@ void __asan_unpoison_memory_region(void const volatile *p, size_t n) { (void)p; 
 """
 
 
+# One of the programs makes a list of 2^31 elements: without a limit it takes the memory of the whole machine, and
+# Linux then stops this script. A Mac has no such limit.
+MEMORY = 8 << 30
+LIMITED = ["prlimit", f"--as={MEMORY}"] if shutil.which("prlimit") else []
+
+
 def memory_check(home):
     """The flags and the environment that find a wrong use of memory. Without them, None."""
     probe = home / "probe.c"
     probe.write_text("int main(void) { return 0; }\n")
     if (run(["cc", "-fsanitize=address", probe, "-o", home / "probe"])[0] == 0
             and run([home / "probe"], timeout=10)[0] == 0):
-        return ["-g", "-fsanitize=address"], {}
+        # AddressSanitizer reserves more addresses than `prlimit` would allow.
+        return ["-g", "-fsanitize=address"], {"ASAN_OPTIONS": f"hard_rss_limit_mb={MEMORY >> 20}"}
     if os.path.exists(GUARD_MALLOC):
         (home / "no_asan.c").write_text(NO_ASAN)
         return ["-DEM_ASAN=1", home / "no_asan.c"], {"DYLD_INSERT_LIBRARIES": GUARD_MALLOC}
@@ -588,9 +595,9 @@ os.execvp("cc", ["cc", *({str(objects['plain'])!r} if a.endswith("emela_runtime.
         code, _, err = run(["cc", *CC_FLAGS, "-O1", *files, *flags, "-lm", "-o", "main"], cwd=out)
         return [] if code == 0 else [f"the C does not compile: {l}" for l in err.split("\n") if "error" in l][:5]
 
-    def behaviour(out, env=None):
+    def behaviour(out, env=None, limited=LIMITED):
         with tempfile.TemporaryDirectory() as empty:
-            code, stdout, stderr = run([out / "main"], cwd=empty, timeout=20, env=env)
+            code, stdout, stderr = run([*limited, out / "main"], cwd=empty, timeout=20, env=env)
         return [code, stdout.replace(str(out), "OUT"), stderr.replace(str(out), "OUT")]
 
     def built(path):
@@ -632,7 +639,9 @@ os.execvp("cc", ["cc", *({str(objects['plain'])!r} if a.endswith("emela_runtime.
             if failed:
                 return failed
             # What is slow or needs much memory may not end here, which is no mistake.
-            code, _, stderr = behaviour(out, {**os.environ, **check[1]})
+            code, _, stderr = behaviour(out, {**os.environ, **check[1]}, [])
+            if "rss limit exhausted" in stderr:
+                return []
             if isinstance(code, int) and code < 0 or "AddressSanitizer" in stderr:
                 found = [f"memory is used wrongly ({code}): {stderr[-900:]}"]
         return found
