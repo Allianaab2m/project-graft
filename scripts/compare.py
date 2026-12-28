@@ -816,6 +816,8 @@ def main():
     around = [d for d in (INPUTS, *INPUTS.parents) if (d / "Pome.toml").exists()]
     if around:
         sys.exit(f"{around[0]} has a Pome.toml: set TMPDIR to a directory that is not in a project")
+    if any((d / "Pome.toml").exists() for d in (checkout, *checkout.parents)):
+        sys.exit(f"{checkout} is in a project, where `emela` refuses its files: put the checkout somewhere else")
     print(f"reference: {VERSION}")
     graft = build_graft()
     good = True

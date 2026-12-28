@@ -79,13 +79,19 @@ jobs:
         run: |
           cargo build --release --manifest-path corpus/emela/Cargo.toml -p emela-cli --bin emela
           echo "$PWD/corpus/emela/target/release" >> "$GITHUB_PATH"
+      # In the project of Graft, `emela` would refuse the files of the checkout as outside of `src`.
+      - name: Copy the checkout out of the project
+        run: |
+          mkdir "$RUNNER_TEMP/reference"
+          rsync -a --exclude target --exclude .git corpus/emela "$RUNNER_TEMP/reference/"
+          echo "CHECKOUT=$RUNNER_TEMP/reference/emela" >> "$GITHUB_ENV"
       - name: Install and build Graft
         run: |
           emela pome install
           emela build --target native .
       - name: Compare the syntax, the format, the diagnostics and the programs
-        run: GRAFT=target/emela/native/main scripts/compare.py corpus/emela syntax fmt check run run-native run-wasm types low
+        run: GRAFT=target/emela/native/main scripts/compare.py "$CHECKOUT" syntax fmt check run run-native run-wasm types low -j 4
       - name: Compare on inputs made at random
-        run: GRAFT=target/emela/native/main scripts/compare.py corpus/emela mutants reflow
+        run: GRAFT=target/emela/native/main scripts/compare.py "$CHECKOUT" mutants reflow -j 4
       - name: Build Graft with Graft
-        run: scripts/compare.py corpus/emela selfhost selfhost-native selfhost-wasm
+        run: scripts/compare.py "$CHECKOUT" selfhost selfhost-native selfhost-wasm
