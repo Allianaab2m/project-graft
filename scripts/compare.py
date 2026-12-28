@@ -15,6 +15,7 @@ Stages (all but `mutants` and `reflow` by default):
             nothing of `emela` to compare with
   low       the same for the low IR (`graft low`), after each of its passes
   selfhost  Graft built by Graft: the JS build and what it builds itself are the same
+  selfhost-native  the same for native: the C of Graft, and the C that Graft makes when built from it
   mutants   `syntax` on files broken at random (--count, --seed)
   reflow    `fmt` on files with whitespace moved and names stretched at random
 
@@ -667,6 +668,27 @@ def selfhost(graft, report, _):
     report.add(ROOT, [] if same else [f"{first}/main.mjs and {second}/main.mjs are not the same"])
 
 
+
+def selfhost_native(graft, report, _):
+    lib, c_runtime = report.checkout / "crates/emela-core/lib", report.checkout / "crates/emela-codegen-c/src"
+    first, second = WORK / "self-native/1", WORK / "self-native/2"
+
+    def build(command, out):
+        out.mkdir(parents=True, exist_ok=True)
+        code, _, err = run([*command, "build", "--target", "native", ROOT, lib, c_runtime, out], timeout=600)
+        return [] if code == 0 else [f"cannot build {out.name}: {err[-900:]}"]
+
+    found = build(graft, first)
+    if not found:
+        files = [f for f in (first / "sources").read_text().split("\n") if f]
+        code, _, err = run(["cc", *CC_FLAGS, "-O1", *files, "-lm", "-o", "main"], cwd=first, timeout=900)
+        found = [] if code == 0 else [f"the C does not compile: {err[-900:]}"]
+    found = found or build([first / "main"], second)
+    if not found and (first / "main.c").read_bytes() != (second / "main.c").read_bytes():
+        found = [f"{first}/main.c and {second}/main.c are not the same"]
+    report.add(ROOT, found)
+
+
 STAGES = {
     "syntax": (syntax, sources),
     "fmt": (fmt, sources),
@@ -676,6 +698,7 @@ STAGES = {
     "types": (lambda *of: verified("types", *of), programs),
     "low": (lambda *of: verified("low", *of), programs),
     "selfhost": (selfhost, lambda _: [ROOT]),
+    "selfhost-native": (selfhost_native, lambda _: [ROOT]),
     "mutants": (syntax, lambda c: random_inputs(c, "mutants", broken)),
     "reflow": (fmt, lambda c: random_inputs(c, "reflow", moved)),
 }

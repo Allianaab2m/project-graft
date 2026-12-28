@@ -85,4 +85,4 @@ jobs:
       - name: Compare on inputs made at random
         run: GRAFT=target/emela/native/main scripts/compare.py corpus/emela mutants reflow
       - name: Build Graft with Graft
-        run: scripts/compare.py corpus/emela selfhost
+        run: scripts/compare.py corpus/emela selfhost selfhost-native

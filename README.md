@@ -104,6 +104,7 @@ Compared with `emela` at the commit in `scripts/reference.txt` (2026-12-27):
 | `run` | 1,035 programs | 0 | 1 | 469 |
 | `run-native` | 1,011 programs | 0 | 1 | 493 |
 | `selfhost` | the JS of Graft built by Graft | 0 | 0 | 0 |
+| `selfhost-native` | the C of Graft built by Graft | 0 | 0 | 0 |
 | `mutants`, `reflow` | 500 inputs each | 0 | 0 | 0 |
 
 `run` leaves out what `emela` does not build for JS and what does not do the same twice (the clock, random
