@@ -1,6 +1,8 @@
 ## The passes of the low IR, one after another.
 import Core.Ir
 import Core.Typing.{Shapes}
+import Balance
+import Count
 import Explicit
 import Flow
 import Lift
@@ -19,7 +21,14 @@ pub fn build(m: Ir.Module, shapes: Shapes) -> Built {
     wrong = checked("lifted", lifted, shapes)
     if wrong.is_empty() {
       explicit = Explicit.explicit(lifted)
-      Built(explicit, checked("explicit", explicit, shapes))
+      wrong = checked("explicit", explicit, shapes)
+      if wrong.is_empty() {
+        counted = Count.count(explicit)
+        unbalanced = Balance.check(counted).map(|p| "balance: #{p}")
+        Built(counted, checked("counted", counted, shapes).append(unbalanced))
+      } else {
+        Built(explicit, wrong)
+      }
     } else {
       Built(lifted, wrong)
     }

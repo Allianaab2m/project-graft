@@ -104,6 +104,7 @@ fn statement(s: Stmt) -> Stmt uses { State[St] } {
     Repeat(dst, label, vars, inits, body) -> Repeat(dst, label, vars, inits, sequence(body))
     Block(dst, label, body) -> Block(dst, label, sequence(body))
     Protect(dst, body, cleanup, name) -> Protect(dst, sequence(body), sequence(cleanup), name)
+    _                       -> s
   }
 }
 

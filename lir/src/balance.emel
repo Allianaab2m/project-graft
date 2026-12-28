@@ -1,0 +1,219 @@
+## Checks the reference counts of `Count`, going through the code from its start with what each variable owns: no
+## reference is given away or looked at that is not there, all ways to a place bring the same ones, and none is
+## left at the end of a function.
+import Std.Map
+import Std.Map.{Map}
+import Std.State
+import Std.State.{State}
+import Count.{gives_away, hosts_of, is_kept, is_reference, is_view}
+import Low.{
+  AVar,
+  Again,
+  Block,
+  Break,
+  Code,
+  Constant,
+  Drop,
+  Dup,
+  Fail,
+  Function,
+  Handled,
+  Host,
+  If,
+  Let,
+  Module,
+  Operand,
+  Protect,
+  Repeat,
+  Return,
+  Seq,
+  Stmt,
+  Switch,
+  Term,
+  Unreachable,
+  Unwind,
+  Var,
+  Yield,
+}
+
+## Variables → how many references they own. One that owns none is not there.
+type St(
+  problems: List[String],
+  ## Blocks and loops → what a way to them brought.
+  arrived: Map[String, Map[String, Int]],
+  at: String,
+)
+
+pub fn check(m: Module) -> List[String] {
+  hosts = hosts_of(m)
+  ((), done) = State.run(St([], Map.empty(), ""), || m.functions.each(|f| function(hosts, f)))
+  done.problems.reverse()
+}
+
+fn problem(text: String) -> () uses { State[St] } {
+  state <- State[St]
+  s = state.get()
+  state.set(St(problems: ["#{s.at}: #{text}", ..s.problems], ..s))
+}
+
+fn function(hosts: Map[String, Bool], f: Function) -> () uses { State[St] } {
+  state <- State[St]
+  state.set(St(arrived: Map.empty(), at: f.name, ..state.get()))
+  empty: Map[String, Int] = Map.empty()
+  owned = f.params.fold(empty, own)
+  whole = |s: Seq| {
+    sequence(hosts, owned, s)
+    ()
+  }
+  f.body match {
+    Host(..)    -> ()
+    Code(s)     -> whole(s)
+    Constant(s) -> whole(s)
+  }
+}
+
+fn is_counted(v: Var) -> Bool {
+  is_reference(v.ty) && !is_kept(v)
+}
+
+fn own(owned: Map[String, Int], v: Var) -> Map[String, Int] {
+  if is_counted(v) { owned.insert(v.name, owned.get(v.name).or(0) + 1) } else { owned }
+}
+
+fn give(owned: Map[String, Int], o: Operand, what: String) -> Map[String, Int]
+  uses { State[St] } {
+  o match {
+    AVar(v) where is_counted(v) -> owned.get(v.name).or(0) match {
+      0 -> {
+        problem("#{what} takes a reference that `#{v.name}` does not own")
+        owned
+      }
+      1 -> owned.remove(v.name)
+      n -> owned.insert(v.name, n - 1)
+    }
+    _ -> owned
+  }
+}
+
+fn look(owned: Map[String, Int], o: Operand, what: String) -> () uses { State[St] } {
+  o match {
+    AVar(v) where is_counted(v) && !owned.contains(v.name) -> {
+      problem("#{what} looks at `#{v.name}`, which may be gone")
+    }
+    _ -> ()
+  }
+}
+
+fn text(owned: Map[String, Int]) -> String {
+  String.join(owned.to_list().map(|(x, n)| "#{x}*#{n}"), ", ")
+}
+
+## Checks that a place is always reached with the same references.
+fn arrive(label: String, owned: Map[String, Int]) -> () uses { State[St] } {
+  state <- State[St]
+  s = state.get()
+  s.arrived.get(label) match {
+    None -> state.set(St(arrived: s.arrived.insert(label, owned), ..s))
+    Some(before) -> if text(before) != text(owned) {
+      problem("ways to #{label} bring [#{text(before)}] and [#{text(owned)}]")
+    }
+  }
+}
+
+## What is owned where a `Yield` of the sequence leads, if one does.
+fn sequence(hosts: Map[String, Bool], owned: Map[String, Int], s: Seq) -> Option[Map[String, Int]]
+  uses { State[St] } {
+  inside = s.stmts.fold(Some(owned), |owned, x| owned.and_then(|o| statement(hosts, o, x)))
+  inside.and_then(|o| ending(o, s.end))
+}
+
+fn ending(owned: Map[String, Int], t: Term) -> Option[Map[String, Int]] uses { State[St] } {
+  after = |v: Option[Operand]| v.map(|o| give(owned, o, "an end")).or(owned)
+  empty = |left: Map[String, Int]| {
+    if !left.is_empty() { problem("[#{text(left)}] left at the end") }
+    None
+  }
+  t match {
+    Yield(v)    -> Some(after(v))
+    Return(v)   -> empty(after(v))
+    Fail(e)     -> empty(after(Some(e)))
+    Unwind      -> empty(owned)
+    Unreachable -> None
+    Break(label, v) -> {
+      arrive(label, after(v))
+      None
+    }
+    Again(label, args) -> {
+      arrive(label, args.fold(owned, |m, a| give(m, a, "a turn")))
+      None
+    }
+  }
+}
+
+## The place after ways that are all to bring the same references.
+fn joined(ways: List[Option[Map[String, Int]]], what: String) -> Option[Map[String, Int]]
+  uses { State[St] } {
+  all = ways.filter_map(|w| w)
+  all.head().map(|first| {
+    all.drop(1).each(
+      |o| if text(o) != text(first) {
+        problem("the ways of #{what} bring [#{text(first)}] and [#{text(o)}]")
+      },
+    )
+    first
+  })
+}
+
+fn statement(hosts: Map[String, Bool], owned: Map[String, Int], x: Stmt) -> Option[Map[String, Int]]
+  uses { State[St] } {
+  run = |o: Map[String, Int], s: Seq| sequence(hosts, o, s)
+  define = |o: Map[String, Int], dst: Option[Var]| dst.map(|d| own(o, d)).or(o)
+  # What a `Yield` of the body and the `Break`s to the label bring.
+  through = |label: String, end: Option[Map[String, Int]]| {
+    state <- State[St]
+    joined([end, state.get().arrived.get(label)], label)
+  }
+  x match {
+    Let(dst, v, lands) -> {
+      (away, seen) = gives_away(hosts, v)
+      left = away.fold(owned, |m, o| give(m, o, "a value"))
+      seen.each(|o| look(left, o, "a value"))
+      lands.failure match {
+        Handled(e, s) -> {
+          run(own(left, e), s)
+          ()
+        }
+        _ -> ()
+      }
+      lands.defect match {
+        Some(s) -> {
+          run(left, s)
+          ()
+        }
+        None -> ()
+      }
+      # What was read out of a value owns nothing yet.
+      Some(if is_view(v) { left } else { define(left, dst) })
+    }
+    If(dst, _, t, f) -> {
+      joined([run(owned, t), run(owned, f)], "an if").map(|o| define(o, dst))
+    }
+    Switch(dst, on, cases, other) -> {
+      look(owned, on, "a switch")
+      ways = cases.map(|k| run(owned, k.body)).append(other.map(|s| [run(owned, s)]).or([]))
+      joined(ways, "a switch").map(|o| define(o, dst))
+    }
+    Block(dst, label, body) -> through(label, run(owned, body)).map(|o| define(o, dst))
+    Repeat(dst, label, vars, inits, body) -> {
+      outer = inits.fold(owned, |m, a| give(m, a, "a loop"))
+      arrive(label, outer)
+      run(vars.fold(outer, own), body).map(|o| define(o, dst))
+    }
+    Dup(v)                  -> Some(own(owned, v))
+    Drop(v)                 -> Some(give(owned, AVar(v), "a drop"))
+    Protect(..) -> {
+      problem("a cleanup that was not copied")
+      Some(owned)
+    }
+  }
+}

@@ -24,7 +24,7 @@ rootstock. The reference implementation in Rust is the rootstock; Graft is the s
 
 ## Layout
 
-The repository holds eight Pomes. Each is used from its directory (`[replace]` in `Pome.toml`), and its tests
+The repository holds nine Pomes. Each is used from its directory (`[replace]` in `Pome.toml`), and its tests
 are in its `test/`.
 
 | Pome | Root name | Contents |
@@ -34,11 +34,12 @@ are in its `test/`.
 | `check/` | `Check` | Modules and dependencies, HIR, name resolution and types (`Pipeline` runs them) |
 | `core/` | `Core` | The Core IR and lowering from the typed HIR |
 | `js/` | `Js` | The JS output of the Core IR |
-| `lir/` | `Lir` | The low IR for native and wasm: the order of evaluation, branches, failures, defects and closures written out. Nothing is made from it yet |
+| `lir/` | `Lir` | The low IR for native and wasm: the order of evaluation, branches, failures, defects, closures and reference counts written out |
+| `c/` | `Native` | The C output of the low IR |
 | `wasm-runtime/` | `WasmRuntime` | The runtime of the wasm target, as WAT, and the assembly of a component. Nothing uses it yet |
 | `.` | | The command line, `src/main.emel` |
 
-`fmt` and `check` depend on `syntax`, `core` on `check`, `js` and `lir` on `core`; the root depends on all of them.
+`fmt` and `check` depend on `syntax`, `core` on `check`, `js` and `lir` on `core`, `c` on `lir`; the root depends on all of them.
 
 ## Usage
 
@@ -49,8 +50,16 @@ are in its `test/`.
 $ emela build --target native .            # target/emela/native/main, `graft` below
 $ graft check <path> <lib>                 # the diagnostics of a file or a project
 $ graft build <path> <lib> <runtime> <out dir>  # JS: `node <out dir>/main.mjs` runs it
+$ graft build --target native <path> <lib> <C runtime> <out dir>  # C, see below
 $ graft fmt <file> [width]                 # prints the file formatted
 $ (cd check && emela test)                 # unit tests, per Pome
+```
+
+`<C runtime>` is `crates/emela-codegen-c/src` of the checkout. Graft writes `main.c`, the runtime and `sources`, the
+C files to compile, and leaves the compiler to the caller:
+
+```console
+$ cd <out dir> && cc -std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -pthread -I. $(cat sources) -lm -o main
 ```
 
 `scripts/wasm-runtime.py` runs programs written by hand on the wasm runtime, with wasmtime.
@@ -93,11 +102,12 @@ Compared with `emela` at the commit in `scripts/reference.txt` (2026-12-27):
 | `syntax`, `fmt` | 554 files each | 0 | 0 | 0 |
 | `check` | 3,097 programs and projects | 0 | 0 | 0 |
 | `run` | 1,035 programs | 0 | 1 | 468 |
+| `run-native` | 777 programs | 0 | 1 | 726 |
 | `selfhost` | the JS of Graft built by Graft | 0 | 0 | 0 |
 | `mutants`, `reflow` | 500 inputs each | 0 | 0 | 0 |
 
 `run` leaves out what `emela` does not build for JS and what does not do the same twice (the clock, random
-numbers). The known difference is in `scripts/known-differences.txt`.
+numbers); `run-native` also what may suspend. The known differences are in `scripts/known-differences.txt`.
 
 Times of the native build of Graft, in seconds, the median of 7 runs on an Apple silicon Mac. "Before" is Graft
 at 9f4574a on its own source of then, 34,000 lines; the others are on that of now, 48,000 lines.
@@ -116,8 +126,9 @@ Graft for JS in 0.52 s, so Graft is slower at the same work. The JS that Graft m
 
 What is missing:
 
-- The targets native and wasm. Graft builds JS only. The Core IR can be lowered for them with the types of
-  its values (`Core.Typing`) and made into the low IR, which counts no references yet, and the first part of the wasm runtime is there.
+- For native, programs that may suspend (anything that waits, and tasks) and `@export(c, ...)`: Graft says so and
+  stops. Nothing is optimized for native yet.
+- The target wasm. The low IR is made for it, and the first part of its runtime is there.
 - `emela test`, `emela pome`, `emela doc`, `emela new`, the language server and the REPL-like commands.
 - Downloading dependencies. A Pome is read from `[replace]`, or from the cache that `emela pome install`
   fills, at the version in `Pome.lock`; the hashes are not checked.

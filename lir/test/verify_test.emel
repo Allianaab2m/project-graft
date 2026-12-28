@@ -47,6 +47,7 @@ fn no_shapes() -> Shapes {
     |_, _| [],
     |_| None,
     |_, _| None,
+    |of| of,
     |ty| ty,
     |_, _| False,
   )

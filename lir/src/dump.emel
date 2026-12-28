@@ -38,6 +38,8 @@ import Low.{
   Code,
   Constant,
   Direct,
+  Drop,
+  Dup,
   Fail,
   Function,
   Handled,
@@ -138,6 +140,8 @@ fn stmt(s: Stmt, pad: String) -> String {
     Protect(dst, body, cleanup, name) -> {
       "#{to(dst)}protect #{braces(body, pad)} cleanup #{name} #{braces(cleanup, pad)}"
     }
+    Dup(v)                  -> "dup #{v.name}"
+    Drop(v)                 -> "drop #{v.name}"
   }
   "#{pad}#{text}\n"
 }
@@ -211,9 +215,9 @@ fn symbol(op: BinOp) -> String {
 
 fn callee_text(c: Callee) -> String {
   c match {
-    Direct(f)       -> f
-    Indirect(f)     -> "(#{operand(f)})"
-    Operation(h, n) -> "#{operand(h)}##{n}"
+    Direct(f)          -> f
+    Indirect(f)        -> "(#{operand(f)})"
+    Operation(h, _, n) -> "#{operand(h)}##{n}"
   }
 }
 
@@ -252,7 +256,7 @@ fn value(v: Value, pad: String) -> String {
     VCaptured(env, i)          -> "captured #{operand(env)}.#{i}"
     VUse(ev, k)                -> "use #{operand(ev)}.#{k}"
     VProvide(base, binds)      -> "provide #{operand(base)} {#{named(binds)}}"
-    VHandler(ops)              -> "handler {#{named(ops)}}"
+    VHandler(_, ops)           -> "handler {#{named(ops)}}"
     VBox(o)                    -> "box #{operand(o)}"
     VUnbox(o)                  -> "unbox #{operand(o)}"
     VIsError(e, k)             -> "is_error #{operand(e)} #{k.name}"

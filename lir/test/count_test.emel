@@ -1,0 +1,124 @@
+import Balance
+import Core.Ir.{NoWait, VBool}
+import Core.Mono.{MAny, MBOOL, MSTRING, MUNIT}
+import Count
+import Low.{
+  ALit,
+  AVar,
+  Again,
+  Code,
+  Direct,
+  Drop,
+  Dup,
+  Explicit,
+  Function,
+  Handled,
+  If,
+  Lands,
+  Let,
+  Module,
+  Repeat,
+  Return,
+  STRAIGHT,
+  Seq,
+  Stmt,
+  Unwind,
+  Fail,
+  VCall,
+  VRuntime,
+  VTuple,
+  Var,
+  Yield,
+}
+
+const A = Var("a", MSTRING)
+const B = Var("b", MSTRING)
+const L = Var("l", MSTRING)
+const E = Var("e", MAny)
+
+fn module(body: Seq) -> Module {
+  f = Function("f", "f", [A, B], MUNIT, Code(body), False, True)
+  Module([f], Explicit, [], [], [], None, [], False)
+}
+
+## A call that takes both of its arguments, and may fail and leave a defect.
+fn call(x: Var, y: Var) -> Stmt {
+  lands = Lands(Handled(E, Seq([], Fail(AVar(E)))), Some(Seq([], Unwind)))
+  Let(None, VCall(Direct("f"), [AVar(x), AVar(y)], NoWait), lands)
+}
+
+fn look(x: Var) -> Stmt {
+  Let(None, VRuntime("$look", [AVar(x)], NoWait), STRAIGHT)
+}
+
+const TRUE = ALit(VBool(True), MBOOL)
+
+fn samples() -> List[Seq] {
+  end = Return(None)
+  turn = Again("loop", [AVar(B)])
+  choice = |a: Seq, b: Seq| If(None, TRUE, a, b)
+  [
+    Seq([], end),
+    Seq([call(A, A)], end),
+    Seq([call(A, B), look(B)], end),
+    Seq([choice(Seq([look(A)], Yield(None)), Seq([], Yield(None))), look(B)], end),
+    Seq(
+      [
+        Repeat(
+          None,
+          "loop",
+          [L],
+          [AVar(A)],
+          Seq([look(L), choice(Seq([], turn), Seq([], Yield(None)))], Yield(None)),
+        ),
+      ],
+      end,
+    ),
+  ]
+}
+
+## Every way to leave out one `Dup` or `Drop`.
+fn without_one(s: Seq) -> List[Seq] {
+  s.stmts.enumerate().flat_map(|(i, x)| {
+    put = |new: List[Stmt]| {
+      Seq(s.stmts.take(i).append(new).append(s.stmts.drop(i + 1)), s.end)
+    }
+    x match {
+      Dup(_)  -> [put([])]
+      Drop(_) -> [put([])]
+      If(dst, c, t, f) -> {
+        without_one(t).map(|t2| put([If(dst, c, t2, f)])).append(
+          without_one(f).map(|f2| put([If(dst, c, t, f2)])),
+        )
+      }
+      Repeat(dst, label, vars, inits, body) -> {
+        without_one(body).map(|b| put([Repeat(dst, label, vars, inits, b)]))
+      }
+      Let(dst, v, Lands(Handled(e, a), Some(b))) -> {
+        without_one(a).map(|a2| put([Let(dst, v, Lands(Handled(e, a2), Some(b)))])).append(
+          without_one(b).map(|b2| put([Let(dst, v, Lands(Handled(e, a), Some(b2)))])),
+        )
+      }
+      _       -> []
+    }
+  })
+}
+
+@test
+fn what_is_counted_is_balanced() {
+  assert samples().flat_map(|s| Balance.check(Count.count(module(s)))) == []
+}
+
+@test
+fn a_count_that_is_missing_is_found() {
+  wrong = samples().flat_map(|s| {
+    Count.count(module(s)).functions.flat_map(|f| {
+      f.body match {
+        Code(b) -> without_one(b)
+        _       -> []
+      }
+    })
+  })
+  assert wrong.length() > 10
+  assert wrong.filter(|s| Balance.check(module(s)).is_empty()).length() == 0
+}

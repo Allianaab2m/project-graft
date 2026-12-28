@@ -1,3 +1,4 @@
 # Inputs where Graft is known to differ from `emela`, as `<stage> <path> <why>`. The path is as
 # scripts/compare.py prints it, relative to the emela checkout. They are counted apart and do not fail.
 run embedded/622e5e2254/main.emel dbg of a Task: `emela` prints `undefined`, the specification (`[trait.builtin]`) has `<external Task>`
+run-native embedded/0c7a9d5108/main.emel a list of 2^31 elements: `emela` makes an array without the list, Graft optimizes nothing yet

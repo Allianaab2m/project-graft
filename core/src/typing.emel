@@ -124,6 +124,8 @@ pub type Shapes(
   only: fn(Type) -> Option[Ctor] fails {} uses {},
   ## The operation of an effect in its handler values.
   op: fn(Effect, String) -> Option[Type] fails {} uses {},
+  ## The effect that a label is one of, or the effect itself.
+  base: fn(Effect) -> Effect fails {} uses {},
   ## The cell of a value (`Rootstock.Kernel.Cell`).
   cell: fn(Type) -> Type fails {} uses {},
   ## Whether two types that are not the same are held in the same way.
@@ -257,7 +259,13 @@ pub fn same(shapes: Shapes, a: Type, b: Type) -> Bool {
     (MList(x), MList(y))     -> same(shapes, x, y)
     (MArray(x), MArray(y))   -> same(shapes, x, y)
     (MTuple(xs), MTuple(ys)) -> same_all(shapes, xs, ys)
-    (MCap(xs), MCap(ys))     -> xs.length() == ys.length()
+    (MCap(xs), MCap(ys)) -> {
+      xs.length() == ys.length()
+        && xs.zip(ys).all(|(x, y)| {
+          (e, f) = ((shapes.base)(x), (shapes.base)(y))
+          e.def == f.def && same_all(shapes, e.args, f.args)
+        })
+    }
     (MFn(f), MFn(g))         -> same_all(shapes, f.params, g.params) && same(shapes, f.ret, g.ret)
     (MNamed(d, xs), MNamed(e, ys)) -> d == e && same_all(shapes, xs, ys) || (shapes.alike)(d, e)
     _                        -> a == b

@@ -101,6 +101,7 @@ import Mono.{
   MArray,
   MBOOL,
   MBytes,
+  MAny,
   MCap,
   MFn,
   MList,
@@ -234,6 +235,8 @@ pub fn satisfies(c: Cx, trait_def: Int, ty: Type) -> Bool {
         MPrim(_)      -> basic
         MNever        -> True
         MSet(_)       -> True
+        # A type that nothing decides, which has no values (`Map.empty()`). It is `()` for JS (`erased`).
+        MAny          -> basic
         MTuple(es)    -> basic && es.all(|e| satisfies(c, trait_def, e))
         _             -> False
       }

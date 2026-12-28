@@ -16,6 +16,7 @@ import Low.{
   Break,
   Code,
   Constant,
+  Counted,
   Direct,
   Fail,
   Flow,
@@ -241,10 +242,16 @@ fn statement(c: Cx, scope: Scope, x: Stmt) -> Scope uses { State[St] } {
       add(dst)
     }
     Protect(dst, body, cleanup, _) -> {
-      if c.module.stage == Low.Explicit { problem("a cleanup that was not copied") }
+      if c.module.stage == Low.Explicit || c.module.stage == Counted {
+        problem("a cleanup that was not copied")
+      }
       sequence(c, scope, body, dst)
       sequence(c, scope, cleanup, None)
       add(dst)
+    }
+    _ -> {
+      if c.module.stage != Counted { problem("a reference is counted before its stage") }
+      scope
     }
   }
 }

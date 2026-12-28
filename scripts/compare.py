@@ -3,12 +3,14 @@
 
 usage: scripts/compare.py <checkout> [stage...] [options]
 
-Stages (all but the last two by default):
+Stages (all but `mutants` and `reflow` by default):
   syntax    the diagnostics of the lexer, the parser and validation, on every .emel file
   fmt       the formatted text, on every .emel file
   check     every diagnostic (code, place, message, help, note), on the programs, the projects, the
             code in the tests of the checkout (Rust strings) and in its Markdown
   run       the exit code, stdout and stderr of the JS that each builds, for what `emela` accepts
+  run-native  the same for native: the C of Graft is run with the leak check of the runtime, and once more
+            with a check of memory: AddressSanitizer, or Guard Malloc on a Mac where that does not work. Programs that Graft cannot build for native yet are not compared
   types     the types in the Core IR for native and wasm (`graft types`), on what `check` accepts; there is
             nothing of `emela` to compare with
   low       the same for the low IR (`graft low`), after each of its passes
@@ -67,9 +69,9 @@ class Options:
 # ---------------------------------------------------------------------------------------------
 # Running
 
-def run(command, cwd=None, timeout=120):
+def run(command, cwd=None, timeout=120, env=None):
     try:
-        p = subprocess.run([str(c) for c in command], capture_output=True, cwd=cwd, timeout=timeout,
+        p = subprocess.run([str(c) for c in command], capture_output=True, cwd=cwd, timeout=timeout, env=env,
                            stdin=subprocess.DEVNULL)
         return p.returncode, p.stdout.decode("utf8", "replace"), p.stderr.decode("utf8", "replace")
     except subprocess.TimeoutExpired:
@@ -94,7 +96,7 @@ def content(path):
     path = pathlib.Path(path)
     if path.is_file():
         return path.read_bytes()
-    files = [p for p in sorted(path.rglob("*")) if p.suffix in (".emel", ".toml", ".mjs")
+    files = [p for p in sorted(path.rglob("*")) if p.suffix in (".emel", ".toml", ".mjs", ".c", ".h")
              and not {"target", "node_modules"} & set(p.relative_to(path).parts)]
     return b"\0".join(str(p).encode() + b"\0" + p.read_bytes() for p in files)
 
@@ -513,6 +515,119 @@ def run_programs(graft, report, paths):
             report.add(path, found)
 
 
+CC_FLAGS = ["-std=c11", "-ffp-contract=off", "-fno-strict-aliasing", "-pthread", "-I."]
+GUARD_MALLOC = "/usr/lib/libgmalloc.dylib"
+# With `EM_ASAN` the runtime tells AddressSanitizer about the objects that it keeps to use again.
+NO_ASAN = """#include <stddef.h>
+void __asan_poison_memory_region(void const volatile *p, size_t n) { (void)p; (void)n; }
+void __asan_unpoison_memory_region(void const volatile *p, size_t n) { (void)p; (void)n; }
+"""
+
+
+def memory_check(home):
+    """The flags and the environment that find a wrong use of memory. Without them, None."""
+    probe = home / "probe.c"
+    probe.write_text("int main(void) { return 0; }\n")
+    if (run(["cc", "-fsanitize=address", probe, "-o", home / "probe"])[0] == 0
+            and run([home / "probe"], timeout=10)[0] == 0):
+        return ["-g", "-fsanitize=address"], {}
+    if os.path.exists(GUARD_MALLOC):
+        (home / "no_asan.c").write_text(NO_ASAN)
+        return ["-DEM_ASAN=1", home / "no_asan.c"], {"DYLD_INSERT_LIBRARIES": GUARD_MALLOC}
+    print("run-native: no AddressSanitizer here, so the use of memory is not checked")
+    return None
+
+
+def run_native(graft, report, paths):
+    lib, c_runtime = report.checkout / "crates/emela-core/lib", report.checkout / "crates/emela-codegen-c/src"
+    home = WORK / "run-native"
+    home.mkdir(parents=True, exist_ok=True)
+    # The runtime is compiled once for each compiler, not with every program.
+    whole = "\n".join((c_runtime / n).read_text() for n in
+                      ("emela_runtime.c", "emela_unicode_tables.c", "emela_unicode.c"))
+    (home / "emela_runtime.c").write_text(whole)
+    # An object that is kept for the next of its size looks as if it were in use, so nothing is kept in the check.
+    is_kept = re.compile(r"(static [a-z ]*bool em_binned\([^)]*\) \{)")
+    if not is_kept.search(whole):
+        sys.exit("the C runtime has no `em_binned`: see how it reuses objects now")
+    (home / "checked_runtime.c").write_text(is_kept.sub(r"\1 if (1) return false;", whole))
+    check = memory_check(home)
+    objects = {}
+    for name, flags in (("plain", []), *([("checked", check[0])] if check else [])):
+        objects[name] = home / f"runtime-{name}.o"
+        flags = [f for f in flags if not str(f).endswith(".c")]
+        code, _, err = run(["cc", *CC_FLAGS, "-O1", *flags, "-I", c_runtime, "-c", home / ("checked_runtime.c" if name == "checked" else "emela_runtime.c"),
+                            "-o", objects[name]])
+        if code != 0:
+            sys.exit(f"the C runtime does not compile: {err[-900:]}")
+    cc = home / "cc.py"
+    cc.write_text(f"""#!{sys.executable}
+import os, sys
+os.execvp("cc", ["cc", *({str(objects['plain'])!r} if a.endswith("emela_runtime.c") else a for a in sys.argv[1:])])
+""")
+    cc.chmod(0o755)
+    environment = {**os.environ, "EMELA_CC": str(cc), "EMELA_CC_ARGS": "-O0"}
+    leaks = {**os.environ, "EMELA_LEAK_CHECK": "1"}
+
+    def compiled(out, name, flags):
+        files = [objects[name] if f == "emela_runtime.c" else f for f in (out / "sources").read_text().split("\n") if f]
+        code, _, err = run(["cc", *CC_FLAGS, "-O1", *files, *flags, "-lm", "-o", "main"], cwd=out)
+        return [] if code == 0 else [f"the C does not compile: {l}" for l in err.split("\n") if "error" in l][:5]
+
+    def behaviour(out, env=None):
+        with tempfile.TemporaryDirectory() as empty:
+            code, stdout, stderr = run([out / "main"], cwd=empty, timeout=20, env=env)
+        return [code, stdout.replace(str(out), "OUT"), stderr.replace(str(out), "OUT")]
+
+    def reference(path):
+        def ask():
+            out = home / "emela" / digest(path)
+            out.mkdir(parents=True, exist_ok=True)
+            code = run([EMELA, "build", "--target", "native", "--out-dir", out, path], env=environment)[0]
+            return behaviour(out) if code == 0 and (out / "main").exists() else None
+        return remembered("run-native", path, ask)
+
+    def one(path):
+        theirs = reference(path)
+        # Without optimizations the reference may not end where a loop is all that there is.
+        if theirs is None or theirs[0] == "timeout":
+            return None
+        out = home / "graft" / digest(path)
+        out.mkdir(parents=True, exist_ok=True)
+        code, _, err = run([*graft, "build", "--target", "native", path, lib, c_runtime, out])
+        if code != 0:
+            if "for native yet" in err:
+                return None
+            return [f"graft does not build it: {line}" for line in err.split("\n")[:5]]
+        failed = compiled(out, "plain", [])
+        if failed:
+            return failed
+        names = ("exit code", "stdout", "stderr")
+        found = [f"{n}: emela {a!r:.300}, graft {b!r:.600}"
+                 for n, a, b in zip(names, theirs, behaviour(out, leaks)) if a != b]
+        again = home / "emela" / digest(path)
+        if found and (again / "main").exists() and behaviour(again) != theirs:
+            return None
+        # A program that is stopped by a signal for `emela` too runs out of stack.
+        if not found and check and theirs[0] >= 0:
+            failed = compiled(out, "checked", check[0])
+            if failed:
+                return failed
+            # What is slow or needs much memory may not end here, which is no mistake.
+            code, _, stderr = behaviour(out, {**os.environ, **check[1]})
+            if isinstance(code, int) and code < 0 or "AddressSanitizer" in stderr:
+                found = [f"memory is used wrongly ({code}): {stderr[-900:]}"]
+        return found
+
+    has_main = [p for p in paths if p != ROOT and
+                (p.is_dir() and (p / "src/main.emel").exists() or p.is_file() and "fn main" in p.read_text())]
+    for path, found in zip(has_main, each(one, has_main)):
+        if found is None:
+            report.skip(path)
+        else:
+            report.add(path, found)
+
+
 def verified(command, graft, report, paths):
     """Each program is lowered for the targets that need types, and checked by `graft <command>`."""
     has_main = [p for p in paths if
@@ -557,6 +672,7 @@ STAGES = {
     "fmt": (fmt, sources),
     "check": (check, programs),
     "run": (run_programs, programs),
+    "run-native": (run_native, programs),
     "types": (lambda *of: verified("types", *of), programs),
     "low": (lambda *of: verified("low", *of), programs),
     "selfhost": (selfhost, lambda _: [ROOT]),
@@ -601,7 +717,7 @@ def main():
     print(f"reference: {VERSION}")
     graft = build_graft()
     good = True
-    for stage in words[1:] or list(STAGES)[:5]:
+    for stage in words[1:] or [s for s in STAGES if s not in ("mutants", "reflow")]:
         f, inputs = STAGES[stage]
         report = Report(stage, checkout)
         f(graft, report, [p for p in inputs(checkout) if Options.only in str(p) or stage == "selfhost"])

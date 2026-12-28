@@ -3,6 +3,10 @@
 ## - `graft check <path> <core lib>` prints the diagnostics of checking a file or a project, one per
 ##   line. `core lib` is the `lib` directory of emela-core, with the bundled core and std sources.
 ## - `graft build <path> <core lib> <runtime> <out dir>` builds a project for JS.
+## - `graft build --target native <path> <core lib> <C runtime> <out dir>` writes `main.c`, the runtime and
+##   `sources`, the C files to compile, one per line: those of the project by their full paths, the others relative to
+##   `<out dir>`. `C runtime` is the directory with `emela_runtime.c`. Compile them there with the flags of
+##   `emela` (`-std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -pthread -I. ... -lm`).
 ## - `graft fmt <file> [width]` prints the file formatted (at `width`, 100 by default), `error` if it
 ##   has syntax errors, or `internal error`.
 ##
@@ -32,16 +36,21 @@ import Std.FileSystem.{
   IsADirectory,
   NotADirectory,
 }
+import Std.Path
 import Std.Process.{Process, Args, Stdout, ExitCode, EXIT_SUCCESS, EXIT_FAILURE}
 import Check.Load.{Checked, Error, Places, UsedToRun}
 import Check.Pipeline
+import Check.Pipeline.{Analysis}
 import Core.Cx.{Js, Native, Target, Wasm}
 import Core.Lower
+import Core.Lower.{Lowered}
 import Core.Ir.{Module}
 import Core.Typing
 import Core.Typing.{Shapes}
 import Lir.Dump
 import Lir.Passes
+import Native.Program
+import Native.Program.{Emitted}
 import Js.Emit
 import Fmt.Format
 import Fmt.Format.{DEFAULT_WIDTH, Formatted}
@@ -56,6 +65,9 @@ fn main() -> ExitCode {
     args.list() match {
       ["check", path, core]               -> check(path, core)
       ["build", path, core, runtime, out] -> build_js(path, core, runtime, out)
+      ["build", "--target", "native", path, core, runtime, out] -> {
+        build_native(path, core, runtime, out)
+      }
       ["fmt", path]                       -> fmt(path, DEFAULT_WIDTH)
       ["fmt", path, width] -> Some(Int.parse(width)) escape { _ -> None } match {
         Some(w) -> fmt(path, w)
@@ -218,28 +230,21 @@ fn format(list: String, out: String) -> ExitCode uses { Console, FileSystem } {
   })
 }
 
-## Checks the program, lowers it and writes `main.mjs` with the runtime next to it in `out`.
-fn build_js(path: String, core: String, runtime: String, out: String) -> ExitCode
-  uses { Console, Env, FileSystem } {
+## Checks the program and lowers it for the target, or prints why that is not possible.
+fn build(
+  path: String,
+  core: String,
+  target: Target,
+  write: fn(Analysis, Lowered) -> ExitCode,
+) -> ExitCode uses { Console, Env, FileSystem } {
   console <- Console
   analysis = Pipeline.analyze(path, places(core), UsedToRun)
   errors = analysis.diagnostics.filter(|d| d.severity == Error)
   (errors, analysis.typed) match {
     ([], Some(typed)) -> {
-      lowered = Lower.lower(Js, typed, analysis.entry, analysis.files, analysis.sources)
+      lowered = Lower.lower(target, typed, analysis.entry, analysis.files, analysis.sources)
       if lowered.problems.is_empty() {
-        env <- Env
-        placed = HostFiles.place(lowered.module, analysis.hosts, env.get("PWD").or(""))
-        write_js(Emit.emit(placed.module), placed.copies, core, runtime, out) escape {
-          HostFiles.Unreadable(file) -> {
-            console.print_error_line("cannot read the host file #{file} as text")
-            EXIT_FAILURE
-          }
-          _ -> {
-            console.print_error_line("cannot write to #{out}")
-            EXIT_FAILURE
-          }
-        }
+        write(analysis, lowered)
       } else {
         lowered.problems.each(|p| {
           file = p.span.and_then(|s| analysis.files.get(s.module)).or("")
@@ -256,6 +261,86 @@ fn build_js(path: String, core: String, runtime: String, out: String) -> ExitCod
       EXIT_FAILURE
     }
   }
+}
+
+## Writes `main.mjs` with the runtime next to it in `out`.
+fn build_js(path: String, core: String, runtime: String, out: String) -> ExitCode
+  uses { Console, Env, FileSystem } {
+  console <- Console
+  env <- Env
+  build(path, core, Js, |analysis, lowered| {
+    placed = HostFiles.place(lowered.module, analysis.hosts, env.get("PWD").or(""))
+    write_js(Emit.emit(placed.module), placed.copies, core, runtime, out) escape {
+      HostFiles.Unreadable(file) -> {
+        console.print_error_line("cannot read the host file #{file} as text")
+        EXIT_FAILURE
+      }
+      _ -> {
+        console.print_error_line("cannot write to #{out}")
+        EXIT_FAILURE
+      }
+    }
+  })
+}
+
+fn build_native(path: String, core: String, runtime: String, out: String) -> ExitCode
+  uses { Console, Env, FileSystem } {
+  console <- Console
+  env <- Env
+  failed = |lines: List[String]| {
+    lines.each(|l| console.print_error_line("error: #{l}"))
+    EXIT_FAILURE
+  }
+  build(path, core, Native, |_, lowered| {
+    lowered.shapes match {
+      None -> failed(["the program was lowered without types"])
+      Some(shapes) -> {
+        low = Passes.build(lowered.module, shapes)
+        if low.problems.is_empty() {
+          emitted = Program.emit(low.module)
+          if emitted.problems.is_empty() {
+            files = emitted.files.map(|f| Lower.normalize(Path.join(env.get("PWD").or(""), f)))
+            write_native(emitted, files, core, runtime, out) escape {
+              _ -> failed(["cannot copy the runtime from #{runtime} to #{out}"])
+            }
+          } else {
+            failed(emitted.problems)
+          }
+        } else {
+          failed(low.problems.map(|p| "internal error: #{p}"))
+        }
+      }
+    }
+  })
+}
+
+## `files` are the C files of the project.
+fn write_native(
+  emitted: Emitted,
+  files: List[String],
+  core: String,
+  runtime: String,
+  out: String,
+) -> ExitCode
+  fails FileNotFound | FileAccessDenied | IsADirectory | NotADirectory | InvalidText | FileSystemFailure
+  uses { FileSystem } {
+  fs <- FileSystem
+  ["", "/emela_core", "/emela_core/std"].each(|dir| {
+    fs.create_directory("#{out}#{dir}") escape { _ -> () }
+  })
+  fs.write_text("#{out}/main.c", emitted.text)
+  # One file, as the last two use what is static in the first.
+  parts = ["emela_runtime.c", "emela_unicode_tables.c", "emela_unicode.c"].map(|n| {
+    fs.read_text("#{runtime}/#{n}")
+  })
+  fs.write_text("#{out}/emela_runtime.c", String.join(parts, "\n"))
+  ["emela_runtime.h", "emela.h"].each(|n| {
+    fs.write_text("#{out}/#{n}", fs.read_text("#{runtime}/#{n}"))
+  })
+  emitted.bundled.each(|f| fs.write_text("#{out}/emela_core/#{f}", fs.read_text("#{core}/#{f}")))
+  own = ["main.c", "emela_runtime.c", ..emitted.bundled.map(|f| "emela_core/#{f}")]
+  fs.write_text("#{out}/sources", String.concat(own.append(files).map(|f| "#{f}\n")))
+  EXIT_SUCCESS
 }
 
 ## Writes the output, the runtime, and the host files of the bundled sources and of the project.

@@ -33,6 +33,8 @@ pub enum Stage {
   ## Each value that may come back with a defect or a failure has the code for it (`Lands`), with the cleanups
   ## copied onto every way out.
   Explicit
+  ## Each reference is given up exactly once on every way (`Dup`, `Drop`).
+  Counted
 } derive Eq
 
 pub type Var(name: String, ty: Type) derive Eq
@@ -94,6 +96,10 @@ pub enum Stmt {
   Block(dst: Option[Var], label: String, body: Seq)
   ## `cleanup` runs however `body` ends. `name` is that of the handler that is released. Until `Explicit`.
   Protect(dst: Option[Var], body: Seq, cleanup: Seq, name: String)
+  ## One more reference to the value. From `Counted` on.
+  Dup(v: Var)
+  ## One less, which frees the value if it was the last. From `Counted` on.
+  Drop(v: Var)
 }
 
 pub type Case(ctor: Ctor, body: Seq)
@@ -117,8 +123,8 @@ pub const STRAIGHT = Lands(Never, None)
 pub enum Callee {
   Direct(function: String)
   Indirect(f: Operand)
-  ## The operation `name` of a handler value.
-  Operation(target: Operand, name: String)
+  ## The operation `name` of a handler value of the effect `of`, which is not a label.
+  Operation(target: Operand, of: Int, name: String)
 }
 
 pub enum Value {
@@ -149,8 +155,8 @@ pub enum Value {
   ## The handler of the effect `key` in an evidence table.
   VUse(ev: Operand, key: String)
   VProvide(base: Operand, bindings: List[(String, Operand)])
-  ## A handler value: a function value for each operation.
-  VHandler(ops: List[(String, Operand)])
+  ## A handler value of the effect `of`, which is not a label: a function value for each operation.
+  VHandler(of: Int, ops: List[(String, Operand)])
   ## A value of any type as one of `MAny`, and the other way round.
   VBox(value: Operand)
   VUnbox(value: Operand)
@@ -166,6 +172,8 @@ pub fn dst_of(s: Stmt) -> Option[Var] {
     Repeat(dst:, ..)  -> dst
     Block(dst:, ..)   -> dst
     Protect(dst:, ..) -> dst
+    Dup(_)            -> None
+    Drop(_)           -> None
   }
 }
 
@@ -178,6 +186,8 @@ pub fn reads(s: Stmt) -> List[Operand] {
     Repeat(inits:, ..) -> inits
     Block(..)          -> []
     Protect(..)        -> []
+    Dup(v)             -> [AVar(v)]
+    Drop(v)            -> [AVar(v)]
   }
 }
 
@@ -212,6 +222,8 @@ pub fn inner(s: Stmt) -> List[Seq] {
     Repeat(body:, ..)            -> [body]
     Block(body:, ..)             -> [body]
     Protect(body:, cleanup:, ..) -> [body, cleanup]
+    Dup(_)                       -> []
+    Drop(_)                      -> []
   }
 }
 
@@ -229,9 +241,9 @@ pub fn operands(v: Value) -> List[Operand] {
     VPrim(_, _, l, r)     -> [l, r]
     VUnary(_, _, o)       -> [o]
     VCall(callee, args, _) -> callee match {
-      Direct(_)       -> args
-      Indirect(f)     -> [f, ..args]
-      Operation(h, _) -> [h, ..args]
+      Direct(_)        -> args
+      Indirect(f)      -> [f, ..args]
+      Operation(h, ..) -> [h, ..args]
     }
     VRuntime(_, args, _)  -> args
     VMake(_, args)        -> args
@@ -249,7 +261,7 @@ pub fn operands(v: Value) -> List[Operand] {
     VCaptured(env, _)     -> [env]
     VUse(ev, _)           -> [ev]
     VProvide(base, binds) -> [base, ..binds.map(|(_, h)| h)]
-    VHandler(ops)         -> ops.map(|(_, f)| f)
+    VHandler(_, ops)      -> ops.map(|(_, f)| f)
     VBox(o)               -> [o]
     VUnbox(o)             -> [o]
     VIsError(e, _)        -> [e]
@@ -262,9 +274,9 @@ pub fn map_operands(v: Value, f: fn(Operand) -> Operand fails {} uses {}) -> Val
     VUnary(op, ty, o)          -> VUnary(op, ty, f(o))
     VCall(callee, args, wait) -> {
       to = callee match {
-        Direct(name)       -> Direct(name)
-        Indirect(g)        -> Indirect(f(g))
-        Operation(h, name) -> Operation(f(h), name)
+        Direct(name)           -> Direct(name)
+        Indirect(g)            -> Indirect(f(g))
+        Operation(h, of, name) -> Operation(f(h), of, name)
       }
       VCall(to, args.map(f), wait)
     }
@@ -284,7 +296,7 @@ pub fn map_operands(v: Value, f: fn(Operand) -> Operand fails {} uses {}) -> Val
     VCaptured(env, i)          -> VCaptured(f(env), i)
     VUse(ev, key)              -> VUse(f(ev), key)
     VProvide(base, binds)      -> VProvide(f(base), binds.map(|(k, h)| (k, f(h))))
-    VHandler(ops)              -> VHandler(ops.map(|(n, g)| (n, f(g))))
+    VHandler(of, ops)          -> VHandler(of, ops.map(|(n, g)| (n, f(g))))
     VBox(o)                    -> VBox(f(o))
     VUnbox(o)                  -> VUnbox(f(o))
     VIsError(e, k)             -> VIsError(f(e), k)

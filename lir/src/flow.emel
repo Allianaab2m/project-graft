@@ -633,7 +633,7 @@ fn value(shapes: Shapes, e: Expr, want: Option[Type], tail: Bool) -> Operand use
           ty = or_unknown((shapes.op)(of, o.name), "the operation #{o.name}")
           (o.name, as_(o.value, ty))
         })
-        simple(MCap([of]), VHandler(fs))
+        simple(MCap([of]), VHandler((shapes.base)(of).def, fs))
       }
       _ -> {
         problem("a handler has no type")
@@ -769,14 +769,14 @@ fn called(
     }
     XOp(target, name, _) -> {
       h = value(shapes, target, None, False)
-      ty = type_of(h) match {
-        MCap([of]) -> (shapes.op)(of, name)
-        _          -> None
+      (of, ty) = type_of(h) match {
+        MCap([e]) -> ((shapes.base)(e).def, (shapes.op)(e, name))
+        _         -> (-1, None)
       }
       by_value(
         shapes,
         or_unknown(ty, "the operation #{name}"),
-        Operation(h, name),
+        Operation(h, of, name),
         args,
         fails,
         wait,
@@ -800,11 +800,9 @@ fn by_value(
   ty match {
     MFn(f) -> {
       os = all_used_as(shapes, args, f.params)
-      ev = if f.sets.ev {
-        args.get(f.params.length()).map(|a| used_as(shapes, a, MEvidence))
-      } else {
-        None
-      }
+      # Whether there is a table is up to the call: the sets of a function that is held by a variable are not
+      # always known here.
+      ev = args.get(f.params.length()).map(|a| used_as(shapes, a, MEvidence))
       result("c", f.ret, VCall(callee, with_table(os, ev.or(ANone(MEvidence))), wait), fails)
     }
     _ -> {

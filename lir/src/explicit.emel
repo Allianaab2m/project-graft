@@ -485,5 +485,6 @@ fn statement(c: Cx, s: Stmt) -> (Cx, List[Stmt]) uses { State[Int] } {
       (next, new) = define_some(c, dst)
       (next, [Block(new, "protect%#{count()}", run)])
     }
+    _ -> (c, [s])
   }
 }

@@ -229,6 +229,8 @@ M4 の Core IR でも同じことが続いた: `EnumDef(error: Bool)` → `is_er
 
 低い IR を書いたときも `effect`，`loop`，`catch` で止まった（`to`，`turn`，`rescue` にした）．
 
+大文字だけの名前も同じ理由で使えない．`enum Repr { I32 }` の `I32` は定数の名前と読まれて `expected variant name (a type name)` になり（`Word32` にした），Pome の根の名前 `C` も `import C.Program` が `expected module path` になる（`Native` にした）．
+
 本来の形: フィールド名、引数名、名前付き引数のラベルの位置では予約語を名前として許す（文脈依存のキーワード）．少なくとも診断で「`handler` は予約語」と言う．
 
 行き先: 診断は本体 issue．文脈依存のキーワードは proposal．

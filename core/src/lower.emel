@@ -40,7 +40,7 @@ import Check.Hir.{
 import Check.IntMap
 import Check.IntMap.{IntMap}
 import Check.Program.{is_exit_code}
-import Check.Signature.{base_of, provides, sig_of}
+import Check.Signature.{label_base, provides, sig_of}
 import Check.Ty.{EMPTY_ROW, SetParamKind, Tag, TyFn, cap}
 import Check.Typeck
 import Cx.{
@@ -229,6 +229,7 @@ fn shapes(c: Cx, done: Build) -> Shapes {
       }
     },
     |of, name| op_type(c, of, name),
+    |of| base_effect(c, of),
     |ty| cell_type(c, ty),
     |a, b| is_task(a) && is_task(b),
   )
@@ -249,10 +250,19 @@ fn type_def(c: Cx, name: String) -> Option[Int] {
   })
 }
 
+## The effect that a label is one of (`effect Hits = State[Int]`). Handlers of both are the same.
+fn base_effect(c: Cx, of: Effect) -> Effect {
+  label_base(c.sigs, of.def) match {
+    Some(tag) -> Effect(tag.def, tag.args.map(|t| mono(c, Scope(of.def, [], None), t)))
+    None      -> of
+  }
+}
+
 ## The type of the operation `name` in the handler values of `effect`. A handler member gives the pair of the
 ## handler and the function that releases it.
 fn op_type(c: Cx, of: Effect, name: String) -> Option[Type] {
-  def = base_of(c.sigs, Tag(of.def, [])).def
+  of = base_effect(c, of)
+  def = of.def
   runtime = |f: String| MNamed(type_def(c, "Rootstock.Runtime.#{f}").or(-1), of.args)
   (name, name_of(c.x, def)) match {
     ("$cell", "Queue")     -> Some(MFn(FnType([], runtime("Queue"), NO_SETS)))
