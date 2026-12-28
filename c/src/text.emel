@@ -1,0 +1,112 @@
+## Types and constants as C text. Values are held as `emela_runtime.h` says.
+import Core.Ir.{Lit, VBool, VFloat, VInt, VString, VUnit, VWide}
+import Core.Mono.{MBOOL, MINT, MNever, MPrim, MUNIT, Type}
+import Check.Ty.{PFloat, PInt64, PUInt, PUInt64, PUInt8}
+
+## How a value is held.
+pub enum Repr {
+  Void
+  Word32
+  Word64
+  Double
+  Ref
+} derive Eq
+
+pub fn repr(ty: Type) -> Repr {
+  ty match {
+    MNever -> Void
+    MPrim(p) -> if ty == MUNIT {
+      Void
+    } else if ty == MINT || ty == MBOOL || p == PUInt8 || p == PUInt {
+      Word32
+    } else if p == PInt64 || p == PUInt64 {
+      Word64
+    } else if p == PFloat {
+      Double
+    } else {
+      Ref
+    }
+    _      -> Ref
+  }
+}
+
+pub fn c_type(ty: Type) -> String {
+  repr(ty) match {
+    Void   -> "void"
+    Word32 -> "int32_t"
+    Word64 -> "int64_t"
+    Double -> "double"
+    Ref    -> "em_ref"
+  }
+}
+
+## The member of an `em_word` for a value.
+pub fn member(r: Repr) -> String {
+  r match {
+    Void   -> "l"
+    Word32 -> "i"
+    Word64 -> "l"
+    Double -> "f"
+    Ref    -> "p"
+  }
+}
+
+pub fn repr_name(r: Repr) -> String {
+  r match {
+    Void   -> "EM_REPR_VOID"
+    Word32 -> "EM_REPR_I32"
+    Word64 -> "EM_REPR_I64"
+    Double -> "EM_REPR_F64"
+    Ref    -> "EM_REPR_REF"
+  }
+}
+
+pub fn word(r: Repr, value: String) -> String {
+  if r == Void { "(em_word){.l = 0}" } else { "(em_word){.#{member(r)} = #{value}}" }
+}
+
+## A constant other than a string.
+pub fn number(l: Lit, ty: Type) -> String {
+  signed = |d: String| if d.starts_with("-") { "(#{d})" } else { d }
+  l match {
+    VInt("-2147483648")           -> "(-2147483647 - 1)"
+    VInt(d)                       -> if ty == MPrim(PUInt) { "((int32_t)#{d}u)" } else { signed(d) }
+    VWide("-9223372036854775808") -> "(-INT64_C(9223372036854775807) - 1)"
+    VWide(d) -> {
+      if ty == MPrim(PUInt64) { "((int64_t)UINT64_C(#{d}))" } else { "INT64_C(#{d})" }
+    }
+    VFloat(d) -> {
+      is_float = d.contains(".") || d.contains("e") || d.contains("E")
+      signed(if is_float { d } else { "#{d}.0" })
+    }
+    VBool(b)                      -> if b { "1" } else { "0" }
+    VString(_)                    -> "NULL"
+    VUnit                         -> "0"
+  }
+}
+
+## A string literal with the bytes of `s` in UTF-8.
+pub fn quoted(s: String) -> String {
+  "\"#{String.concat(s.code_points().map(character))}\""
+}
+
+fn character(n: Int) -> String {
+  # `?` could start a trigraph.
+  if n >= 32 && n < 127 && n != 34 && n != 92 && n != 63 {
+    String.from_code_point(n).or("")
+  } else if n < 128 {
+    octal(n)
+  } else if n < 2048 {
+    "#{octal(192 + n / 64)}#{octal(128 + n % 64)}"
+  } else if n < 65536 {
+    "#{octal(224 + n / 4096)}#{octal(128 + n / 64 % 64)}#{octal(128 + n % 64)}"
+  } else {
+    high = "#{octal(240 + n / 262144)}#{octal(128 + n / 4096 % 64)}"
+    "#{high}#{octal(128 + n / 64 % 64)}#{octal(128 + n % 64)}"
+  }
+}
+
+## With three digits, so that it does not run into what follows.
+fn octal(byte: Int) -> String {
+  "\\#{byte / 64}#{byte / 8 % 8}#{byte % 8}"
+}

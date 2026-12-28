@@ -1,0 +1,621 @@
+## What the scheduler written in Emela (`Rootstock.Scheduler`) needs from the target (`Rootstock.Kernel`): code that
+## can stop and go on, how it ends, and the state of the launch.
+##
+## A function that suspends comes back with `$suspending` set. Every such function on the way out has made a frame of
+## its own and pushed it on the continuation, innermost first. `$kernel_run_code` keeps the frames, and later goes
+## through them: it calls the function of each with the frame and the word that the one inside gave. A defect or an
+## error is in `$defect` and `$failure` meanwhile. So resuming needs no stack.
+##
+## ```text
+## a frame      0 the index in the table of `(frame, word) -> word`, 1 the state, 2 the frame around it, then what
+##              the function keeps
+## a code       0 the function that starts it, or 0 once it began; 1 the frames where it stopped
+## a cause      0 the kind: FAILED, DIED or INTERRUPTED; 1 the error or the defect
+## ```
+##
+## All functions in the table that are function values take their record first and an evidence table last, and give a
+## word. The functions of the scheduler (`$sched.*`) and `$has_scheduler` are those of the program.
+import Defect.{MARKS, MESSAGE}
+import Entry
+import Entry.{Entry, Text}
+import Layout
+import Layout.{COUNT, DESC, DESC_OFFSETS, DESC_REFS, DESC_SIZE}
+
+const FAILED = 0
+
+const DIED = 1
+
+const INTERRUPTED = 2
+
+const S0 = 8
+
+const S1 = 16
+
+const S2 = 24
+
+pub fn entries() -> List[Entry] {
+  List.flatten([scheduler(), codes(), causes(), notes(), releases()])
+}
+
+fn global(name: String) -> Entry {
+  Entry.code(name, [], "(global $#{name} (mut i32) (i32.const 0))")
+}
+
+## The scheduler of a program that has none. One that has replaces these.
+fn scheduler() -> List[Entry] {
+  stub = |name: String, params: String, result: String| {
+    Entry.code("sched.#{name}", [], "(func $sched.#{name} #{params} #{result} (unreachable))")
+  }
+  [
+    Entry.code("has_scheduler", [], "(global $has_scheduler i32 (i32.const 0))"),
+    stub("start", "(param i32 i32)", "(result i32)"),
+    stub("stalled", "(param i32)", ""),
+    stub("abandon", "(param i32)", ""),
+    stub("interrupt_launch", "(param i32)", ""),
+    stub("is_interrupting", "", "(result i32)"),
+    stub("checkpoint", "", ""),
+    stub("host_wait", "(param i32 i32)", ""),
+    stub("hold", "", ""),
+    stub("released", "(param i32 i32)", ""),
+    stub("release_failed", "(param i32 i32 i32)", "(result i32)"),
+  ]
+}
+
+fn codes() -> List[Entry] {
+  [
+    global("suspending"),
+    global("susp_head"),
+    global("susp_tail"),
+    # The state of the launch, or 0.
+    global("launch_state"),
+    Entry.descriptor("code_desc", 0, 2, [0, 1]),
+    Entry.descriptor("capture_ref_frame", 0, 3, [2]),
+    Entry.descriptor("capture_val_frame", 1, 3, [2]),
+    Entry.code(
+      "call_0",
+      ["table"],
+      """
+      ;; `call_0(f) -> word`: calls a function value without parameters.
+      (func $call_0 (param $f i32) (result i64)
+        (call_indirect $table (param i32 i32) (result i64) (local.get $f) (i32.const 0)
+          (i32.load offset=#{S0} (local.get $f))))
+      """,
+    ),
+    Entry.code(
+      "frame_new",
+      ["alloc"],
+      """
+      ;; `frame_new(descriptor, function, state) -> frame`
+      (func $frame_new (param $desc i32) (param $function i32) (param $state i32) (result i32)
+        (local $f i32)
+        (local.set $f
+          (call $alloc (i32.load offset=#{DESC_SIZE} (local.get $desc)) (local.get $desc)))
+        (i32.store offset=#{S0} (local.get $f) (local.get $function))
+        (i32.store offset=#{S1} (local.get $f) (local.get $state))
+        (i32.store offset=#{S2} (local.get $f) (i32.const 0))
+        (local.get $f))
+      """,
+    ),
+    Entry.code(
+      "frame_push",
+      ["susp_head", "susp_tail"],
+      """
+      ;; `frame_push(frame)`: as the outermost so far. Takes the reference.
+      (func $frame_push (param $f i32)
+        (if (global.get $susp_tail)
+          (then (i32.store offset=#{S2} (global.get $susp_tail) (local.get $f)))
+          (else (global.set $susp_head (local.get $f))))
+        (global.set $susp_tail (local.get $f)))
+      """,
+    ),
+    Entry.code(
+      "frame_free",
+      ["recycle"],
+      """
+      ;; `frame_free(frame)`: only the object, what it kept having been moved out.
+      (func $frame_free (param $f i32)
+        (call $recycle (local.get $f)
+          (i32.load offset=#{DESC_SIZE} (i32.load offset=#{DESC} (local.get $f)))))
+      """,
+    ),
+    Entry.code(
+      "take_suspension",
+      ["suspending", "susp_head", "susp_tail"],
+      """
+      ;; `take_suspension(around) -> frames`: those that were pushed, with `around` around them.
+      (func $take_suspension (param $around i32) (result i32)
+        (local $all i32)
+        (local.set $all (local.get $around))
+        (if (global.get $susp_tail) (then
+          (i32.store offset=#{S2} (global.get $susp_tail) (local.get $around))
+          (local.set $all (global.get $susp_head))))
+        (global.set $suspending (i32.const 0))
+        (global.set $susp_head (i32.const 0))
+        (global.set $susp_tail (i32.const 0))
+        (local.get $all))
+      """,
+    ),
+    Entry.code(
+      "kernel_code",
+      ["alloc", "code_desc", "dup"],
+      """
+      ;; `kernel_code(run) -> code`
+      (func $kernel_code (param $run i32) (result i32)
+        (local $c i32)
+        (local.set $c (call $alloc (i32.const #{Layout.size(2)}) (global.get $code_desc)))
+        (call $dup (local.get $run))
+        (i32.store offset=#{S0} (local.get $c) (local.get $run))
+        (i32.store offset=#{S1} (local.get $c) (i32.const 0))
+        (local.get $c))
+      """,
+    ),
+    Entry.code(
+      "kernel_run_code",
+      ["call_0", "drop", "suspending", "table", "take_suspension"],
+      """
+      ;; `kernel_run_code(code)`: until it stops or ends.
+      (func $kernel_run_code (param $c i32)
+        (local $run i32) (local $all i32) (local $f i32) (local $word i64)
+        (local.set $run (i32.load offset=#{S0} (local.get $c)))
+        (local.set $all (i32.load offset=#{S1} (local.get $c)))
+        (i32.store offset=#{S0} (local.get $c) (i32.const 0))
+        (i32.store offset=#{S1} (local.get $c) (i32.const 0))
+        (if (local.get $run) (then
+          (drop (call $call_0 (local.get $run)))
+          (call $drop (local.get $run))
+          (if (global.get $suspending)
+            (then (i32.store offset=#{S1} (local.get $c) (call $take_suspension (i32.const 0)))))
+          (return)))
+        (block $done
+          (loop $frames
+            (br_if $done (i32.eqz (local.get $all)))
+            (local.set $f (local.get $all))
+            (local.set $all (i32.load offset=#{S2} (local.get $f)))
+            (i32.store offset=#{S2} (local.get $f) (i32.const 0))
+            (local.set $word
+              (call_indirect $table (param i32 i64) (result i64) (local.get $f) (local.get $word)
+                (i32.load offset=#{S0} (local.get $f))))
+            (if (global.get $suspending) (then
+              (i32.store offset=#{S1} (local.get $c) (call $take_suspension (local.get $all)))
+              (return)))
+            (br $frames))))
+      """,
+    ),
+    Entry.code(
+      "kernel_stop",
+      ["suspending", "susp_head", "susp_tail"],
+      """
+      (func $kernel_stop
+        (global.set $suspending (i32.const 1))
+        (global.set $susp_head (i32.const 0))
+        (global.set $susp_tail (i32.const 0)))
+      """,
+    ),
+    Entry.code(
+      "kernel_launch",
+      ["launch_state", "call_0", "dup"],
+      """
+      ;; `kernel_launch(make) -> state`
+      (func $kernel_launch (param $make i32) (result i32)
+        (if (i32.eqz (global.get $launch_state)) (then
+          (global.set $launch_state (i32.wrap_i64 (call $call_0 (local.get $make))))))
+        (call $dup (global.get $launch_state))
+        (global.get $launch_state))
+      """,
+    ),
+    Entry.code(
+      "kernel_enter",
+      ["launch_state", "dup", "drop"],
+      """
+      ;; `kernel_enter(state)`
+      (func $kernel_enter (param $state i32)
+        (local $old i32)
+        (local.set $old (global.get $launch_state))
+        (call $dup (local.get $state))
+        (global.set $launch_state (local.get $state))
+        (call $drop (local.get $old)))
+      """,
+    ),
+    Entry.code(
+      "kernel_capture",
+      [
+        "call_0",
+        "suspending",
+        "frame_new",
+        "frame_push",
+        "capture_ref_frame",
+        "capture_val_frame",
+        "index.capture_resume",
+        "captured",
+      ],
+      """
+      ;; `kernel_capture(f, counted) -> exit`: how the call of `f` ends. `counted`: its value is a reference.
+      (func $kernel_capture (param $f i32) (param $counted i32) (result i32)
+        (local $word i64)
+        (local.set $word (call $call_0 (local.get $f)))
+        (if (global.get $suspending) (then
+          (call $frame_push (call $frame_new
+            (select (global.get $capture_ref_frame) (global.get $capture_val_frame)
+              (local.get $counted))
+            (global.get $index.capture_resume) (i32.const 0)))
+          (return (i32.const 0))))
+        (call $captured (local.get $counted) (local.get $word)))
+      """,
+    ),
+    Entry.code(
+      "capture_resume",
+      ["captured", "frame_free", "capture_ref_frame"],
+      """
+      (func $capture_resume (param $f i32) (param $word i64) (result i64)
+        (local $counted i32)
+        (local.set $counted
+          (i32.eq (i32.load offset=#{DESC} (local.get $f)) (global.get $capture_ref_frame)))
+        (call $frame_free (local.get $f))
+        (i64.extend_i32_u (call $captured (local.get $counted) (local.get $word))))
+      """,
+    ),
+  ]
+}
+
+fn causes() -> List[Entry] {
+  [
+    Entry.descriptor("cause_desc", 0, 2, [1]),
+    Entry.descriptor("exit_ref", 0, 1, [0]),
+    Entry.descriptor("exit_val", 0, 1, []),
+    Entry.descriptor("exit_failure", 1, 1, [0]),
+    Entry.code(
+      "cause_new",
+      ["alloc", "cause_desc"],
+      """
+      ;; `cause_new(kind, value) -> cause`: takes the error or the defect.
+      (func $cause_new (param $kind i32) (param $value i32) (result i32)
+        (local $c i32)
+        (local.set $c (call $alloc (i32.const #{Layout.size(2)}) (global.get $cause_desc)))
+        (i32.store offset=#{S0} (local.get $c) (local.get $kind))
+        (i32.store offset=#{S1} (local.get $c) (local.get $value))
+        (local.get $c))
+      """,
+    ),
+    Entry.code(
+      "cause_of",
+      ["cause_new", "is_interrupted"],
+      """
+      ;; `cause_of(defect) -> cause`: takes the defect or the interruption.
+      (func $cause_of (param $d i32) (result i32)
+        (call $cause_new
+          (select (i32.const #{INTERRUPTED}) (i32.const #{DIED})
+            (call $is_interrupted (local.get $d)))
+          (local.get $d)))
+      """,
+    ),
+    Entry.code(
+      "captured",
+      [
+        "defect",
+        "failure",
+        "cause_of",
+        "cause_new",
+        "wrap",
+        "exit_ref",
+        "exit_val",
+        "exit_failure",
+      ],
+      """
+      ;; `captured(counted, word) -> exit`: of the value, or what is pending, which is taken.
+      (func $captured (param $counted i32) (param $word i64) (result i32)
+        (local $cause i32)
+        (if (global.get $defect)
+          (then
+            (local.set $cause (call $cause_of (global.get $defect)))
+            (global.set $defect (i32.const 0)))
+          (else (if (global.get $failure) (then
+            (local.set $cause (call $cause_new (i32.const #{FAILED}) (global.get $failure)))
+            (global.set $failure (i32.const 0))))))
+        (if (local.get $cause) (then
+          (return
+            (call $wrap (i64.extend_i32_u (local.get $cause)) (global.get $exit_failure)))))
+        (call $wrap (local.get $word)
+          (select (global.get $exit_ref) (global.get $exit_val) (local.get $counted))))
+      """,
+    ),
+    Entry.code(
+      "cause_kind",
+      [],
+      """
+      (func $cause_kind (param $c i32) (result i32) (i32.load offset=#{S0} (local.get $c)))
+      """,
+    ),
+    Entry.code(
+      "cause_raise",
+      ["dup", "throw", "failure"],
+      """
+      ;; `cause_raise(cause)`: makes the error or the defect pending again.
+      (func $cause_raise (param $c i32)
+        (local $value i32)
+        (local.set $value (i32.load offset=#{S1} (local.get $c)))
+        (call $dup (local.get $value))
+        (if (i32.eq (i32.load offset=#{S0} (local.get $c)) (i32.const #{FAILED}))
+          (then (global.set $failure (local.get $value)))
+          (else (call $throw (local.get $value)))))
+      """,
+    ),
+    Entry.string("error_text", "error: "),
+    Entry.string("defect_text", "defect: "),
+    Entry.code(
+      "cause_to_string",
+      ["error_text", "defect_text", "empty_text", "concat_4", "dup", "drop", "show_failure"],
+      """
+      (func $cause_to_string (param $c i32) (result i32)
+        (local $value i32) (local $text i32) (local $all i32)
+        (local.set $value (i32.load offset=#{S1} (local.get $c)))
+        (if (i32.eqz (i32.eq (i32.load offset=#{S0} (local.get $c)) (i32.const #{FAILED})))
+          (then (return (call $concat_4 (global.get $defect_text)
+            (i32.load offset=#{MESSAGE} (local.get $value))
+            (global.get $empty_text) (global.get $empty_text)))))
+        (call $dup (local.get $value))
+        (local.set $text (call $show_failure (local.get $value)))
+        (local.set $all (call $concat_4 (global.get $error_text) (local.get $text)
+          (global.get $empty_text) (global.get $empty_text)))
+        (call $drop (local.get $text))
+        (local.get $all))
+      """,
+    ),
+    Entry.code(
+      "kernel_interruption",
+      ["cause_of", "interrupted_new"],
+      """
+      (func $kernel_interruption (result i32) (call $cause_of (call $interrupted_new)))
+      """,
+    ),
+    Entry.code(
+      "kernel_is_interruption",
+      [],
+      """
+      (func $kernel_is_interruption (param $c i32) (result i32)
+        (i32.eq (i32.load offset=#{S0} (local.get $c)) (i32.const #{INTERRUPTED})))
+      """,
+    ),
+    Entry.code(
+      "kernel_marks",
+      ["call_0", "dup"],
+      """
+      ;; `kernel_marks(cause, make) -> marks`: what the scheduler notes about the defect or the interruption.
+      (func $kernel_marks (param $c i32) (param $make i32) (result i32)
+        (local $d i32)
+        (local.set $d (i32.load offset=#{S1} (local.get $c)))
+        (if (i32.eqz (i32.load offset=#{MARKS} (local.get $d))) (then
+          (i32.store offset=#{MARKS} (local.get $d)
+            (i32.wrap_i64 (call $call_0 (local.get $make))))))
+        (call $dup (i32.load offset=#{MARKS} (local.get $d)))
+        (i32.load offset=#{MARKS} (local.get $d)))
+      """,
+    ),
+  ]
+}
+
+## Lines that are shown after an error. The errors that have some are in a list, with their notes: 0 the error, 1
+## the lines, 2 the next.
+fn notes() -> List[Entry] {
+  [
+    global("notes"),
+    Entry.descriptor("note_desc", 0, 3, [0, 1, 2]),
+    Entry.string("line_break", "\n"),
+    Entry.code(
+      "error_number",
+      [],
+      """
+      ;; `error_number(error) -> number`: that of its constructor.
+      (func $error_number (param $e i32) (result i32)
+        (local $desc i32)
+        (local.set $desc (i32.load offset=#{DESC} (local.get $e)))
+        (i32.load offset=#{DESC_OFFSETS} (i32.add (local.get $desc)
+          (i32.shl (i32.load offset=#{DESC_REFS} (local.get $desc)) (i32.const 2)))))
+      """,
+    ),
+    Entry.code(
+      "note_find",
+      ["notes"],
+      """
+      ;; `note_find(error) -> note`: or 0.
+      (func $note_find (param $e i32) (result i32)
+        (local $n i32)
+        (local.set $n (global.get $notes))
+        (block $done
+          (loop $more
+            (br_if $done (i32.eqz (local.get $n)))
+            (br_if $done (i32.eq (i32.load offset=#{S0} (local.get $n)) (local.get $e)))
+            (local.set $n (i32.load offset=#{S2} (local.get $n)))
+            (br $more)))
+        (local.get $n))
+      """,
+    ),
+    Entry.code(
+      "own_error",
+      ["alloc"],
+      """
+      ;; `own_error(error) -> error`: a static error is copied, so that notes stay with one failure.
+      (func $own_error (param $e i32) (result i32)
+        (local $desc i32) (local $size i32) (local $new i32)
+        (if (i32.load offset=#{COUNT} (local.get $e)) (then (return (local.get $e))))
+        (local.set $desc (i32.load offset=#{DESC} (local.get $e)))
+        (local.set $size (i32.load offset=#{DESC_SIZE} (local.get $desc)))
+        ;; A static error has no fields.
+        (call $alloc (local.get $size) (local.get $desc)))
+      """,
+    ),
+    Entry.code(
+      "kernel_add_note",
+      [
+        "note_find",
+        "own_error",
+        "notes",
+        "note_desc",
+        "alloc",
+        "dup",
+        "drop",
+        "concat_4",
+        "line_break",
+        "empty_text",
+        "defect_extend",
+      ],
+      """
+      ;; `kernel_add_note(cause, line)`
+      (func $kernel_add_note (param $c i32) (param $line i32)
+        (local $e i32) (local $n i32) (local $old i32)
+        (local.set $e (i32.load offset=#{S1} (local.get $c)))
+        (if (i32.ne (i32.load offset=#{S0} (local.get $c)) (i32.const #{FAILED})) (then
+          (call $defect_extend (local.get $e) (global.get $empty_text) (global.get $line_break)
+            (local.get $line))
+          (return)))
+        (local.set $e (call $own_error (local.get $e)))
+        (i32.store offset=#{S1} (local.get $c) (local.get $e))
+        (local.set $n (call $note_find (local.get $e)))
+        (if (local.get $n)
+          (then
+            (local.set $old (i32.load offset=#{S1} (local.get $n)))
+            (i32.store offset=#{S1} (local.get $n)
+              (call $concat_4 (local.get $old) (global.get $line_break) (local.get $line)
+                (global.get $empty_text)))
+            (call $drop (local.get $old)))
+          (else
+            (local.set $n (call $alloc (i32.const #{Layout.size(3)}) (global.get $note_desc)))
+            (call $dup (local.get $e))
+            (call $dup (local.get $line))
+            (i32.store offset=#{S0} (local.get $n) (local.get $e))
+            (i32.store offset=#{S1} (local.get $n) (local.get $line))
+            (i32.store offset=#{S2} (local.get $n) (global.get $notes))
+            (global.set $notes (local.get $n)))))
+      """,
+    ),
+    Entry.code(
+      "show_failure",
+      ["note_find", "table", "dup", "drop", "defect", "empty_text", "concat_4", "line_break"],
+      """
+      ;; `show_failure(error) -> string`: the error as text, with its notes. Takes the error. The descriptor of an
+      ;; error has two words after its offsets: its number, and the index of the function that shows it.
+      (func $show_failure (param $e i32) (result i32)
+        (local $desc i32) (local $note i32) (local $text i32) (local $all i32)
+        (local.set $note (call $note_find (local.get $e)))
+        (if (local.get $note) (then
+          (local.set $note (i32.load offset=#{S1} (local.get $note)))
+          (call $dup (local.get $note))))
+        (local.set $desc (i32.load offset=#{DESC} (local.get $e)))
+        (local.set $text (call_indirect $table (param i32) (result i32) (local.get $e)
+          (i32.load offset=#{DESC_OFFSETS + 4} (i32.add (local.get $desc)
+            (i32.shl (i32.load offset=#{DESC_REFS} (local.get $desc)) (i32.const 2))))))
+        (if (global.get $defect) (then
+          (call $drop (local.get $text))
+          (local.set $text (global.get $empty_text))))
+        (if (i32.eqz (local.get $note)) (then (return (local.get $text))))
+        (local.set $all (call $concat_4 (local.get $text) (global.get $line_break)
+          (local.get $note) (global.get $empty_text)))
+        (call $drop (local.get $text))
+        (call $drop (local.get $note))
+        (local.get $all))
+      """,
+    ),
+  ]
+}
+
+fn releases() -> List[Entry] {
+  [
+    Entry.string("release_text", "\nnote: the release of handler "),
+    Entry.string("failed_text", " also failed: "),
+    Entry.code(
+      "point",
+      ["has_scheduler", "sched.is_interrupting", "sched.checkpoint"],
+      """
+      ;; `point()`: a pending interruption takes effect here.
+      (func $point
+        (if (global.get $has_scheduler) (then
+          (if (call $sched.is_interrupting) (then (call $sched.checkpoint))))))
+      """,
+    ),
+    Entry.code("hold", ["sched.hold"], "(func $hold (call $sched.hold))"),
+    Entry.code(
+      "unhold",
+      ["sched.released", "none", "empty_text"],
+      """
+      (func $unhold (call $sched.released (global.get $none) (global.get $empty_text)))
+      """,
+    ),
+    Entry.code(
+      "thrown",
+      ["dup", "wrap", "some_ref", "cause_of"],
+      """
+      ;; `thrown(defect) -> Option[Cause]`
+      (func $thrown (param $d i32) (result i32)
+        (call $dup (local.get $d))
+        (call $wrap (i64.extend_i32_u (call $cause_of (local.get $d))) (global.get $some_ref)))
+      """,
+    ),
+    Entry.code(
+      "released",
+      ["dup", "thrown", "sched.released"],
+      """
+      ;; `released(defect, name)`: the end of a release that ran with the defect taken out.
+      (func $released (param $d i32) (param $name i32)
+        (call $dup (local.get $name))
+        (call $sched.released (call $thrown (local.get $d)) (local.get $name)))
+      """,
+    ),
+    Entry.code(
+      "release_failed",
+      [
+        "defect",
+        "has_scheduler",
+        "dup",
+        "drop",
+        "none",
+        "thrown",
+        "cause_of",
+        "cause_raise",
+        "sched.release_failed",
+        "is_interrupted",
+        "defect_extend",
+        "empty_text",
+        "release_text",
+        "failed_text",
+      ],
+      """
+      ;; `release_failed(defect, name)`: the pending defect is that of the release of the handler `name`, which ran
+      ;; after `defect`, or after a value if that is 0. Leaves what the `with` ends with. Takes `defect`.
+      (func $release_failed (param $d i32) (param $name i32)
+        (local $new i32) (local $c i32)
+        (local.set $new (global.get $defect))
+        (global.set $defect (i32.const 0))
+        (if (global.get $has_scheduler) (then
+          (call $dup (local.get $name))
+          (local.set $c (call $sched.release_failed
+            (if (result i32) (local.get $d)
+              (then (call $thrown (local.get $d)))
+              (else (global.get $none)))
+            (call $cause_of (local.get $new))
+            (local.get $name)))
+          (call $cause_raise (local.get $c))
+          (call $drop (local.get $c))
+          (call $drop (local.get $d))
+          (return)))
+        (if (i32.or (i32.eqz (local.get $d)) (call $is_interrupted (local.get $d))) (then
+          (call $drop (local.get $d))
+          (global.set $defect (local.get $new))
+          (return)))
+        (if (i32.eqz (call $is_interrupted (local.get $new))) (then
+          (call $defect_extend (local.get $d) (global.get $empty_text) (global.get $release_text)
+            (local.get $name))
+          (call $defect_extend (local.get $d) (global.get $empty_text) (global.get $failed_text)
+            (i32.load offset=#{MESSAGE} (local.get $new)))))
+        (call $drop (local.get $new))
+        (global.set $defect (local.get $d)))
+      """,
+    ),
+    Entry.code(
+      "release_raised",
+      ["release_failed"],
+      """
+      (func $release_raised (param $name i32)
+        (call $release_failed (i32.const 0) (local.get $name)))
+      """,
+    ),
+  ]
+}

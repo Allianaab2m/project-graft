@@ -1,7 +1,7 @@
 [pome]
 name = "github.com/Allianaab2m/project-graft"
 version = "0.1.0"
-emela = "0.28.2"
+emela = "0.29.3"
 
 [dependencies]
 "github.com/Allianaab2m/project-graft/syntax" = "v0.1.0"
@@ -9,6 +9,10 @@ emela = "0.28.2"
 "github.com/Allianaab2m/project-graft/check" = "v0.1.0"
 "github.com/Allianaab2m/project-graft/core" = "v0.1.0"
 "github.com/Allianaab2m/project-graft/js" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/lir" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/c" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/wasm" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/wasm-runtime" = "v0.1.0"
 
 # The Pomes of this repository are used from their directories.
 [replace]
@@ -17,3 +21,7 @@ emela = "0.28.2"
 "github.com/Allianaab2m/project-graft/check" = { path = "check" }
 "github.com/Allianaab2m/project-graft/core" = { path = "core" }
 "github.com/Allianaab2m/project-graft/js" = { path = "js" }
+"github.com/Allianaab2m/project-graft/lir" = { path = "lir" }
+"github.com/Allianaab2m/project-graft/c" = { path = "c" }
+"github.com/Allianaab2m/project-graft/wasm" = { path = "wasm" }
+"github.com/Allianaab2m/project-graft/wasm-runtime" = { path = "wasm-runtime" }

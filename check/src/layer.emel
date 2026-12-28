@@ -1,489 +1,1053 @@
-## The providers listed in `with` (spec 8.3, 8.5). Follows `layer.rs` of the reference type
-## checker.
+## Layers (spec 8.5), and the expansion and initialization order of the handlers listed in `with`
+## (spec 8.3, 14.2). Follows `decl/layer.rs` of the reference type checker.
 ##
-## - A layer is a bundle of handlers, flattened in source order.
-## - For providers of the same effect the later one wins; earlier ones are never initialized.
-##   An item bound to a name (`x = H`) that a later item overrides is still initialized for its
-##   name, but no longer provides its effect.
-import Hir.{Program, Span, WithItem, ResDef, MemberKind, EffectKind, IHandler, ILayer, IEffect}
-import Std.Map.{Map}
-import Ty.{Tag, Row, RTag, EMPTY_ROW}
-import Signature.{Signatures, base_of, effects_of_handler, is_label, label_base}
+## - A layer is a bundle of handlers. Its contents are handlers, handler members or other layers,
+##   flattened in source order. Expansion stops at the second encounter of layers that include each
+##   other (E4103).
+## - `with H1, ..., Hn` is the list of handlers with layers expanded. For handlers of the same effect
+##   the later one wins, and earlier ones are removed (never initialized).
+## - Initialization order follows dependencies: a handler depending on a handler in the same `with`
+##   that provides another effect is initialized after it. Without cycles, the order is the first one
+##   that preserves source order.
+## - Errors inside a layer are reported once, at its declaration.
+import IntMap
+import IntMap.{IntMap}
+import Std.State
 import Std.State.{State}
-import Tylower.{TyTable, TyDiag, def_of, effect_tag, new_lower}
-import Infer.{new_infer}
-import Groups.{flatten_layer, item_args}
+import Facts.{
+  Facts,
+  Findings,
+  NO_FINDINGS,
+  TyDiag,
+  def_of,
+  handler_has_parens,
+  is_label,
+  item_as_opened,
+  item_of,
+  kind_of,
+  local_of,
+  name_of,
+  problem,
+  report,
+  res_def,
+  show_tag,
+  with_help,
+}
+import Graph
+import Hir.{
+  EPath,
+  EffectKind,
+  HandlerItem,
+  IEffect,
+  IHandler,
+  ILayer,
+  Label,
+  LayerItem,
+  LayerMember,
+  MemberKind,
+  Res,
+  ResDef,
+  ResLocal,
+  Span,
+  WithItem,
+  supplier,
+}
+import Signature.{Signatures, base_of, label_base, provides, tag_in}
+import Ty.{
+  Ty,
+  TyCap,
+  TyError,
+  TyFn,
+  TyList,
+  TyNamed,
+  TySet,
+  TyTuple,
+  ItemCap,
+  Row,
+  RBound,
+  RTag,
+  EMPTY_ROW,
+  Tag,
+  caps_in,
+  caps_of,
+  insert,
+  is_quantified,
+  map_args,
+  row_of,
+  substitute,
+  substitute_bound,
+  substitute_row,
+  union,
+}
+import Tylower.{handler_params, plain}
+import Wording
 
-## What provides an effect listed in `with`: a handler, or the provider of an effect already in
-## scope (a label `L`, or the right of `by` in `L by P`).
-pub enum Supplier {
-  SHandler(def: Int)
-  SEffect(tag: Tag)
+## Whose handler member an item opens: the innermost provider of the effect (`Files.Open(p)`), or the
+## handler that provides the capability, an expression (`fs.Open(p)`).
+pub enum MemberProvider {
+  EffectProvider(tag: Tag)
+  CapProvider(expr: Int)
 } derive Eq
 
-## One provider listed in a `with`.
-pub type Entry(
-  supplier: Supplier,
-  ## The effect provided.
-  provided: Tag,
-  span: Span,
-  ## The index of the item in the `with` it came from.
-  origin: Int,
-  ## Whether that item is a layer.
-  from_layer: Bool,
-  ## Whether it provides its effect by name.
-  named: Bool,
-  ## The effects whose requirements the supplier leaves to the outside: every effect a handler
-  ## implements, or `effect` alone.
-  own: List[Tag],
+## What provides an effect listed in `with`.
+pub enum Source {
+  FromHandler(def: Int)
+  ## The provider of an effect already in scope (a label in `with AuditLog`, or the right of `by` in
+  ## `with AuditLog by Console`).
+  FromEffect(tag: Tag)
+  ## An item that opens a handler member (`Files.Open(p)`, also right of `by`). `item` is its index.
+  FromMember(member: Int, provider: MemberProvider, item: Int)
+} derive Eq
+
+## Where the arguments of a handler's init are written.
+pub enum ArgsSource {
+  ## The item of the `with` with this index.
+  ItemArgs(index: Int)
+  ## An item of a layer.
+  LayerArgs(owner: Int, index: Int)
+} derive Eq
+
+## What opening a handler member as an item of a layer requires.
+pub type MemberNeeds(
+  uses: Row,
+  ## The capabilities in the types of the arguments.
+  arg_caps: Row,
+  fails: Row,
 )
 
-pub fn entry_handler(e: Entry) -> Option[Int] {
-  e.supplier match {
-    SHandler(h) -> Some(h)
-    SEffect(_)  -> None
-  }
-}
-
-## Expands the items listed in `with` into providers. Items that do not fit are skipped (they are
-## reported elsewhere).
-pub fn with_entries(
-  program: Program,
-  table: TyTable,
-  sigs: Signatures,
-  items: List[WithItem],
-) -> List[Entry] {
-  all = items.enumerate().flat_map(|(origin, item)| {
-    item.res match {
-      ResDef(def) -> item_entries(program, table, sigs, item, def, origin)
-      _           -> []
-    }
-  })
-  keep_last(all, |origin| items.get(origin).map(|i| i.bind.is_some()).or(False))
-}
-
-fn item_entries(
-  program: Program,
-  table: TyTable,
-  sigs: Signatures,
-  item: WithItem,
-  def: Int,
-  origin: Int,
-) -> List[Entry] {
-  span = item.span
-  item.by match {
-    Some((by, _)) -> label_base(sigs, def) match {
-      Some(base) -> by_supplier(program, table, sigs, by, item.by_args) match {
-        Some((supplier, provided)) if provided.any(|t| t == base) -> [
-          Entry(supplier, Tag(def, []), span, origin, False, True, [Tag(def, [])]),
-        ]
-        _ -> []
-      }
-      None -> []
-    }
-    None -> program.items.get(def) match {
-      Some(IHandler(_)) -> handler_entries(sigs, def, span, origin, False)
-      Some(ILayer(_)) -> flatten_layer(program, def).flat_map(
-        |h| handler_entries(sigs, h, span, origin, True),
-      )
-      Some(IEffect(_)) -> label_base(sigs, def).map(|base| {
-        [Entry(SEffect(Tag(def, [])), base, span, origin, False, True, [base])]
-      }).or([])
-      _ -> []
-    }
-  }
-}
-
-## A handler of several effects provides each of them.
-fn handler_entries(
-  sigs: Signatures,
-  h: Int,
+## One provider listed in a `with` or layer.
+pub type Entry(
+  source: Source,
+  args: ArgsSource,
+  ## The effect provided. Effects with different type arguments are different effects.
+  eff: Tag,
+  ## Where it was written. For handlers expanded from a layer, where the layer's name was written.
   span: Span,
+  ## Index of the item it came from.
   origin: Int,
   from_layer: Bool,
-) -> List[Entry] {
-  own = effects_of_handler(sigs, h)
-  own.map(|t| Entry(SHandler(h), t, span, origin, from_layer, True, own))
+  ## Whether it provides its effect by name. An item bound to a name (`x = H`) does not.
+  named: Bool,
+  ## The effects whose requirements the source leaves to the outside: every effect a handler
+  ## implements, or `eff` alone.
+  own: List[Tag],
+  ## The type arguments of a handler with type parameters: `eff` and `own` are instantiated with them.
+  ty_args: List[Ty],
+  ## For a handler expanded from a layer, the capability sets passed to its init, in terms of the
+  ## outermost layer.
+  cap_rows: List[Row],
+  ## The `(layer, item)` steps down to an item expanded from a layer.
+  layer_path: List[(Int, Int)],
+  ## For a handler member expanded from a layer.
+  needs: Option[MemberNeeds],
+)
+
+## A handler member opened as an item of a layer.
+pub type LayerMemberOpened(
+  member: Int,
+  provider: MemberProvider,
+  effects: List[Tag],
+  needs: MemberNeeds,
+)
+
+## What type inference found for the items of a layer, by index: the type arguments of a handler, the
+## handler member opened, and the capability sets passed to a handler or nested layer.
+pub type LayerInst(
+  ty_args: List[List[Ty]],
+  members: List[Option[LayerMemberOpened]],
+  cap_args: List[List[Row]],
+)
+
+## The handler member that an item of a `with` opens. `effects` are in the order of the capability type
+## that opening it gives.
+pub type OpenedMember(member: Int, provider: MemberProvider, effects: List[Tag])
+
+## What type inference found for the items of a `with`, by index: the type arguments of the handler
+## that supplies it, the handler member it opens, the capability sets passed to a layer; and the
+## layers of the program inferred so far.
+pub type Insts(
+  items: List[List[Ty]],
+  members: List[Option[OpenedMember]],
+  layer_caps: List[List[Row]],
+  layers: IntMap[LayerInst],
+)
+
+## A provider of a `with`, as lowering needs it.
+pub type WithBind(
+  eff: Tag,
+  source: Source,
+  ty_args: List[Ty],
+  args: ArgsSource,
+  named: Bool,
+  origin: Int,
+  layer_path: List[(Int, Int)],
+)
+
+pub type WithInfo(
+  ## In initialization order. Layers are expanded, and providers overridden by later ones are removed.
+  binds: List[WithBind],
+  ## Labels declared `default` that the `with` provides, with the index in `binds` of the provider of
+  ## their base. Only labels in the body's R.
+  defaults: List[(Tag, Int)],
+  ## Whether each item, in source order, initializes a handler. Only the arguments of those items are
+  ## evaluated.
+  initialized: List[Bool],
+)
+
+## An expanded layer: the union of the Es of its items, and the dependencies it leaves unmet.
+pub type LayerInfo(fails: Row, uses: Row)
+
+pub fn opened_member(insts: Insts, origin: Int) -> Option[OpenedMember] {
+  insts.members.get(origin).and_then(|m| m)
 }
 
-## The right of `by` as a supplier, with the effects it provides: a handler provides every effect
-## it implements; an effect provides itself, or its base if it is a label.
-fn by_supplier(
-  program: Program,
-  table: TyTable,
+fn item_ty_args(insts: Insts, origin: Int) -> List[Ty] {
+  insts.items.get(origin).or([])
+}
+
+fn layer_item(layers: IntMap[LayerInst], layer_def: Int, i: Int) -> Option[LayerMemberOpened] {
+  layers.get(layer_def).and_then(|l| l.members.get(i)).and_then(|m| m)
+}
+
+fn layer_ty_args(layers: IntMap[LayerInst], layer_def: Int, i: Int) -> List[Ty] {
+  layers.get(layer_def).and_then(|l| l.ty_args.get(i)).or([])
+}
+
+fn layer_cap_args(layers: IntMap[LayerInst], layer_def: Int, i: Int) -> List[Row] {
+  layers.get(layer_def).and_then(|l| l.cap_args.get(i)).or([])
+}
+
+pub fn handler_of(e: Entry) -> Option[Int] {
+  e.source match {
+    FromHandler(h) -> Some(h)
+    _              -> None
+  }
+}
+
+## The effects of a handler instantiated with `args`. If the type arguments are not known (an error
+## elsewhere), its type parameters become broken types.
+pub fn handler_tags(x: Facts, sigs: Signatures, handler_def: Int, args: List[Ty]) -> List[Tag] {
+  own = provides(sigs, handler_def)
+  n = handler_arity(x, handler_def)
+  if n == 0 {
+    own
+  } else {
+    known = if args.length() == n { args } else { List.range(0, n).map(|_| TyError) }
+    own.map(|t| map_args(t, |a| substitute_bound(a, known)))
+  }
+}
+
+## The number of type parameters of a handler. Zero for an inner handler, whose type arguments are
+## those of its outer handler.
+pub fn handler_arity(x: Facts, handler_def: Int) -> Int {
+  handler_params(x, handler_def).length()
+}
+
+# ---------------------------------------------------------------------------------------------
+# Names in diagnostics
+
+fn entry_name(x: Facts, e: Entry) -> String {
+  (e.source, e.args) match {
+    (FromHandler(h), _)                         -> name_of(x, h)
+    (FromEffect(t), _)                          -> name_of(x, t.def)
+    (FromMember(..), LayerArgs(owner:, index:)) -> layer_member_as_written(x, owner, index)
+    (FromMember(member:, ..), _)                -> name_of(x, member)
+  }
+}
+
+## The item of a layer as written without its arguments: `Files.Open`, `fs.Scratch`, or the name of the
+## handler or layer.
+pub fn layer_member_as_written(x: Facts, layer_def: Int, i: Int) -> String {
+  layer_members(x, layer_def).get(i).map(
+    |m| m.cap match {
+      Some((base, label)) -> through_cap(x, base, label)
+      None -> res_def(m.res).map(|d| {
+        owner = if kind_of(x, d) == MemberKind { def_of(x, d).parent } else { None }
+        owned_name(x, owner, d)
+      }).or("")
+    },
+  ).or("")
+}
+
+## The handler member that an item of `with` opens, as written without its arguments: `Files.Open`,
+## `Audit.Open` through a label, and `fs.Open` through a capability.
+pub fn member_as_written(x: Facts, item: WithItem) -> String {
+  s = supplier(item)
+  s.cap match {
+    Some((base, label)) -> through_cap(x, base, label)
+    None -> res_def(s.res).map(|member| {
+      owner = if s.label.is_some() { s.label } else { def_of(x, member).parent }
+      owned_name(x, owner, member)
+    }).or("")
+  }
+}
+
+fn owned_name(x: Facts, owner: Option[Int], def: Int) -> String {
+  owner match {
+    Some(o) -> "#{name_of(x, o)}.#{name_of(x, def)}"
+    None    -> name_of(x, def)
+  }
+}
+
+fn through_cap(x: Facts, base: Int, member: Label) -> String {
+  local = x.program.exprs.get(base).map(|e| e.kind) match {
+    Some(EPath(ResLocal(l))) -> local_of(x, l).name
+    _                        -> ""
+  }
+  "#{local}.#{member.name}"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Expanding layers
+
+pub fn layer_members(x: Facts, layer_def: Int) -> List[LayerMember] {
+  item_of(x, layer_def) match {
+    Some(ILayer(l)) -> l.members
+    _               -> []
+  }
+}
+
+pub fn is_layer(x: Facts, def: Int) -> Bool {
+  item_of(x, def) match {
+    Some(ILayer(_)) -> True
+    _               -> False
+  }
+}
+
+fn is_handler(x: Facts, def: Int) -> Bool {
+  item_of(x, def) match {
+    Some(IHandler(_)) -> True
+    _                 -> False
+  }
+}
+
+## All handlers and nested layers reachable from `layer`, itself included, for dependency ordering.
+pub fn flatten_defs(x: Facts, layer_def: Int) -> List[Int] {
+  defs_in(x, layer_def, [], []).reverse()
+}
+
+fn defs_in(x: Facts, layer_def: Int, visiting: List[Int], out: List[Int]) -> List[Int] {
+  if visiting.any(|v| v == layer_def) || !is_layer(x, layer_def) {
+    out
+  } else {
+    layer_members(x, layer_def).fold([layer_def, ..out], |acc, m| {
+      res_def(m.res) match {
+        Some(d) where is_handler(x, d) -> [d, ..acc]
+        Some(d)                        -> defs_in(x, d, [layer_def, ..visiting], acc)
+        None                           -> acc
+      }
+    })
+  }
+}
+
+## A handler or handler member in a layer, flattened. `caps` are the capability sets of the layer's
+## parameters, or None for the outermost layer itself.
+type Flat(
+  source: Source,
+  tags: List[Tag],
+  ty_args: List[Ty],
+  cap_rows: List[Row],
+  needs: Option[MemberNeeds],
+  origin: Int,
+  args: ArgsSource,
+  path: List[(Int, Int)],
+)
+
+type Walk(visiting: List[Int], path: List[(Int, Int)], origin: Option[Int], caps: Option[List[Row]])
+
+## The handlers and handler members in a layer, flattened in source order. `caps` are the capability
+## sets passed to the layer; None leaves those of its parameters as they are.
+fn flatten_items(
+  x: Facts,
   sigs: Signatures,
-  by: Hir.Res,
-  args: List[Int],
-) -> Option[(Supplier, List[Tag])] {
-  by match {
-    ResDef(d) -> {
-      effects = effects_of_handler(sigs, d)
-      if !effects.is_empty() {
-        Some((SHandler(d), effects))
-      } else if def_of(program, d).kind == EffectKind {
-        (tag, _) = effect_tag_of(program, table, d, args)
-        tag.map(|t| (SEffect(t), [base_of(sigs, t)]))
-      } else {
-        None
+  layers: IntMap[LayerInst],
+  layer_def: Int,
+  caps: Option[List[Row]],
+) -> List[Flat] {
+  flatten_in(x, sigs, layers, layer_def, Walk([], [], None, caps), []).reverse()
+}
+
+fn flatten_in(
+  x: Facts,
+  sigs: Signatures,
+  layers: IntMap[LayerInst],
+  layer_def: Int,
+  w: Walk,
+  out: List[Flat],
+) -> List[Flat] {
+  if w.visiting.any(|v| v == layer_def) {
+    out
+  } else {
+    layer_members(x, layer_def).enumerate().fold(out, |acc, (i, m)| {
+      origin = w.origin.or(i)
+      path = [(layer_def, i), ..w.path]
+      args = LayerArgs(layer_def, i)
+      cap_rows = layer_cap_args(layers, layer_def, i).map(|r| {
+        w.caps match {
+          Some(caps) -> substitute_row(r, [], caps)
+          None       -> r
+        }
+      })
+      (layer_item(layers, layer_def, i), res_def(m.res)) match {
+        (Some(opened), _) -> [
+          Flat(
+            FromMember(opened.member, opened.provider, origin),
+            opened.effects,
+            [],
+            [],
+            Some(needs_in(opened.needs, w.caps)),
+            origin,
+            args,
+            path.reverse(),
+          ),
+          ..acc,
+        ]
+        (None, Some(d)) where is_handler(x, d) -> {
+          ty_args = layer_ty_args(layers, layer_def, i)
+          tags = handler_tags(x, sigs, d, ty_args)
+          [Flat(FromHandler(d), tags, ty_args, cap_rows, None, origin, args, path.reverse()), ..acc]
+        }
+        (None, Some(d)) where is_layer(x, d) -> flatten_in(
+          x,
+          sigs,
+          layers,
+          d,
+          Walk([layer_def, ..w.visiting], path, Some(origin), Some(cap_rows)),
+          acc,
+        )
+        _ -> acc
+      }
+    })
+  }
+}
+
+fn needs_in(needs: MemberNeeds, caps: Option[List[Row]]) -> MemberNeeds {
+  caps match {
+    None -> needs
+    Some(rows) -> MemberNeeds(
+      apply_caps(needs.uses, rows),
+      apply_caps(needs.arg_caps, rows),
+      substitute_row(needs.fails, [], rows),
+    )
+  }
+}
+
+## Replaces the set parameters of a layer. One without a set, which happens only when the layer's
+## arguments were missing (E4104), is dropped.
+fn apply_caps(row: Row, caps: List[Row]) -> Row {
+  row.elems.fold(EMPTY_ROW, |out, e| {
+    e match {
+      RBound(i) -> caps.get(i).map(|r| union(out, r)).or(out)
+      _         -> insert(out, e)
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# The providers of a `with`
+
+## Expands the items listed in `with` into providers. Layers are expanded into their handlers; a label
+## `L` provides its base from `L`; `L by P` provides `L` from `P`. Items that do not fit are skipped
+## (`check_with_items` reports them). For providers of the same effect, the later one is kept.
+pub fn with_entries(
+  x: Facts,
+  sigs: Signatures,
+  items: List[WithItem],
+  insts: Insts,
+) -> List[Entry] {
+  all = items.enumerate().flat_map(|(origin, item)| {
+    entry = |source: Source, tags: List[Tag], ty_args: List[Ty]| tags.map(
+      |eff| Entry(
+        source,
+        ItemArgs(origin),
+        eff,
+        item.span,
+        origin,
+        False,
+        item.bind.is_none(),
+        tags,
+        ty_args,
+        [],
+        [],
+        None,
+      ),
+    )
+    base = res_def(item.res).and_then(|l| label_base(sigs, l))
+    (opened_member(insts, origin), res_def(item.res)) match {
+      # `L by F.M(a)` provides L alone, through the effect of the member that is the base of L.
+      (Some(o), label) -> {
+        source = FromMember(o.member, o.provider, origin)
+        (item.by, label, base) match {
+          (None, _, _) -> entry(source, o.effects, [])
+          (Some(_), Some(l), Some(b)) where o.effects.any(|t| t == b) -> entry(
+            source,
+            [Tag(l, [])],
+            [],
+          )
+          _            -> []
+        }
+      }
+      (None, None) -> []
+      (None, Some(def)) where item.by.is_some() -> {
+        (found, _) = by_source(x, sigs, item, item_ty_args(insts, origin))
+        (found, base) match {
+          (Some((source, provided)), Some(b)) where provided.any(|t| t == b) -> {
+            ty_args = source match {
+              FromHandler(_) -> item_ty_args(insts, origin)
+              _              -> []
+            }
+            entry(source, [Tag(def, [])], ty_args)
+          }
+          _ -> []
+        }
+      }
+      (None, Some(def)) -> item_of(x, def) match {
+        Some(IHandler(_)) -> {
+          ty_args = item_ty_args(insts, origin)
+          entry(FromHandler(def), handler_tags(x, sigs, def, ty_args), ty_args)
+        }
+        Some(ILayer(_)) -> {
+          caps = insts.layer_caps.get(origin).or([])
+          flatten_items(x, sigs, insts.layers, def, Some(caps)).flat_map(
+            |f| f.tags.map(|eff| flat_entry(f, eff, item.span, origin, True)),
+          )
+        }
+        Some(IEffect(_)) -> base.map(|b| entry(FromEffect(Tag(def, [])), [b], [])).or([])
+        _                -> []
       }
     }
-    _ -> None
-  }
-}
-
-## The effect `eff` with the type arguments `args` written after it, read outside any scope.
-## Their diagnostics are reported where `with` items are checked, not here.
-fn effect_tag_of(
-  program: Program,
-  table: TyTable,
-  eff: Int,
-  args: List[Int],
-) -> (Option[Tag], List[TyDiag]) {
-  ((tag, _), lowered) = State.run(new_lower(program, table, []), || {
-    State.run(new_infer(), || effect_tag(eff, args, None, None))
   })
-  (tag, lowered.diags.reverse())
+  keep_last(all)
 }
 
-## For providers of the same effect, only the later one is kept. An item bound to a name is kept
-## for its name, but no longer provides its effect.
-fn keep_last(entries: List[Entry], bound: fn(Int) -> Bool) -> List[Entry] {
-  entries.enumerate().filter_map(|(i, e)| {
-    overridden = entries.drop(i + 1).any(|later| later.provided == e.provided)
-    if !overridden {
-      Some(e)
-    } else if !e.from_layer && bound(e.origin) {
-      Some(Entry(named: False, ..e))
-    } else {
-      None
-    }
-  })
-}
-
-## Whether the `origin`-th item of a `with` initializes a handler: it names one, and no later item
-## overrides it.
-pub fn item_initialized(entries: List[Entry], origin: Int) -> Bool {
-  entries.any(|e| e.origin == origin && !e.from_layer && entry_handler(e).is_some())
-}
-
-## Whether an item of `with` opens a handler member (`x = Files.Open(p)`, `x = fs.Open(p)`).
-pub fn is_member_item(program: Program, item: WithItem) -> Bool {
-  member = item.res match {
-    ResDef(d) -> def_of(program, d).kind == MemberKind
-    _         -> False
+fn flat_entry(f: Flat, eff: Tag, span: Span, origin: Int, from_layer: Bool) -> Entry {
+  source = f.source match {
+    FromMember(member, provider, _) -> FromMember(member, provider, origin)
+    other                           -> other
   }
-  item.cap.is_some() || member
-}
-
-## Whether the arguments of the `origin`-th item of a `with` are evaluated.
-pub fn item_evaluated(
-  program: Program,
-  entries: List[Entry],
-  items: List[WithItem],
-  origin: Int,
-) -> Bool {
-  (
-    item_initialized(entries, origin)
-      || items.get(origin).map(|i| is_member_item(program, i)).or(False)
+  Entry(
+    source,
+    f.args,
+    eff,
+    span,
+    origin,
+    from_layer,
+    True,
+    f.tags,
+    f.ty_args,
+    f.cap_rows,
+    f.path,
+    f.needs,
   )
 }
 
-## The arguments written on the items of a `with` that are evaluated, in source order.
-pub fn evaluated_args(
-  program: Program,
-  table: TyTable,
-  sigs: Signatures,
-  items: List[WithItem],
-) -> List[Int] {
-  entries = with_entries(program, table, sigs, items)
-  items.enumerate().flat_map(|(i, item)| {
-    if item_evaluated(program, entries, items, i) { item_args(item) } else { [] }
+## For handlers of the same effect, only the later unbound item is kept. An item bound to a name is
+## never overridden, and does not override an earlier item.
+fn keep_last(entries: List[Entry]) -> List[Entry] {
+  start: (List[Entry], List[Tag]) = ([], [])
+  (kept, _) = entries.reverse().fold(start, |(out, later), e| {
+    if !e.named {
+      ([e, ..out], later)
+    } else if later.any(|t| t == e.eff) {
+      (out, later)
+    } else {
+      ([e, ..out], [e.eff, ..later])
+    }
   })
+  kept
 }
 
-## `i` depends on `j`: `i`'s dependencies include `j`'s effect, and that is not one of `i`'s own
-## effects.
-fn depends(entries: List[Entry], deps: List[Row], i: Int, j: Int) -> Bool {
-  (entries.get(i), entries.get(j), deps.get(i)) match {
-    (Some(a), Some(b), Some(d)) -> j != i
-      && b.named
-      && !a.own.any(|o| o == b.provided)
-      && d.elems.any(|e| e == RTag(b.provided))
-    _ -> False
+## The right of `by`, with the effects it provides: a handler provides every effect it implements; an
+## effect `X` (or `X[Int]`) provides itself, or its base if it is a label. None for anything else.
+## Diagnostics of its type arguments come with it.
+fn by_source(
+  x: Facts,
+  sigs: Signatures,
+  item: WithItem,
+  ty_args: List[Ty],
+) -> (Option[(Source, List[Tag])], List[TyDiag]) {
+  item.by.and_then(|(res, _)| res_def(res)) match {
+    Some(by) where !provides(sigs, by).is_empty() -> (
+      Some((FromHandler(by), handler_tags(x, sigs, by, ty_args))),
+      [],
+    )
+    Some(by) where kind_of(x, by) == EffectKind -> {
+      (tag, found) = State.run(NO_FINDINGS, || tag_in(x, plain([]), by, item.by_args, None, None))
+      (Some((FromEffect(tag), [base_of(sigs, tag)])), found.diags.reverse())
+    }
+    _ -> (None, [])
   }
 }
 
-## A dependency cycle among the providers, as the indices along it, found by depth-first search
-## from each provider in order.
-pub fn find_cycle(entries: List[Entry], deps: List[Row]) -> Option[List[Int]] {
-  n = entries.length()
-  edges = |v: Int| List.range(0, n).filter(|w| depends(entries, deps, v, w))
-  (found, _) = List.range(0, n).fold((None, Map.empty()), |(found, state), v| {
-    if found.is_some() || state.contains(v) {
-      (found, state)
-    } else {
-      visit(v, edges, state, [])
-    }
-  })
-  found
-}
-
-## 1: in progress, 2: done. `path` is oldest first.
-fn visit(
-  v: Int,
-  edges: fn(Int) -> List[Int],
-  state: Map[Int, Int],
-  path: List[Int],
-) -> (Option[List[Int]], Map[Int, Int]) {
-  here = path.append([v])
-  (found, after) = edges(v).fold((None, state.insert(v, 1)), |(found, st), w| {
-    if found.is_some() {
-      (found, st)
-    } else {
-      st.get(w) match {
-        Some(1) -> {
-          start = here.enumerate().find(|(_, p)| p == w).map(|(i, _)| i).or(0)
-          (Some(here.drop(start)), st)
-        }
-        Some(_) -> (None, st)
-        None    -> visit(w, edges, st, here)
-      }
-    }
-  })
-  if found.is_some() { (found, after) } else { (None, after.insert(v, 2)) }
-}
-
-fn err_at(span: Option[Span], code: String, message: String) -> TyDiag {
-  TyDiag(span, code, message, False)
-}
-
-## Reports the items in `with` that do not fit (issue #255): an effect that is not a label listed
-## alone or left of `by` (E0430), a provider of another effect right of `by` (E0431), the same
-## label given a provider twice (E0432), and wrong type arguments right of `by` (E0423, E0304).
-pub fn check_with_items(
-  program: Program,
-  table: TyTable,
-  sigs: Signatures,
-  items: List[WithItem],
-) -> List[TyDiag] {
-  (diags, _) = items.fold(([], []), |(ds, plugged), item| {
-    eff = item.res match {
-      ResDef(d) if def_of(program, d).kind == EffectKind -> Some(d)
-      _                                                  -> None
-    }
-    (eff, item.by) match {
-      (None, _)       -> (ds, plugged)
-      (Some(d), _) if !is_label(program, d) -> (
-        ds.append([err_at(Some(item.span), "E0430", "not a label")]),
-        plugged,
-      )
-      (Some(_), None) -> (ds, plugged)
-      (Some(d), Some((by, by_span))) -> {
-        twice = if plugged.any(|p| p == d) {
-          [err_at(Some(item.span), "E0432", "this label is given a provider twice")]
+## Reports the items in `with` that do not fit: an effect that is not a label listed alone or left of
+## `by` (E4202), a provider of another effect right of `by` (E4203), and the same label given a
+## provider twice (E4204).
+pub fn check_with_items(x: Facts, sigs: Signatures, items: List[WithItem], insts: Insts) -> ()
+  uses { State[Findings] } {
+  begin: List[Int] = []
+  _ = items.enumerate().fold(begin, |plugged, (origin, item)| {
+    res_def(item.res) match {
+      Some(def) where kind_of(x, def) == EffectKind -> {
+        name = name_of(x, def)
+        if !is_label(x, def) {
+          report(not_a_label(item, name))
+          plugged
         } else {
-          []
+          check_bound_label(x, sigs, item, insts, origin, def)
+          # Only the unbound items provide the label by name.
+          counts = item.by.is_some() && item.bind.is_none()
+          if counts && plugged.any(|p| p == def) {
+            report(
+              problem(
+                Some(item.span),
+                "E4204",
+                "label `#{name}` is given a provider more than once in this `with`",
+              ),
+            )
+          }
+          # A label whose base cannot be used is reported at its declaration (E4201).
+          (item.by, label_base(sigs, def)) match {
+            (Some((by, by_span)), Some(base)) -> check_by(
+              x,
+              sigs,
+              item,
+              insts,
+              origin,
+              (name, base),
+              by,
+              by_span,
+            )
+            _ -> ()
+          }
+          if counts { [def, ..plugged] } else { plugged }
         }
-        found = label_base(sigs, d).and_then(|base| {
-          by_provided(program, table, sigs, by, item.by_args).map(|(p, a)| (base, p, a))
-        })
-        more = found match {
-          None -> []
-          Some((_, _, arg_diags)) if !arg_diags.is_empty() -> arg_diags.map(
-            |x| TyDiag(span: Some(by_span), ..x),
-          )
-          Some((base, provided, _)) if !provided.any(|t| t == base) -> [
-            err_at(Some(by_span), "E0431", "this provider does not provide the label's effect"),
-          ]
-          _    -> []
-        }
-        (ds.append(twice).append(more), plugged.append([d]))
       }
+      _ -> plugged
     }
   })
-  diags
 }
 
-## The effects the right of `by` provides, with the diagnostics of its type arguments.
-fn by_provided(
-  program: Program,
-  table: TyTable,
+fn not_a_label(item: WithItem, name: String) -> TyDiag {
+  if item.by.is_some() {
+    problem(Some(item.span), "E4202", "only a label can take `by`, but `#{name}` is not a label")
+  } else {
+    with_help(
+      problem(
+        Some(item.span),
+        "E4202",
+        "effect `#{name}` is not a label: `with` takes a handler, a layer or a label",
+      ),
+      "list a handler of `#{name}`, or declare a label with `effect L of #{name}`",
+    )
+  }
+}
+
+## A label item that makes no handler (`L`, or `L by P` where P is an effect or a label) cannot be
+## bound to a name (E4105). The help names the effect it would provide by name if it had no name.
+fn check_bound_label(
+  x: Facts,
   sigs: Signatures,
-  by: Hir.Res,
-  args: List[Int],
-) -> Option[(List[Tag], List[TyDiag])] {
-  by match {
-    ResDef(d) -> {
-      effects = effects_of_handler(sigs, d)
-      if !effects.is_empty() {
-        Some((effects, []))
-      } else if def_of(program, d).kind == EffectKind {
-        (tag, diags) = effect_tag_of(program, table, d, args)
-        tag.map(|t| ([base_of(sigs, t)], diags))
+  item: WithItem,
+  insts: Insts,
+  origin: Int,
+  def: Int,
+) -> () uses { State[Findings] } {
+  item.bind match {
+    None -> ()
+    Some(local) -> {
+      provided = if item.by.is_none() {
+        label_base(sigs, def)
       } else {
-        None
+        (found, _) = by_source(x, sigs, item, item_ty_args(insts, origin))
+        found.map(|(source, _)| source) match {
+          Some(FromEffect(_)) -> Some(Tag(def, []))
+          _                   -> None
+        }
+      }
+      provided match {
+        None -> ()
+        Some(t) -> {
+          text = item.by.and_then(|(by, _)| res_def(by)) match {
+            Some(by) -> "#{name_of(x, def)} by #{name_of(x, by)}"
+            None     -> name_of(x, def)
+          }
+          report(
+            with_help(
+              problem(
+                Some(item.span),
+                "E4105",
+                "label item `#{text}` cannot be bound to a name: it makes no handler",
+              ),
+              "list it without a name, and write `#{local_of(x, local).name} <- #{show_tag(x, [], t)}` in the body",
+            ),
+          )
+        }
       }
     }
-    _ -> None
+  }
+}
+
+fn check_by(
+  x: Facts,
+  sigs: Signatures,
+  item: WithItem,
+  insts: Insts,
+  origin: Int,
+  label: (String, Tag),
+  by: Res,
+  by_span: Span,
+) -> () uses { State[Findings] } {
+  (name, base) = label
+  mismatch = |provider_name: String, provided: List[Tag]| {
+    if !provided.any(|t| t == base) {
+      shown = String.join(provided.map(|t| show_tag(x, [], t)), " + ")
+      report(
+        problem(
+          Some(by_span),
+          "E4203",
+          "label `#{name}` stands for `#{show_tag(x, [], base)}`, but `#{provider_name}` provides `#{shown}`",
+        ),
+      )
+    }
+  }
+  opened_member(insts, origin) match {
+    # A handler member serves the label through its effects.
+    Some(o) -> mismatch(member_as_written(x, item), o.effects)
+    None -> by_source(x, sigs, item, item_ty_args(insts, origin)) match {
+      (Some((_, provided)), []) -> mismatch(res_def(by).map(|d| name_of(x, d)).or(""), provided)
+      # Missing or wrong type arguments are reported once.
+      (_, diags)                -> diags.each(|d| report(TyDiag(span: Some(by_span), ..d)))
+    }
+  }
+}
+
+## Whether the `origin`-th item initializes a handler or opens a handler member (directly or through a
+## layer), and is not completely overridden by later items. The arguments of other items are not
+## evaluated, and their E and R are not those of the `with`.
+pub fn item_initialized(entries: List[Entry], origin: Int) -> Bool {
+  entries.any(
+    |e| e.source match {
+      FromEffect(_) -> False
+      _             -> e.origin == origin
+    },
+  )
+}
+
+## Whether an item of `with` opens a handler member, also on the right of `by`.
+pub fn is_member_item(x: Facts, item: WithItem) -> Bool {
+  s = supplier(item)
+  s.cap.is_some() || res_def(s.res).map(|d| kind_of(x, d) == MemberKind).or(False)
+}
+
+## Whether the arguments of the `origin`-th item are evaluated. An item that opens a handler member
+## that type inference has not found (an error elsewhere) counts as evaluated, so that its arguments
+## are still checked.
+pub fn item_evaluated(
+  x: Facts,
+  entries: List[Entry],
+  insts: Insts,
+  origin: Int,
+  item: WithItem,
+) -> Bool {
+  not_found = is_member_item(x, item) && opened_member(insts, origin).is_none()
+  not_found || item_initialized(entries, origin)
+}
+
+## The arguments written on an item of a `with`, after the item and after the right of `by`.
+pub fn item_args(item: WithItem) -> List[Int] {
+  [item.args, item.by_init_args].flat_map(|a| a.map(|s| s.args.map(|arg| arg.value)).or([]))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Initialization order
+
+## Whether a requirement is met by a provider of `provided`: the same effect with type arguments of
+## the same shape. The sets in them are not compared: the type checker relates them by constraints.
+pub fn meets(req: Tag, provided: Tag) -> Bool {
+  req.def == provided.def && all_same_shape(req.args, provided.args)
+}
+
+## `a` and `b` are the same type apart from the sets in it.
+fn same_shape(a: Ty, b: Ty) -> Bool {
+  (a, b) match {
+    (TySet(_, _), TySet(_, _)) -> True
+    (TyFn(f), TyFn(g))         -> all_same_shape(f.params, g.params) && same_shape(f.ret, g.ret)
+    (TyTuple(s), TyTuple(t))   -> all_same_shape(s, t)
+    (TyList(s), TyList(t))     -> same_shape(s, t)
+    (TyNamed(c, s), TyNamed(d, t)) -> c == d && all_same_shape(s, t)
+    (TyCap(s, _), TyCap(t, _)) -> (s.length() == t.length() && s.zip(t).all(|(u, v)| meets(u, v)))
+    _                          -> a == b
+  }
+}
+
+fn all_same_shape(a: List[Ty], b: List[Ty]) -> Bool {
+  a.length() == b.length() && a.zip(b).all(|(s, t)| same_shape(s, t))
+}
+
+## `e` depends on `other` when `other` provides by name an effect among the dependencies of `e` that is
+## not one of its own, or when they include the capability of the item `other` comes from, written
+## before the item of `e` in the `with` expression `in_with`.
+fn depends(e: Entry, deps: Row, in_with: Option[Int], other: Entry) -> Bool {
+  by_name = (other.named
+    && deps.elems.any(
+      |r| r match {
+        RTag(t) -> meets(t, other.eff)
+        _       -> False
+      },
+    )
+    && !e.own.any(|t| meets(t, other.eff)))
+  (
+    by_name
+      || (in_with match {
+        Some(site) where !other.from_layer && other.origin < e.origin -> (caps_of(deps).any(
+          |c| c.id == ItemCap(site, other.origin),
+        ))
+        _ -> False
+      })
+  )
+}
+
+## The entries in initialization order; dependencies come first. If they depend on each other, the
+## entries along the cycle.
+pub type InitOrder(order: List[Int], cycle: List[Int])
+
+pub fn init_order(entries: List[Entry], deps: List[Row], in_with: Option[Int]) -> InitOrder {
+  numbered = entries.zip(deps).enumerate()
+  edges = numbered.fold(IntMap.empty(), |m, (i, (e, d))| {
+    m.insert(
+      i,
+      numbered.filter_map(|(j, (other, _))| {
+        if j != i && depends(e, d, in_with, other) { Some(j) } else { None }
+      }),
+    )
+  })
+  of = |i: Int| edges.get(i).or([])
+  n = entries.length()
+  Graph.find_cycle(n, of) match {
+    Some(cycle) -> InitOrder(List.range(0, n), cycle)
+    None        -> InitOrder(place(List.range(0, n), of, IntMap.empty(), []), [])
+  }
+}
+
+## Among those whose dependencies are all placed, the first in source order comes next.
+fn place(
+  waiting: List[Int],
+  edges: fn(Int) -> List[Int],
+  done: IntMap[Bool],
+  out: List[Int],
+) -> List[Int] {
+  waiting.find(|i| edges(i).all(|j| done.contains(j))) match {
+    None    -> out.reverse()
+    Some(i) -> place(waiting.filter(|w| w != i), edges, done.insert(i, True), [i, ..out])
+  }
+}
+
+## The dependency-cycle diagnostic (E4101).
+pub fn cycle_diagnostic(x: Facts, entries: List[Entry], cycle: List[Int]) -> TyDiag {
+  along = cycle.filter_map(|i| entries.get(i))
+  names = along.map(|e| entry_name(x, e))
+  problem(
+    along.head().map(|e| e.span),
+    "E4101",
+    "handlers depend on each other: #{Wording.path(names.append(names.take(1)))}",
+  )
+}
+
+## Whether every handler along the cycle came from the same nested layer (already reported there).
+pub fn same_inner_layer(entries: List[Entry], cycle: List[Int]) -> Bool {
+  along = cycle.filter_map(|i| entries.get(i))
+  along.head() match {
+    Some(first) -> first.from_layer && along.all(|e| e.origin == first.origin)
+    None        -> False
   }
 }
 
 # ---------------------------------------------------------------------------------------------
 # Layer declarations
 
-## Checks layer declarations (spec 8.5): layers that include each other (E0422, once per cycle),
-## a handler member in a layer (E0447), two handlers for the same effect (E0421) and dependency
-## cycles (E0411). `uses` holds the dependencies of the handlers.
+## Checks layer declarations and returns their expansions. `uses` and `fails` hold the dependencies
+## and init errors of the handlers.
 pub fn check_layers(
-  program: Program,
+  x: Facts,
   sigs: Signatures,
-  handler_uses: Map[Int, Row],
-) -> List[TyDiag] {
-  (diags, _) = program.items.fold(([], []), |(ds, reported), lay, item| {
+  uses: IntMap[Row],
+  fails: IntMap[Row],
+  layers: IntMap[LayerInst],
+) -> IntMap[LayerInfo] uses { State[Findings] } {
+  begin: (IntMap[LayerInfo], List[List[Int]]) = (IntMap.empty(), [])
+  (out, _) = x.program.items.fold(begin, |(out, reported), layer_def, item| {
     item match {
-      ILayer(li) -> {
-        data = def_of(program, lay)
-        (cycle_diags, now_reported) = layer_cycle(program, lay) match {
-          Some(cycle) -> {
-            key = cycle.sort_by(|a, b| Ord.compare(a, b))
-            if reported.any(|k| k == key) {
-              ([], reported)
-            } else {
-              ([err_at(data.span, "E0422", "layers include each other")], reported.append([key]))
-            }
-          }
-          None -> ([], reported)
-        }
-        members = li.members.filter_map(|m| {
-          m.res match {
-            ResDef(d) if def_of(program, d).kind == MemberKind -> Some(
-              err_at(Some(m.span), "E0447", "a layer cannot open a handler member"),
+      ILayer(_) -> {
+        # Layers that include each other (E4103). Each cycle is reported once.
+        now = layer_cycle(x, layer_def) match {
+          Some(cycle) where !reported.any(|r| r == List.sort(cycle)) -> {
+            names = cycle.map(|l| name_of(x, l))
+            report(
+              problem(
+                def_of(x, layer_def).span,
+                "E4103",
+                "layers include each other: #{Wording.path(names.append(names.take(1)))}",
+              ),
             )
-            _ -> None
+            [List.sort(cycle), ..reported]
+          }
+          _ -> reported
+        }
+        (out.insert(layer_def, check_layer(x, sigs, uses, fails, layers, layer_def)), now)
+      }
+      _ -> (out, reported)
+    }
+  })
+  out
+}
+
+fn check_layer(
+  x: Facts,
+  sigs: Signatures,
+  uses: IntMap[Row],
+  fails: IntMap[Row],
+  layers: IntMap[LayerInst],
+  layer_def: Int,
+) -> LayerInfo uses { State[Findings] } {
+  members = layer_members(x, layer_def)
+  begin: List[Entry] = []
+  entries = flatten_items(x, sigs, layers, layer_def, None).fold(begin, |acc, f| {
+    members.get(f.origin) match {
+      None -> acc
+      Some(m) -> {
+        from_layer = res_def(m.res).map(|d| is_layer(x, d)).or(False)
+        # A handler of several effects counts as providing each of them (E4102).
+        f.tags.fold(acc, |es, eff| {
+          e = flat_entry(f, eff, m.span, f.origin, from_layer)
+          es.reverse().find(|other| other.eff == eff) match {
+            None -> [e, ..es]
+            Some(first) -> {
+              if !(from_layer && first.from_layer && first.origin == f.origin) {
+                report(duplicate_effect(x, layer_def, eff, first, e))
+              }
+              es
+            }
           }
         })
-        (entries, dup_diags) = layer_entries(program, sigs, lay, li)
-        deps = entries.map(|e| entry_handler(e).and_then(|h| handler_uses.get(h)).or(EMPTY_ROW))
-        cycle_diag = find_cycle(entries, deps).and_then(|cycle| {
-          cycle.head().and_then(|i| entries.get(i)).and_then(|first| {
-            same_layer = first.from_layer
-              && cycle.all(|i| entries.get(i).map(|e| e.origin == first.origin).or(False))
-            if same_layer {
-              None
-            } else {
-              Some(err_at(Some(first.span), "E0411", "the handlers depend on each other"))
-            }
-          })
-        }).map(|d| [d]).or([])
-        (ds.append(cycle_diags).append(members).append(dup_diags).append(cycle_diag), now_reported)
       }
-      _ -> (ds, reported)
     }
-  })
-  diags
-}
-
-## The providers of a layer, one per effect of each handler, and E0421 for an effect provided
-## twice (a duplicate only inside a nested layer is reported at that layer).
-fn layer_entries(
-  program: Program,
-  sigs: Signatures,
-  lay: Int,
-  li: Hir.LayerItem,
-) -> (List[Entry], List[TyDiag]) {
-  flatten_with_origins(program, lay, li).fold(([], []), |(entries, ds), (h, origin)| {
-    own = effects_of_handler(sigs, h)
-    member = li.members.get(origin)
-    span = member.map(|m| m.span).or(Span(0, 0, 0))
-    from_layer = member.map(|m| {
-      m.res match {
-        ResDef(d) -> program.items.get(d) match {
-          Some(ILayer(_)) -> True
-          _               -> False
-        }
-        _ -> False
+  }).reverse()
+  deps = entries.map(
+    |e| e.source match {
+      FromHandler(h) -> uses.get(h).map(|r| instantiate_row(r, e.ty_args, e.cap_rows)).or(EMPTY_ROW)
+      FromEffect(t)  -> Row([RTag(t)])
+      FromMember(..) -> e.needs.map(|n| n.uses).or(EMPTY_ROW)
+    },
+  )
+  found = init_order(entries, deps, None)
+  # A cycle only inside a nested layer is reported at that layer.
+  if !found.cycle.is_empty() && !same_inner_layer(entries, found.cycle) {
+    report(cycle_diagnostic(x, entries, found.cycle))
+  }
+  entries.zip(deps).fold(LayerInfo(EMPTY_ROW, EMPTY_ROW), |info, (e, d)| {
+    # Dependencies on the item's own effect are met from outside.
+    unmet = d.elems.filter(
+      |r| r match {
+        RTag(t) -> e.own.any(|o| meets(t, o)) || !entries.any(|p| meets(t, p.eff))
+        _       -> True
+      },
+    ).fold(info.uses, insert)
+    e.source match {
+      FromHandler(h) -> {
+        own = fails.get(h).map(|r| instantiate_row(r, e.ty_args, e.cap_rows)).or(EMPTY_ROW)
+        # The capabilities it captures come from the layer's arguments, so no item provides them.
+        LayerInfo(
+          union(info.fails, own),
+          union(unmet, init_caps(init_param_types(sigs, h, e.ty_args, e.cap_rows))),
+        )
       }
-    }).or(False)
-    own.fold((entries, ds), |(es, d2), t| {
-      es.find(|e: Entry| e.provided == t) match {
-        Some(first) -> {
-          nested = from_layer && first.from_layer && first.origin == origin
-          if nested {
-            (es, d2)
-          } else {
-            (es, d2.append([err_at(Some(span), "E0421", "two handlers provide the same effect")]))
-          }
-        }
-        None -> (es.append([Entry(SHandler(h), t, span, origin, from_layer, True, own)]), d2)
+      _ -> e.needs match {
+        Some(n) -> LayerInfo(union(info.fails, n.fails), union(unmet, n.arg_caps))
+        None    -> LayerInfo(info.fails, unmet)
       }
-    })
-  })
-}
-
-## The handlers of a layer in source order, with the index of the member each came from.
-fn flatten_with_origins(program: Program, lay: Int, li: Hir.LayerItem) -> List[(Int, Int)] {
-  li.members.enumerate().flat_map(|(i, m)| {
-    m.res match {
-      ResDef(d) -> program.items.get(d) match {
-        Some(IHandler(_)) -> [(d, i)]
-        Some(ILayer(_))   -> nested_handlers(program, d, [lay]).map(|h| (h, i))
-        _                 -> []
-      }
-      _ -> []
     }
   })
 }
 
-fn nested_handlers(program: Program, lay: Int, visiting: List[Int]) -> List[Int] {
-  if visiting.any(|v| v == lay) {
-    []
+## The capabilities that the init of a handler captures through parameters of the types `tys`.
+pub fn init_caps(tys: List[Ty]) -> Row {
+  tys.fold(EMPTY_ROW, |acc, ty| {
+    (caps, in_fn_params) = caps_in(ty)
+    in_fn_params.elems.filter(|e| !is_quantified(e)).fold(union(acc, caps), insert)
+  })
+}
+
+fn duplicate_effect(x: Facts, layer_def: Int, eff: Tag, first: Entry, second: Entry) -> TyDiag {
+  layer_name = name_of(x, layer_def)
+  first_name = entry_name(x, first)
+  second_name = entry_name(x, second)
+  (def, what) = second.source match {
+    FromMember(member:, ..) -> (member, "handler member")
+    FromHandler(h)          -> (h, "handler")
+    FromEffect(t)           -> (t.def, "handler")
+  }
+  if first_name == second_name {
+    problem(
+      Some(second.span),
+      "E4102",
+      "#{what} `#{first_name}` appears more than once in layer `#{layer_name}`",
+    )
   } else {
-    program.items.get(lay) match {
-      Some(ILayer(item)) -> item.members.flat_map(|m| {
-        m.res match {
-          ResDef(d) -> program.items.get(d) match {
-            Some(IHandler(_)) -> [d]
-            Some(ILayer(_))   -> nested_handlers(program, d, visiting.append([lay]))
-            _                 -> []
-          }
-          _ -> []
-        }
-      })
-      _ -> []
-    }
+    with_help(
+      problem(
+        Some(second.span),
+        "E4102",
+        "effect `#{show_tag(x, [], eff)}` is provided by both `#{first_name}` and `#{second_name}` in layer `#{layer_name}`",
+      ),
+      "keep one of them, or override it with `with #{item_as_opened(x, layer_def, layer_name)}, #{item_as_opened(x, def, second_name)} { ... }`",
+    )
   }
 }
 
-## A cycle in the layer inclusion relation leading from `lay` back to itself.
-fn layer_cycle(program: Program, lay: Int) -> Option[List[Int]] {
-  layer_path(program, lay, lay, [lay])
+## requires(H) or the init E of a handler, instantiated with the type arguments and capability sets of
+## an item.
+pub fn instantiate_row(row: Row, ty_args: List[Ty], cap_rows: List[Row]) -> Row {
+  if ty_args.is_empty() && cap_rows.is_empty() {
+    row
+  } else {
+    substitute_row(row, ty_args, cap_rows)
+  }
 }
 
-fn layer_path(program: Program, target: Int, at: Int, path: List[Int]) -> Option[List[Int]] {
-  members = program.items.get(at) match {
-    Some(ILayer(item)) -> item.members
-    _                  -> []
-  }
-  members.fold(None, |found, m| {
-    found match {
-      Some(_) -> found
-      None -> m.res match {
-        ResDef(d) if is_layer_def(program, d) -> if d == target {
-          Some(path)
-        } else if path.any(|p| p == d) {
-          None
-        } else {
-          layer_path(program, target, d, path.append([d]))
-        }
-        _ -> None
+## The types of the parameters of the init of a handler at an item with the type arguments `ty_args`,
+## whose arguments give their capability sets `cap_rows`.
+pub fn init_param_types(
+  sigs: Signatures,
+  handler_def: Int,
+  ty_args: List[Ty],
+  cap_rows: List[Row],
+) -> List[Ty] {
+  tys = sigs.init_params.get(handler_def).map(|p| p.tys).or([])
+  tys.map(|ty| substitute(ty, ty_args, cap_rows))
+}
+
+## A cycle in the layer inclusion relation leading from `layer` back to itself.
+fn layer_cycle(x: Facts, layer_def: Int) -> Option[List[Int]] {
+  cycle_from(x, layer_def, layer_def, [layer_def])
+}
+
+## `path` is innermost first.
+fn cycle_from(x: Facts, target: Int, at: Int, path: List[Int]) -> Option[List[Int]] {
+  begin: Option[List[Int]] = None
+  layer_members(x, at).fold(begin, |found, m| {
+    if found.is_some() {
+      found
+    } else {
+      res_def(m.res) match {
+        Some(d) where d == target -> Some(path.reverse())
+        Some(d) where is_layer(x, d) && !path.any(|p| p == d) -> cycle_from(
+          x,
+          target,
+          d,
+          [d, ..path],
+        )
+        _                         -> None
       }
     }
   })
-}
-
-fn is_layer_def(program: Program, d: Int) -> Bool {
-  program.items.get(d) match {
-    Some(ILayer(_)) -> True
-    _               -> False
-  }
 }

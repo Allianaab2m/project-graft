@@ -1,5 +1,5 @@
 import Doc.{append, concat, group, hardline, line, line_, nest, render, text}
-import Format.{Formatted, Done, SyntaxErrors, Internal, format, format_with_width}
+import Format.{Formatted, Done, SyntaxErrors, format, format_with_width}
 
 ## The example of `pretty`'s documentation for `line_`.
 @test
@@ -49,15 +49,13 @@ fn a_file_with_syntax_errors_is_not_formatted() {
   assert format("fn f( {") == SyntaxErrors
 }
 
-## The reference formatter at v0.28.2 breaks this `||` chain without parentheses, and the line
-## starting with `||` reads as an anonymous function, so the output does not parse. Graft prints
-## the same and refuses it the same way (FRICTION.md T3).
+## A line that starts with `||` starts an anonymous function, so a chain that does not fit is
+## broken in parentheses.
 @test
-fn an_output_that_does_not_parse_is_an_internal_error() {
-  long = String.concat(List.map(List.range(0, 84), |_| "a"))
+fn a_broken_or_chain_is_put_in_parentheses() {
+  long = String.concat(List.range(0, 84).map(|_| "a"))
   src = "fn f(x: Bool) -> Int {\n  if x || #{long} || x {\n    1\n  } else {\n    2\n  }\n}\n"
-  assert format(src) match {
-    Internal(_) -> True
-    _           -> False
-  }
+  broken = "(\n    x || #{long} || x\n  )"
+  assert format(src)
+    == Done("fn f(x: Bool) -> Int {\n  if #{broken} {\n    1\n  } else {\n    2\n  }\n}\n")
 }

@@ -1,0 +1,1126 @@
+## Files, in the first directory that the host opens for the program (`--dir`).
+##
+## A path is relative to that directory: an absolute one, or one that leaves it, is refused by the host. Each
+## operation waits for the host in place: other code of the program does not go on meanwhile.
+##
+## An operation gives an outcome: the name of the error, or `""`, the text that was read and the names that were
+## listed. The host has no message for an error, so that of an outcome is `""`.
+import Entry
+import Entry.{Entry, Word}
+import Host.{MOST}
+import Layout
+import Layout.{BLOCK_SIZE, BYTES, LENGTH}
+
+## The slots of an outcome. The text and the names are 0 where there are none.
+const ERROR = 8
+
+const TEXT = 16
+
+const NAMES = 24
+
+## What is done with a path, on which the error for a code of the host depends.
+const READ = 0
+
+const WRITE = 1
+
+const LIST = 2
+
+const CREATE = 3
+
+const REMOVE = 4
+
+## `error-code` of the host.
+const ACCESS = 0
+
+const EXIST = 6
+
+const INVALID = 11
+
+const IS_DIRECTORY = 13
+
+const NO_ENTRY = 19
+
+const NOT_DIRECTORY = 23
+
+const NOT_EMPTY = 24
+
+const NOT_PERMITTED = 30
+
+## The last cases of `error-code` and of `descriptor-type`, which can have a text.
+const OTHER_ERROR = 36
+
+const OTHER_TYPE = 7
+
+## `descriptor-type` of a directory.
+const DIRECTORY = 2
+
+## `open-flags`: `create`, and with it `truncate`, or `directory`.
+const TO_APPEND = 1
+
+const TO_REPLACE = 9
+
+const TO_LIST = 2
+
+## The size of a `directory-entry`: its type, then the address and the length of its name.
+const ENTRY_SIZE = 24
+
+const ENTRY_NAME = 16
+
+## The entries that are read at once.
+const ENTRIES = 16
+
+## The bytes for a file at first. With them a String has a block of 4096.
+const FIRST = 4079
+
+pub fn entries() -> List[Entry] {
+  List.flatten(
+    [
+      interfaces(),
+      functions(),
+      [
+        # The descriptor of the directory, or 0 before the first use.
+        Entry.code("fs_directory", [], "(global $fs_directory (mut i32) (i32.const 0))"),
+        # The name of the error of the operation, which is static data, or 0.
+        Entry.code("fs_error", [], "(global $fs_error (mut i32) (i32.const 0))"),
+        # Where the host stores a result. The largest is that of `stat-at`, of 112 bytes.
+        Entry.data("fs_result", List.range(0, 28).map(|_| Word(0))),
+        Entry.string("fs_not_found", "FileNotFound"),
+        Entry.string("fs_denied", "FileAccessDenied"),
+        Entry.string("fs_is_directory_error", "IsADirectory"),
+        Entry.string("fs_not_directory", "NotADirectory"),
+        Entry.string("fs_not_empty", "DirectoryNotEmpty"),
+        Entry.string("fs_invalid_text", "InvalidText"),
+        Entry.string("fs_failure", "FileSystemFailure"),
+        root(),
+        preopen(),
+        fail_with(),
+        drop_other(),
+        open(),
+        type_of(),
+        ended(),
+        read_all(),
+        is_utf8(),
+        write(),
+        make(),
+        push(),
+        name(),
+        swap(),
+        sift(),
+        sort(),
+        read_names(),
+        read_text(),
+        write_as("fs_write_text", TO_REPLACE),
+        write_as("fs_append_text", TO_APPEND),
+        exists(),
+        is_directory(),
+        list_directory(),
+        create_directory(),
+        remove(),
+        Entry.descriptor("fs_outcome_desc", 0, 3, [0, 1, 2]),
+        outcome(),
+        outcome_error(),
+        outcome_message(),
+        outcome_text(),
+        outcome_name_count(),
+        outcome_name_at(),
+        release_outcome(),
+      ],
+    ],
+  )
+}
+
+fn interfaces() -> List[Entry] {
+  [
+    # `instant` is that of the system clock, which need not be imported for it.
+    Entry.outer(
+      "wasi.files",
+      [],
+      """
+      (import "wasi:filesystem/types@0.3.0" (instance $wasi.files
+        (export "descriptor" (type $descriptor (sub resource)))
+        (type $c (variant
+          (case "access") (case "already") (case "bad-descriptor") (case "busy")
+          (case "deadlock") (case "quota") (case "exist") (case "file-too-large")
+          (case "illegal-byte-sequence") (case "in-progress") (case "interrupted")
+          (case "invalid") (case "io") (case "is-directory") (case "loop")
+          (case "too-many-links") (case "message-size") (case "name-too-long")
+          (case "no-device") (case "no-entry") (case "no-lock")
+          (case "insufficient-memory") (case "insufficient-space") (case "not-directory")
+          (case "not-empty") (case "not-recoverable") (case "unsupported") (case "no-tty")
+          (case "no-such-device") (case "overflow") (case "not-permitted") (case "pipe")
+          (case "read-only") (case "invalid-seek") (case "text-file-busy")
+          (case "cross-device") (case "other" (option string))))
+        (export "error-code" (type $error (eq $c)))
+        (type $t (variant
+          (case "block-device") (case "character-device") (case "directory") (case "fifo")
+          (case "symbolic-link") (case "regular-file") (case "socket")
+          (case "other" (option string))))
+        (export "descriptor-type" (type $type (eq $t)))
+        (type $pf (flags "symlink-follow"))
+        (export "path-flags" (type $path-flags (eq $pf)))
+        (type $of (flags "create" "directory" "exclusive" "truncate"))
+        (export "open-flags" (type $open-flags (eq $of)))
+        (type $df (flags "read" "write" "file-integrity-sync" "data-integrity-sync"
+          "requested-write-sync" "mutate-directory"))
+        (export "descriptor-flags" (type $descriptor-flags (eq $df)))
+        (type $i (record (field "seconds" s64) (field "nanoseconds" u32)))
+        (export "instant" (type $instant (eq $i)))
+        (type $s (record
+          (field "type" $type)
+          (field "link-count" u64)
+          (field "size" u64)
+          (field "data-access-timestamp" (option $instant))
+          (field "data-modification-timestamp" (option $instant))
+          (field "status-change-timestamp" (option $instant))))
+        (export "descriptor-stat" (type $stat (eq $s)))
+        (type $e (record (field "type" $type) (field "name" string)))
+        (export "directory-entry" (type $entry (eq $e)))
+        (export "[method]descriptor.read-via-stream" (func
+          (param "self" (borrow $descriptor)) (param "offset" u64)
+          (result (tuple (stream u8) (future (result (error $error)))))))
+        (export "[method]descriptor.write-via-stream" (func
+          (param "self" (borrow $descriptor)) (param "data" (stream u8)) (param "offset" u64)
+          (result (future (result (error $error))))))
+        (export "[method]descriptor.append-via-stream" (func
+          (param "self" (borrow $descriptor)) (param "data" (stream u8))
+          (result (future (result (error $error))))))
+        (export "[method]descriptor.read-directory" (func
+          (param "self" (borrow $descriptor))
+          (result (tuple (stream $entry) (future (result (error $error)))))))
+        (export "[method]descriptor.create-directory-at" (func async
+          (param "self" (borrow $descriptor)) (param "path" string)
+          (result (result (error $error)))))
+        (export "[method]descriptor.stat-at" (func async
+          (param "self" (borrow $descriptor)) (param "path-flags" $path-flags)
+          (param "path" string)
+          (result (result $stat (error $error)))))
+        (export "[method]descriptor.open-at" (func async
+          (param "self" (borrow $descriptor)) (param "path-flags" $path-flags)
+          (param "path" string) (param "open-flags" $open-flags)
+          (param "flags" $descriptor-flags)
+          (result (result (own $descriptor) (error $error)))))
+        (export "[method]descriptor.remove-directory-at" (func async
+          (param "self" (borrow $descriptor)) (param "path" string)
+          (result (result (error $error)))))
+        (export "[method]descriptor.unlink-file-at" (func async
+          (param "self" (borrow $descriptor)) (param "path" string)
+          (result (result (error $error)))))))
+      """,
+    ),
+    Entry.outer(
+      "wasi.descriptor",
+      ["wasi.files"],
+      "(alias export $wasi.files \"descriptor\" (type $wasi.descriptor))",
+    ),
+    Entry.outer(
+      "wasi.preopens",
+      ["wasi.descriptor"],
+      """
+      (import "wasi:filesystem/preopens@0.3.0" (instance $wasi.preopens
+        (alias outer 1 $wasi.descriptor (type $d))
+        (export "descriptor" (type $descriptor (eq $d)))
+        (export "get-directories"
+          (func (result (list (tuple (own $descriptor) string)))))))
+      """,
+    ),
+    Entry.outer(
+      "wasi.file_ended",
+      ["wasi.files"],
+      """
+      (alias export $wasi.files "error-code" (type $file_error))
+      (type $wasi.file_ended (future (result (error $file_error))))
+      """,
+    ),
+    Entry.outer(
+      "wasi.entries",
+      ["wasi.files"],
+      """
+      (alias export $wasi.files "directory-entry" (type $directory_entry))
+      (type $wasi.entries (stream $directory_entry))
+      """,
+    ),
+  ]
+}
+
+## The path of each is its address and its length, and the last parameter is where the result goes if the function
+## has none in WAT. The host is waited for in the call.
+fn functions() -> List[Entry] {
+  method = |name: String, function: String, signature: String| {
+    Entry.host(
+      "host.#{name}",
+      ["wasi.files", "wasi.realloc"],
+      signature,
+      """
+      (canon lower (func $wasi.files "[method]descriptor.#{function}")
+        (memory $memory) (realloc $wasi.realloc))
+      """,
+    )
+  }
+  [
+    Entry.host(
+      "host.directories",
+      ["wasi.preopens", "wasi.realloc"],
+      "(param i32)",
+      """
+      (canon lower (func $wasi.preopens "get-directories")
+        (memory $memory) (realloc $wasi.realloc))
+      """,
+    ),
+    Entry.host(
+      "host.descriptor_drop",
+      ["wasi.descriptor"],
+      "(param i32)",
+      "(canon resource.drop $wasi.descriptor)",
+    ),
+    # `open_at(directory, path_flags, path, open_flags, flags, to)`
+    method("open_at", "open-at", "(param i32 i32 i32 i32 i32 i32 i32)"),
+    # `stat_at(directory, path_flags, path, to)`
+    method("stat_at", "stat-at", "(param i32 i32 i32 i32 i32)"),
+    method("create_directory_at", "create-directory-at", "(param i32 i32 i32 i32)"),
+    method("remove_directory_at", "remove-directory-at", "(param i32 i32 i32 i32)"),
+    method("unlink_file_at", "unlink-file-at", "(param i32 i32 i32 i32)"),
+    # `read_file(file, offset, to)`: a stream of bytes and a future.
+    method("read_file", "read-via-stream", "(param i32 i64 i32)"),
+    # `write_file(file, stream, offset) -> future`
+    method("write_file", "write-via-stream", "(param i32 i32 i64) (result i32)"),
+    method("append_file", "append-via-stream", "(param i32 i32) (result i32)"),
+    # `read_directory(directory, to)`: a stream of entries and a future.
+    method("read_directory", "read-directory", "(param i32 i32)"),
+    Entry.host(
+      "host.file_ended_read",
+      ["wasi.file_ended", "wasi.realloc"],
+      "(param i32 i32) (result i32)",
+      "(canon future.read $wasi.file_ended async (memory $memory) (realloc $wasi.realloc))",
+    ),
+    Entry.host(
+      "host.file_ended_drop",
+      ["wasi.file_ended"],
+      "(param i32)",
+      "(canon future.drop-readable $wasi.file_ended)",
+    ),
+    Entry.host(
+      "host.entries_read",
+      ["wasi.entries", "wasi.realloc"],
+      "(param i32 i32 i32) (result i32)",
+      "(canon stream.read $wasi.entries async (memory $memory) (realloc $wasi.realloc))",
+    ),
+    Entry.host(
+      "host.entries_end",
+      ["wasi.entries"],
+      "(param i32)",
+      "(canon stream.drop-readable $wasi.entries)",
+    ),
+  ]
+}
+
+## `fs_root() -> descriptor`: of the directory of the program. Every operation starts with it: it also
+## clears `$fs_error`, and sets it if the program has no directory.
+fn root() -> Entry {
+  Entry.code(
+    "fs_root",
+    ["fs_directory", "fs_error", "fs_failure", "fs_preopen"],
+    """
+    (func $fs_root (result i32)
+      (global.set $fs_error (i32.const 0))
+      (if (i32.eqz (global.get $fs_directory)) (then
+        (call $fs_preopen)
+        (if (i32.eqz (global.get $fs_directory))
+          (then (global.set $fs_error (global.get $fs_failure))))))
+      (global.get $fs_directory))
+    """,
+  )
+}
+
+## `fs_preopen()`: sets `$fs_directory` to the first directory that the host has opened, and gives up the others
+## and the names, of which the host makes a list: a descriptor, and the address and the length of the name.
+fn preopen() -> Entry {
+  Entry.code(
+    "fs_preopen",
+    ["fs_directory", "host_result", "drop", "host.directories", "host.descriptor_drop"],
+    """
+    (func $fs_preopen
+      (local $list i32) (local $at i32) (local $count i32)
+      (call $host.directories (global.get $host_result))
+      (local.set $list (i32.load (global.get $host_result)))
+      (if (i32.eqz (local.tee $count (i32.load offset=4 (global.get $host_result))))
+        (then (return)))
+      (local.set $at (local.get $list))
+      (loop $more
+        (if (global.get $fs_directory)
+          (then (call $host.descriptor_drop (i32.load (local.get $at))))
+          (else (global.set $fs_directory (i32.load (local.get $at)))))
+        (if (i32.load offset=8 (local.get $at)) (then
+          (call $drop (i32.sub (i32.load offset=4 (local.get $at)) (i32.const #{BYTES})))))
+        (local.set $at (i32.add (local.get $at) (i32.const 12)))
+        (br_if $more (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
+      (call $drop (i32.sub (local.get $list) (i32.const #{BYTES}))))
+    """,
+  )
+}
+
+## `fs_fail(at, operation)`: sets `$fs_error` for the `error-code` that the host has put at `at`.
+fn fail_with() -> Entry {
+  Entry.code(
+    "fs_fail",
+    [
+      "fs_drop_other",
+      "fs_error",
+      "fs_denied",
+      "fs_not_directory",
+      "fs_not_empty",
+      "fs_is_directory_error",
+      "fs_not_found",
+      "fs_failure",
+    ],
+    """
+    (func $fs_fail (param $at i32) (param $operation i32)
+      (local $code i32) (local $error i32)
+      (local.set $code (i32.load8_u (local.get $at)))
+      (call $fs_drop_other (local.get $at) (i32.const #{OTHER_ERROR}))
+      (local.set $error (global.get $fs_failure))
+      (if (i32.or (i32.eq (local.get $code) (i32.const #{ACCESS}))
+            (i32.eq (local.get $code) (i32.const #{NOT_PERMITTED})))
+        (then (local.set $error (global.get $fs_denied))))
+      (if (i32.eq (local.get $code) (i32.const #{EXIST})) (then
+        (if (i32.eq (local.get $operation) (i32.const #{CREATE}))
+          (then (local.set $error (global.get $fs_not_directory))))
+        (if (i32.eq (local.get $operation) (i32.const #{REMOVE}))
+          (then (local.set $error (global.get $fs_not_empty))))))
+      (if (i32.eq (local.get $code) (i32.const #{IS_DIRECTORY}))
+        (then (local.set $error (global.get $fs_is_directory_error))))
+      (if (i32.eq (local.get $code) (i32.const #{NO_ENTRY}))
+        (then (local.set $error (global.get $fs_not_found))))
+      ;; A file in the middle of a path: nothing is at the path for who reads or writes there.
+      (if (i32.eq (local.get $code) (i32.const #{NOT_DIRECTORY})) (then
+        (local.set $error (select (global.get $fs_not_directory) (global.get $fs_not_found)
+          (i32.or (i32.eq (local.get $operation) (i32.const #{LIST}))
+            (i32.eq (local.get $operation) (i32.const #{CREATE})))))))
+      (if (i32.eq (local.get $code) (i32.const #{NOT_EMPTY}))
+        (then (local.set $error (global.get $fs_not_empty))))
+      (global.set $fs_error (local.get $error)))
+    """,
+  )
+}
+
+## `fs_drop_other(at, other)`: frees the text of the variant at `at`, which it has if its case is `other`.
+fn drop_other() -> Entry {
+  Entry.code(
+    "fs_drop_other",
+    ["drop"],
+    """
+    (func $fs_drop_other (param $at i32) (param $other i32)
+      (if (i32.eq (i32.load8_u (local.get $at)) (local.get $other)) (then
+        (if (i32.load8_u offset=4 (local.get $at)) (then
+          (if (i32.load offset=12 (local.get $at)) (then
+            (call $drop
+              (i32.sub (i32.load offset=8 (local.get $at)) (i32.const #{BYTES}))))))))))
+    """,
+  )
+}
+
+## `fs_open(path, open_flags, flags, operation) -> descriptor`: 0 if it fails.
+fn open() -> Entry {
+  Entry.code(
+    "fs_open",
+    [
+      "fs_root",
+      "fs_error",
+      "fs_fail",
+      "fs_result",
+      "fs_type",
+      "fs_is_directory_error",
+      "fs_failure",
+      "host.open_at",
+    ],
+    """
+    (func $fs_open (param $path i32) (param $open_flags i32) (param $flags i32)
+      (param $operation i32) (result i32)
+      (local $root i32)
+      (local.set $root (call $fs_root))
+      (if (global.get $fs_error) (then (return (i32.const 0))))
+      (call $host.open_at (local.get $root) (i32.const 1)
+        (i32.add (local.get $path) (i32.const #{BYTES}))
+        (i32.load offset=#{LENGTH} (local.get $path))
+        (local.get $open_flags) (local.get $flags) (global.get $fs_result))
+      (if (i32.eqz (i32.load8_u (global.get $fs_result)))
+        (then (return (i32.load offset=4 (global.get $fs_result)))))
+      ;; What Windows says when a directory is opened to be written.
+      (if (i32.and (i32.eq (local.get $operation) (i32.const #{WRITE}))
+            (i32.eq (i32.load8_u offset=4 (global.get $fs_result)) (i32.const #{INVALID})))
+        (then
+          (global.set $fs_error (select
+            (global.get $fs_is_directory_error) (global.get $fs_failure)
+            (i32.eq (call $fs_type (local.get $path) (i32.const 1))
+              (i32.const #{DIRECTORY})))))
+        (else
+          (call $fs_fail
+            (i32.add (global.get $fs_result) (i32.const 4)) (local.get $operation))))
+      (i32.const 0))
+    """,
+  )
+}
+
+## `fs_type(path, path_flags) -> type`: the `descriptor-type` of what is at the path, or -1 if it fails. With
+## the flag 1 a symbolic link is followed.
+fn type_of() -> Entry {
+  Entry.code(
+    "fs_type",
+    ["fs_root", "fs_error", "fs_fail", "fs_result", "fs_drop_other", "host.stat_at"],
+    """
+    (func $fs_type (param $path i32) (param $path_flags i32) (result i32)
+      (local $root i32)
+      (local.set $root (call $fs_root))
+      (if (global.get $fs_error) (then (return (i32.const -1))))
+      (call $host.stat_at (local.get $root) (local.get $path_flags)
+        (i32.add (local.get $path) (i32.const #{BYTES}))
+        (i32.load offset=#{LENGTH} (local.get $path)) (global.get $fs_result))
+      (if (i32.load8_u (global.get $fs_result)) (then
+        (call $fs_fail (i32.add (global.get $fs_result) (i32.const 8)) (i32.const #{READ}))
+        (return (i32.const -1))))
+      (call $fs_drop_other
+        (i32.add (global.get $fs_result) (i32.const 8)) (i32.const #{OTHER_TYPE}))
+      (i32.load8_u offset=8 (global.get $fs_result)))
+    """,
+  )
+}
+
+## `fs_ended(future, operation)`: waits for how a stream of the file ended, and sets `$fs_error` if it failed.
+fn ended() -> Entry {
+  Entry.code(
+    "fs_ended",
+    [
+      "wait",
+      "fs_result",
+      "fs_error",
+      "fs_failure",
+      "fs_fail",
+      "host.file_ended_read",
+      "host.file_ended_drop",
+    ],
+    """
+    (func $fs_ended (param $future i32) (param $operation i32)
+      (if (i32.and (i32.const 15) (call $wait (local.get $future)
+            (call $host.file_ended_read (local.get $future) (global.get $fs_result))))
+        ;; There is no result.
+        (then (global.set $fs_error (global.get $fs_failure)))
+        (else
+          (if (i32.load8_u (global.get $fs_result)) (then
+            (call $fs_fail (i32.add (global.get $fs_result) (i32.const 4))
+              (local.get $operation))))))
+      (call $host.file_ended_drop (local.get $future)))
+    """,
+  )
+}
+
+## `fs_read_all(file) -> string`: the text of the file, or 0 if it fails.
+fn read_all() -> Entry {
+  Entry.code(
+    "fs_read_all",
+    [
+      "fs_result",
+      "fs_ended",
+      "fs_error",
+      "fs_invalid_text",
+      "is_utf8",
+      "new_string",
+      "fit",
+      "block_size",
+      "drop",
+      "wait",
+      "host.read_file",
+      "host.stream_read",
+      "host.stream_end",
+    ],
+    """
+    (func $fs_read_all (param $file i32) (result i32)
+      (local $stream i32) (local $future i32) (local $text i32) (local $room i32)
+      (local $length i32) (local $status i32) (local $new i32)
+      (call $host.read_file (local.get $file) (i64.const 0) (global.get $fs_result))
+      (local.set $stream (i32.load (global.get $fs_result)))
+      (local.set $future (i32.load offset=4 (global.get $fs_result)))
+      (local.set $room (i32.const #{FIRST}))
+      (local.set $text (call $new_string (local.get $room)))
+      (loop $more
+        (if (i32.eq (local.get $length) (local.get $room)) (then
+          (local.set $room
+            (call $fit (i64.shl (i64.extend_i32_u (local.get $room)) (i64.const 1))))
+          (local.set $new (call $new_string (local.get $room)))
+          (memory.copy (i32.add (local.get $new) (i32.const #{BYTES}))
+            (i32.add (local.get $text) (i32.const #{BYTES})) (local.get $length))
+          (call $drop (local.get $text))
+          (local.set $text (local.get $new))))
+        (local.set $status (i32.sub (local.get $room) (local.get $length)))
+        (local.set $status (call $wait (local.get $stream)
+          (call $host.stream_read (local.get $stream)
+            (i32.add (i32.add (local.get $text) (i32.const #{BYTES})) (local.get $length))
+            (select (local.get $status) (i32.const #{MOST})
+              (i32.lt_u (local.get $status) (i32.const #{MOST}))))))
+        (local.set $length
+          (i32.add (local.get $length) (i32.shr_u (local.get $status) (i32.const 4))))
+        (br_if $more (i32.eqz (i32.and (local.get $status) (i32.const 15)))))
+      (call $host.stream_end (local.get $stream))
+      (call $fs_ended (local.get $future) (i32.const #{READ}))
+      (if (i32.eqz (global.get $fs_error)) (then
+        (if (i32.eqz (call $is_utf8
+              (i32.add (local.get $text) (i32.const #{BYTES})) (local.get $length)))
+          (then (global.set $fs_error (global.get $fs_invalid_text))))))
+      (if (global.get $fs_error) (then
+        (call $drop (local.get $text))
+        (return (i32.const 0))))
+      (i32.store offset=#{LENGTH} (local.get $text) (local.get $length))
+      (if (i32.eq (i32.load offset=#{BLOCK_SIZE} (local.get $text))
+            (call $block_size (i32.add (local.get $length) (i32.const #{BYTES + 1}))))
+        (then (return (local.get $text))))
+      ;; The block is larger than the text needs.
+      (local.set $new (call $new_string (local.get $length)))
+      (memory.copy (i32.add (local.get $new) (i32.const #{BYTES}))
+        (i32.add (local.get $text) (i32.const #{BYTES})) (local.get $length))
+      (call $drop (local.get $text))
+      (local.get $new))
+    """,
+  )
+}
+
+## `is_utf8(from, length) -> bool`: whether the bytes are UTF-8, without surrogates and without a longer form
+## than a code point needs.
+fn is_utf8() -> Entry {
+  Entry.code(
+    "is_utf8",
+    [],
+    """
+    (func $is_utf8 (param $at i32) (param $length i32) (result i32)
+      (local $end i32) (local $byte i32) (local $more i32) (local $low i32) (local $high i32)
+      (local.set $end (i32.add (local.get $at) (local.get $length)))
+      (loop $next
+        ;; 8 bytes of ASCII at once.
+        (if (i32.ge_u (i32.sub (local.get $end) (local.get $at)) (i32.const 8)) (then
+          (if (i64.eqz (i64.and (i64.load align=1 (local.get $at))
+                (i64.const 0x8080808080808080)))
+            (then
+              (local.set $at (i32.add (local.get $at) (i32.const 8)))
+              (br $next)))))
+        (if (i32.eq (local.get $at) (local.get $end)) (then (return (i32.const 1))))
+        (local.set $byte (i32.load8_u (local.get $at)))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br_if $next (i32.lt_u (local.get $byte) (i32.const 0x80)))
+        (if (i32.or (i32.lt_u (local.get $byte) (i32.const 0xC2))
+              (i32.gt_u (local.get $byte) (i32.const 0xF4)))
+          (then (return (i32.const 0))))
+        ;; How many bytes come after it, and what the first of them can be.
+        (local.set $more (i32.add (i32.const 1) (i32.add
+          (i32.ge_u (local.get $byte) (i32.const 0xE0))
+          (i32.ge_u (local.get $byte) (i32.const 0xF0)))))
+        (if (i32.lt_u (i32.sub (local.get $end) (local.get $at)) (local.get $more))
+          (then (return (i32.const 0))))
+        (local.set $low (i32.const 0x80))
+        (local.set $high (i32.const 0xBF))
+        (if (i32.eq (local.get $byte) (i32.const 0xE0))
+          (then (local.set $low (i32.const 0xA0))))
+        (if (i32.eq (local.get $byte) (i32.const 0xED))
+          (then (local.set $high (i32.const 0x9F))))
+        (if (i32.eq (local.get $byte) (i32.const 0xF0))
+          (then (local.set $low (i32.const 0x90))))
+        (if (i32.eq (local.get $byte) (i32.const 0xF4))
+          (then (local.set $high (i32.const 0x8F))))
+        (loop $rest
+          (local.set $byte (i32.load8_u (local.get $at)))
+          (if (i32.or (i32.lt_u (local.get $byte) (local.get $low))
+                (i32.gt_u (local.get $byte) (local.get $high)))
+            (then (return (i32.const 0))))
+          (local.set $low (i32.const 0x80))
+          (local.set $high (i32.const 0xBF))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br_if $rest (local.tee $more (i32.sub (local.get $more) (i32.const 1)))))
+        (br $next))
+      (unreachable))
+    """,
+  )
+}
+
+## `fs_write(path, text, open_flags) -> outcome`: writes from the start of the file, or at its end if it
+## is opened for that.
+fn write() -> Entry {
+  Entry.code(
+    "fs_write",
+    [
+      "fs_open",
+      "fs_ended",
+      "fs_outcome",
+      "send",
+      "host.stream_new",
+      "host.stream_drop",
+      "host.write_file",
+      "host.append_file",
+      "host.descriptor_drop",
+    ],
+    """
+    (func $fs_write (param $path i32) (param $text i32) (param $open_flags i32) (result i32)
+      (local $file i32) (local $ends i64) (local $writer i32) (local $future i32)
+      (local.set $file (call $fs_open (local.get $path) (local.get $open_flags) (i32.const 2)
+        (i32.const #{WRITE})))
+      (if (local.get $file) (then
+        (local.set $ends (call $host.stream_new))
+        (local.set $writer (i32.wrap_i64 (i64.shr_u (local.get $ends) (i64.const 32))))
+        (local.set $future
+          (if (result i32) (i32.eq (local.get $open_flags) (i32.const #{TO_APPEND}))
+            (then (call $host.append_file
+              (local.get $file) (i32.wrap_i64 (local.get $ends))))
+            (else (call $host.write_file
+              (local.get $file) (i32.wrap_i64 (local.get $ends)) (i64.const 0)))))
+        ;; If the host stops reading, it says why in the future.
+        (drop (call $send (local.get $writer)
+          (i32.add (local.get $text) (i32.const #{BYTES}))
+          (i32.load offset=#{LENGTH} (local.get $text))))
+        (call $host.stream_drop (local.get $writer))
+        (call $fs_ended (local.get $future) (i32.const #{WRITE}))
+        (call $host.descriptor_drop (local.get $file))))
+      (call $fs_outcome (i32.const 0) (i32.const 0)))
+    """,
+  )
+}
+
+## `fs_make(root, from, length)`: makes the directory with the path at `from`, if nothing is there.
+fn make() -> Entry {
+  Entry.code(
+    "fs_make",
+    ["fs_result", "fs_fail", "host.create_directory_at"],
+    """
+    (func $fs_make (param $root i32) (param $from i32) (param $length i32)
+      (call $host.create_directory_at
+        (local.get $root) (local.get $from) (local.get $length) (global.get $fs_result))
+      (if (i32.load8_u (global.get $fs_result)) (then
+        (if (i32.ne (i32.load8_u offset=4 (global.get $fs_result)) (i32.const #{EXIST}))
+          (then (call $fs_fail
+            (i32.add (global.get $fs_result) (i32.const 4)) (i32.const #{CREATE})))))))
+    """,
+  )
+}
+
+## `fs_push(names, name) -> names`: the array, or a larger one in its place, with one more name. Takes both.
+fn push() -> Entry {
+  Entry.code(
+    "fs_push",
+    ["alloc_sized", "array_ref", "drop"],
+    """
+    (func $fs_push (param $names i32) (param $name i32) (result i32)
+      (local $count i32) (local $new i32)
+      (local.set $count (i32.load offset=#{LENGTH} (local.get $names)))
+      (if (i32.eq (local.get $count) (i32.shr_u
+            (i32.sub (i32.load offset=#{BLOCK_SIZE} (local.get $names)) (i32.const #{BYTES}))
+            (i32.const 3)))
+        (then
+          (local.set $new (call $alloc_sized
+            (i32.add (i32.const #{BYTES}) (i32.shl (local.get $count) (i32.const 4)))
+            (global.get $array_ref)))
+          (memory.copy (i32.add (local.get $new) (i32.const #{BYTES}))
+            (i32.add (local.get $names) (i32.const #{BYTES}))
+            (i32.shl (local.get $count) (i32.const 3)))
+          ;; The names are in the new array now.
+          (i32.store offset=#{LENGTH} (local.get $names) (i32.const 0))
+          (call $drop (local.get $names))
+          (local.set $names (local.get $new))))
+      (i32.store offset=#{BYTES}
+        (i32.add (local.get $names) (i32.shl (local.get $count) (i32.const 3)))
+        (local.get $name))
+      (i32.store offset=#{LENGTH} (local.get $names)
+        (i32.add (local.get $count) (i32.const 1)))
+      (local.get $names))
+    """,
+  )
+}
+
+## `fs_name(names, index) -> string`: does not count the reference.
+fn name() -> Entry {
+  Entry.code(
+    "fs_name",
+    [],
+    """
+    (func $fs_name (param $names i32) (param $index i32) (result i32)
+      (i32.load offset=#{BYTES}
+        (i32.add (local.get $names) (i32.shl (local.get $index) (i32.const 3)))))
+    """,
+  )
+}
+
+## `fs_swap(names, a, b)`: exchanges the names at two indices.
+fn swap() -> Entry {
+  Entry.code(
+    "fs_swap",
+    ["fs_name"],
+    """
+    (func $fs_swap (param $names i32) (param $a i32) (param $b i32)
+      (local $name i32)
+      (local.set $name (call $fs_name (local.get $names) (local.get $a)))
+      (i32.store offset=#{BYTES}
+        (i32.add (local.get $names) (i32.shl (local.get $a) (i32.const 3)))
+        (call $fs_name (local.get $names) (local.get $b)))
+      (i32.store offset=#{BYTES}
+        (i32.add (local.get $names) (i32.shl (local.get $b) (i32.const 3)))
+        (local.get $name)))
+    """,
+  )
+}
+
+## `fs_sift(names, root, end)`: moves the name at `root` down in the heap before `end`, in which no name is
+## after the one above it (the children of `i` are at `2i + 1` and `2i + 2`).
+fn sift() -> Entry {
+  Entry.code(
+    "fs_sift",
+    ["fs_name", "fs_swap", "str_cmp"],
+    """
+    (func $fs_sift (param $names i32) (param $root i32) (param $end i32)
+      (local $child i32) (local $right i32)
+      (loop $more
+        (local.set $child
+          (i32.add (i32.shl (local.get $root) (i32.const 1)) (i32.const 1)))
+        (if (i32.ge_u (local.get $child) (local.get $end)) (then (return)))
+        (local.set $right (i32.add (local.get $child) (i32.const 1)))
+        (if (i32.lt_u (local.get $right) (local.get $end)) (then
+          (if (i32.lt_s (i32.const 0) (call $str_cmp
+                (call $fs_name (local.get $names) (local.get $right))
+                (call $fs_name (local.get $names) (local.get $child))))
+            (then (local.set $child (local.get $right))))))
+        (if (i32.lt_s (i32.const 0) (call $str_cmp
+              (call $fs_name (local.get $names) (local.get $child))
+              (call $fs_name (local.get $names) (local.get $root))))
+          (then
+            (call $fs_swap (local.get $names) (local.get $root) (local.get $child))
+            (local.set $root (local.get $child))
+            (br $more)))))
+    """,
+  )
+}
+
+## `fs_sort(names)`: puts the names in the order of their bytes, by heapsort.
+fn sort() -> Entry {
+  Entry.code(
+    "fs_sort",
+    ["fs_sift", "fs_swap"],
+    """
+    (func $fs_sort (param $names i32)
+      (local $end i32) (local $root i32)
+      (local.set $end (i32.load offset=#{LENGTH} (local.get $names)))
+      (local.set $root (i32.shr_u (local.get $end) (i32.const 1)))
+      (block $made
+        (loop $more
+          (br_if $made (i32.eqz (local.get $root)))
+          (local.set $root (i32.sub (local.get $root) (i32.const 1)))
+          (call $fs_sift (local.get $names) (local.get $root) (local.get $end))
+          (br $more)))
+      (loop $more
+        (if (i32.gt_u (local.get $end) (i32.const 1)) (then
+          (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+          (call $fs_swap (local.get $names) (i32.const 0) (local.get $end))
+          (call $fs_sift (local.get $names) (i32.const 0) (local.get $end))
+          (br $more)))))
+    """,
+  )
+}
+
+## `fs_read_names(directory) -> names`: the names in the directory as the host gives them, in an array.
+fn read_names() -> Entry {
+  Entry.code(
+    "fs_read_names",
+    [
+      "alloc_sized",
+      "array_ref",
+      "new_string",
+      "drop",
+      "wait",
+      "fs_result",
+      "fs_drop_other",
+      "fs_push",
+      "fs_ended",
+      "host_string",
+      "host.read_directory",
+      "host.entries_read",
+      "host.entries_end",
+    ],
+    """
+    (func $fs_read_names (param $directory i32) (result i32)
+      (local $stream i32) (local $future i32) (local $names i32) (local $buffer i32)
+      (local $status i32) (local $count i32) (local $at i32)
+      (call $host.read_directory (local.get $directory) (global.get $fs_result))
+      (local.set $stream (i32.load (global.get $fs_result)))
+      (local.set $future (i32.load offset=4 (global.get $fs_result)))
+      (local.set $names
+        (call $alloc_sized (i32.const #{BYTES + 8 * 4}) (global.get $array_ref)))
+      (i32.store offset=#{LENGTH} (local.get $names) (i32.const 0))
+      (local.set $buffer (call $new_string (i32.const #{ENTRY_SIZE * ENTRIES})))
+      (loop $more
+        (local.set $at (i32.add (local.get $buffer) (i32.const #{BYTES})))
+        (local.set $status (call $wait (local.get $stream)
+          (call $host.entries_read
+            (local.get $stream) (local.get $at) (i32.const #{ENTRIES}))))
+        (local.set $count (i32.shr_u (local.get $status) (i32.const 4)))
+        (block $done
+          (loop $entries
+            (br_if $done (i32.eqz (local.get $count)))
+            (call $fs_drop_other (local.get $at) (i32.const #{OTHER_TYPE}))
+            (local.set $names (call $fs_push (local.get $names) (call $host_string
+              (i32.load offset=#{ENTRY_NAME} (local.get $at))
+              (i32.load offset=#{ENTRY_NAME + 4} (local.get $at)))))
+            (local.set $at (i32.add (local.get $at) (i32.const #{ENTRY_SIZE})))
+            (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+            (br $entries)))
+        (br_if $more (i32.eqz (i32.and (local.get $status) (i32.const 15)))))
+      (call $drop (local.get $buffer))
+      (call $host.entries_end (local.get $stream))
+      (call $fs_ended (local.get $future) (i32.const #{LIST}))
+      (local.get $names))
+    """,
+  )
+}
+
+## `fs_read_text(path) -> outcome`
+fn read_text() -> Entry {
+  Entry.code(
+    "fs_read_text",
+    ["fs_open", "fs_read_all", "fs_outcome", "host.descriptor_drop"],
+    """
+    (func $fs_read_text (param $path i32) (result i32)
+      (local $file i32) (local $text i32)
+      (local.set $file (call $fs_open (local.get $path) (i32.const 0) (i32.const 1)
+        (i32.const #{READ})))
+      (if (local.get $file) (then
+        (local.set $text (call $fs_read_all (local.get $file)))
+        (call $host.descriptor_drop (local.get $file))))
+      (call $fs_outcome (local.get $text) (i32.const 0)))
+    """,
+  )
+}
+
+## `fs_write_text(path, text) -> outcome` and `fs_append_text`: both make the file if there is none.
+fn write_as(name: String, open_flags: Int) -> Entry {
+  Entry.code(
+    name,
+    ["fs_write"],
+    """
+    (func $#{name} (param $path i32) (param $text i32) (result i32)
+      (call $fs_write (local.get $path) (local.get $text) (i32.const #{open_flags})))
+    """,
+  )
+}
+
+## `fs_exists(path) -> bool`: false also if the host does not let the program see it.
+fn exists() -> Entry {
+  Entry.code(
+    "fs_exists",
+    ["fs_type"],
+    """
+    (func $fs_exists (param $path i32) (result i32)
+      (i32.ne (call $fs_type (local.get $path) (i32.const 1)) (i32.const -1)))
+    """,
+  )
+}
+
+## `fs_is_directory(path) -> bool`
+fn is_directory() -> Entry {
+  Entry.code(
+    "fs_is_directory",
+    ["fs_type"],
+    """
+    (func $fs_is_directory (param $path i32) (result i32)
+      (i32.eq (call $fs_type (local.get $path) (i32.const 1)) (i32.const #{DIRECTORY})))
+    """,
+  )
+}
+
+## `fs_list_directory(path) -> outcome`: with the names in order.
+fn list_directory() -> Entry {
+  Entry.code(
+    "fs_list_directory",
+    [
+      "fs_open",
+      "fs_read_names",
+      "fs_sort",
+      "fs_error",
+      "fs_outcome",
+      "drop",
+      "host.descriptor_drop",
+    ],
+    """
+    (func $fs_list_directory (param $path i32) (result i32)
+      (local $directory i32) (local $names i32)
+      (local.set $directory (call $fs_open (local.get $path) (i32.const #{TO_LIST})
+        (i32.const 1) (i32.const #{LIST})))
+      (if (local.get $directory) (then
+        (local.set $names (call $fs_read_names (local.get $directory)))
+        (call $host.descriptor_drop (local.get $directory))
+        (if (global.get $fs_error)
+          (then
+            (call $drop (local.get $names))
+            (local.set $names (i32.const 0)))
+          (else (call $fs_sort (local.get $names))))))
+      (call $fs_outcome (i32.const 0) (local.get $names)))
+    """,
+  )
+}
+
+## `fs_create_directory(path) -> outcome`: makes the directories above it too.
+fn create_directory() -> Entry {
+  Entry.code(
+    "fs_create_directory",
+    ["fs_root", "fs_error", "fs_denied", "fs_not_directory", "fs_make", "fs_type", "fs_outcome"],
+    """
+    (func $fs_create_directory (param $path i32) (result i32)
+      (local $root i32) (local $from i32) (local $length i32) (local $i i32) (local $type i32)
+      (local.set $root (call $fs_root))
+      (local.set $from (i32.add (local.get $path) (i32.const #{BYTES})))
+      (local.set $length (i32.load offset=#{LENGTH} (local.get $path)))
+      (block $failed
+        (br_if $failed (global.get $fs_error))
+        (if (local.get $length) (then
+          (if (i32.eq (i32.load8_u (local.get $from)) (i32.const #{SLASH})) (then
+            (global.set $fs_error (global.get $fs_denied))
+            (br $failed)))
+          ;; Each part of the path up to a slash, then all of it.
+          (loop $more
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (if (if (result i32) (i32.eq (local.get $i) (local.get $length))
+                  (then (i32.const 1))
+                  (else (i32.eq (i32.const #{SLASH})
+                    (i32.load8_u (i32.add (local.get $from) (local.get $i))))))
+              (then
+                (call $fs_make (local.get $root) (local.get $from) (local.get $i))
+                (br_if $failed (global.get $fs_error))))
+            (br_if $more (i32.lt_u (local.get $i) (local.get $length))))))
+        (local.set $type (call $fs_type (local.get $path) (i32.const 1)))
+        (br_if $failed (global.get $fs_error))
+        (if (i32.ne (local.get $type) (i32.const #{DIRECTORY}))
+          (then (global.set $fs_error (global.get $fs_not_directory)))))
+      (call $fs_outcome (i32.const 0) (i32.const 0)))
+    """,
+  )
+}
+
+const SLASH = 0x2F
+
+## `fs_remove(path) -> outcome`: removes a file, an empty directory, or a symbolic link and not what it leads to.
+fn remove() -> Entry {
+  Entry.code(
+    "fs_remove",
+    [
+      "fs_type",
+      "fs_directory",
+      "fs_error",
+      "fs_result",
+      "fs_fail",
+      "fs_outcome",
+      "host.remove_directory_at",
+      "host.unlink_file_at",
+    ],
+    """
+    (func $fs_remove (param $path i32) (result i32)
+      (local $type i32) (local $from i32) (local $length i32)
+      (local.set $type (call $fs_type (local.get $path) (i32.const 0)))
+      (if (i32.eqz (global.get $fs_error)) (then
+        (local.set $from (i32.add (local.get $path) (i32.const #{BYTES})))
+        (local.set $length (i32.load offset=#{LENGTH} (local.get $path)))
+        (if (i32.eq (local.get $type) (i32.const #{DIRECTORY}))
+          (then (call $host.remove_directory_at (global.get $fs_directory)
+            (local.get $from) (local.get $length) (global.get $fs_result)))
+          (else (call $host.unlink_file_at (global.get $fs_directory)
+            (local.get $from) (local.get $length) (global.get $fs_result))))
+        (if (i32.load8_u (global.get $fs_result)) (then
+          (call $fs_fail
+            (i32.add (global.get $fs_result) (i32.const 4)) (i32.const #{REMOVE}))))))
+      (call $fs_outcome (i32.const 0) (i32.const 0)))
+    """,
+  )
+}
+
+## `fs_outcome(text, names) -> outcome`: with the error of the operation. Takes both references.
+fn outcome() -> Entry {
+  Entry.code(
+    "fs_outcome",
+    ["alloc", "fs_outcome_desc", "fs_error", "no_text"],
+    """
+    (func $fs_outcome (param $text i32) (param $names i32) (result i32)
+      (local $outcome i32)
+      (local.set $outcome
+        (call $alloc (i32.const #{Layout.size(3)}) (global.get $fs_outcome_desc)))
+      (i32.store offset=#{ERROR} (local.get $outcome)
+        (select (global.get $fs_error) (global.get $no_text) (global.get $fs_error)))
+      (i32.store offset=#{TEXT} (local.get $outcome) (local.get $text))
+      (i32.store offset=#{NAMES} (local.get $outcome) (local.get $names))
+      (local.get $outcome))
+    """,
+  )
+}
+
+## `fs_outcome_error(outcome) -> string`: the name of the error, or `""`.
+fn outcome_error() -> Entry {
+  Entry.code(
+    "fs_outcome_error",
+    [],
+    """
+    ;; The names are static data, which is not counted.
+    (func $fs_outcome_error (param $outcome i32) (result i32)
+      (i32.load offset=#{ERROR} (local.get $outcome)))
+    """,
+  )
+}
+
+## `fs_outcome_message(outcome) -> string`: always `""`.
+fn outcome_message() -> Entry {
+  Entry.code(
+    "fs_outcome_message",
+    ["no_text"],
+    """
+    (func $fs_outcome_message (param $outcome i32) (result i32)
+      (global.get $no_text))
+    """,
+  )
+}
+
+## `fs_outcome_text(outcome) -> string`: the text that was read, or `""`.
+fn outcome_text() -> Entry {
+  Entry.code(
+    "fs_outcome_text",
+    ["dup", "no_text"],
+    """
+    (func $fs_outcome_text (param $outcome i32) (result i32)
+      (local $text i32)
+      (local.set $text (i32.load offset=#{TEXT} (local.get $outcome)))
+      (call $dup (local.get $text))
+      (select (local.get $text) (global.get $no_text) (local.get $text)))
+    """,
+  )
+}
+
+## `fs_outcome_name_count(outcome) -> count`
+fn outcome_name_count() -> Entry {
+  Entry.code(
+    "fs_outcome_name_count",
+    [],
+    """
+    (func $fs_outcome_name_count (param $outcome i32) (result i32)
+      (local $names i32)
+      (if (i32.eqz (local.tee $names (i32.load offset=#{NAMES} (local.get $outcome))))
+        (then (return (i32.const 0))))
+      (i32.load offset=#{LENGTH} (local.get $names)))
+    """,
+  )
+}
+
+## `fs_outcome_name_at(outcome, index) -> string`: for an index below the count.
+fn outcome_name_at() -> Entry {
+  Entry.code(
+    "fs_outcome_name_at",
+    ["dup", "fs_name"],
+    """
+    (func $fs_outcome_name_at (param $outcome i32) (param $index i32) (result i32)
+      (local $name i32)
+      (local.set $name (call $fs_name
+        (i32.load offset=#{NAMES} (local.get $outcome)) (local.get $index)))
+      (call $dup (local.get $name))
+      (local.get $name))
+    """,
+  )
+}
+
+## `fs_release_outcome(outcome)`: does nothing. An outcome is counted like every reference, and freed with the last.
+fn release_outcome() -> Entry {
+  Entry.code("fs_release_outcome", [], "(func $fs_release_outcome (param $outcome i32))")
+}

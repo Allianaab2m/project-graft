@@ -1,21 +1,24 @@
 ## Formats a source. Follows `lib.rs` of the reference formatter (`emela-fmt`).
 ##
 ## Files with syntax errors are not formatted: the contents of an Error node do not follow the
-## grammar, so reprinting them could break the file. The old effect clause (E0147) and the old form
-## of an anonymous function (E0148) are not syntax errors here: the printer writes them in their
-## new forms (`[fmt.signature]`, `[fmt.closure]`).
-import Std.Array.{Array}
-import Std.Map.{Map}
+## grammar, so reprinting them could break the file. The old effect clause (E1404) and the old form
+## of an anonymous function (E1405) are not syntax errors here: the printer writes them in their
+## new forms (`[fmt.signature]`, `[fmt.closure]`). A guard written after `if` (W1401) is a warning,
+## and is printed with `where` (`[fmt.block]`).
+import Std.Bytes
+import Std.Bytes.{Bytes}
 import Std.State.{State}
 import Syntax.Cst
 import Doc
 import Syntax.Lexer
 import Syntax.Parse
+import Syntax.Parse.{Parsed}
 import Printer
-import Syntax.Source
-import Syntax.Token.{Comment, DocComment, StringText, TripleQuote}
+import Syntax.Source.{byte, slice}
+import Syntax.Token
+import Syntax.Token.{Kind}
 
-pub const DEFAULT_WIDTH = 100
+pub const DEFAULT_WIDTH: Int = 100
 
 pub enum Formatted {
   Done(text: String)
@@ -32,22 +35,48 @@ pub fn format(text: String) -> Formatted {
 ## `width` is a target for the display width of a line. Tokens that cannot fit (such as long
 ## strings) exceed it.
 pub fn format_with_width(text: String, width: Int) -> Formatted {
-  src = Array.from_list(text.code_points())
-  built = Parse.parse(src)
-  if built.diagnostics.any(|d| !is_rewritten(d.code)) {
-    SyntaxErrors
+  (parsed, failed) = read(Bytes.encode_utf8(text))
+  if failed > 0 {
+    Formatted.SyntaxErrors
   } else {
-    root = Cst.root(built.tree)
-    (doc, printer) = State.run(Printer.new(src, root, width), || Printer.root(root))
+    root = Cst.root(parsed.tree)
+    (doc, printer) = State.run(Printer.new(root, width), || Printer.root(root))
     left = Printer.remaining(printer)
     if left != 0 {
-      Internal("#{left} comment(s) were not printed")
+      Formatted.Internal("#{left} comment(s) were not printed")
     } else {
       out = finish(Doc.render(doc, width))
-      verify(src, root, out) match {
-        Some(message) -> Internal(message)
-        None          -> Done(out)
+      verify(root, out) match {
+        Some(message) -> Formatted.Internal(message)
+        None          -> Formatted.Done(out)
       }
+    }
+  }
+}
+
+## Parses `src`, and counts the syntax errors that the formatter does not rewrite.
+##
+## The output depends only on the input (`[fmt]`), so the formatter is not told whether the feature
+## `ensure` is enabled. `ensure` and `instead` are reserved words with it and names without it: the
+## reading without errors is taken, and when both have errors, the one with fewer. A source with an
+## ensure statement, which is E1109 as a whole without the feature, is meant to be read with it.
+fn read(src: Bytes) -> (Parsed, Int) {
+  read_with = |ensures: Bool| {
+    parsed = Parse.parse_with(src, ensures)
+    (parsed, parsed.errors.filter(|d| !is_rewritten(d.code)).length())
+  }
+  (with_ensure, failed) = read_with(True)
+  if failed == 0 {
+    (with_ensure, 0)
+  } else {
+    (without, failed_without) = read_with(False)
+    writes_ensure = without.errors.any(|d| {
+      d.code == "E1109" && d.message == "`ensure` is an experimental statement"
+    })
+    if !writes_ensure && failed_without < failed {
+      (without, failed_without)
+    } else {
+      (with_ensure, failed)
     }
   }
 }
@@ -57,101 +86,98 @@ pub fn format_with_width(text: String, width: Int) -> Formatted {
 ##
 ## The reference also compares the tokens, minus what formatting may change
 ## (`normalized_tokens`). Graft does not yet.
-fn verify(src: Array[Int], before: Cst.Node, out: String) -> Option[String] {
-  out_src = Array.from_list(out.code_points())
-  after = Parse.parse(out_src)
-  after.diagnostics match {
+fn verify(before: Cst.Node, out: String) -> Option[String] {
+  (after, _) = read(Bytes.encode_utf8(out))
+  after.errors match {
     [d, ..] -> Some("the output has a syntax error: #{d.message} at #{d.start}..#{d.end}")
-    [] -> {
-      if comment_texts(src, before) != comment_texts(out_src, Cst.root(after.tree)) {
-        Some("the output changed the comments")
-      } else {
-        None
-      }
+    [] -> if comment_texts(before) != comment_texts(Cst.root(after.tree)) {
+      Some("the output changed the comments")
+    } else {
+      None
     }
   }
 }
 
 ## Comment texts, with trailing whitespace removed.
-fn comment_texts(src: Array[Int], root: Cst.Node) -> List[String] {
+fn comment_texts(root: Cst.Node) -> List[String] {
   Cst.tokens(root)
-    |> List.filter(|t| t.kind == Comment || t.kind == DocComment)
-    |> List.map(|t| String.trim(Source.slice(src, t.start, t.end)))
+    |> List.filter(|t| t.kind == Kind.Comment || t.kind == Kind.DocComment)
+    |> List.map(|t| Cst.token_text(root, t).trim())
 }
 
 ## Diagnostics of old forms that the formatter rewrites instead of refusing the file.
 fn is_rewritten(code: String) -> Bool {
-  code == "E0147" || code == "E0148"
+  code == "E1404" || code == "E1405"
 }
 
 ## Strips trailing whitespace and ends the output with exactly one newline. Whitespace before a
 ## newline inside a multiline string `"""` is part of the value, so it is kept.
 fn finish(rendered: String) -> String {
-  cs = Array.from_list(rendered.code_points())
-  in_string = List.fold(Lexer.tokens(cs), Map.empty(), |m, t| {
-    if t.kind == StringText || t.kind == TripleQuote {
-      List.fold(List.range(t.start, t.end), m, |acc, i| {
-        if cs.get(i) == Some(0x0A) { acc.insert(i, True) } else { acc }
-      })
+  src = Bytes.encode_utf8(rendered)
+  tokens = Lexer.lex(src).marked.tokens
+  # The parts of strings, in order: a newline is in a string if the first part that ends after it
+  # starts before it.
+  strings = List.range(0, Token.count(tokens)).filter_map(|i| {
+    t = Token.token_at(tokens, i)
+    if t.kind == Kind.StringText || t.kind == Kind.TripleQuote {
+      Some((t.start, t.end))
     } else {
-      m
+      None
     }
   })
-  lines = split_lines(cs, in_string, 0, 0, [])
-  body = drop_blank_tail(lines)
-  if body.is_empty() {
-    ""
-  } else {
-    String.concat(body.reverse().map(|l| "#{l}\n"))
-  }
+  body = drop_blank_tail(split_lines(src, strings, 0, 0, []))
+  if body.is_empty() { "" } else { String.concat(body.reverse().map(|l| "#{l}\n")) }
 }
 
-## The lines of `cs` newest first, without their newlines, each trimmed at the end unless its
+## The lines of `src` newest first, without their newlines, each trimmed at the end unless its
 ## newline is inside a string.
 fn split_lines(
-  cs: Array[Int],
-  in_string: Map[Int, Bool],
+  src: Bytes,
+  strings: List[(Int, Int)],
   start: Int,
   i: Int,
   acc: List[String],
 ) -> List[String] {
-  cs.get(i) match {
-    None -> if start < i || acc.is_empty() {
-      [trimmed(cs, start, i, False), ..acc]
-    } else {
-      acc
-    }
-    Some(0x0A) -> {
-      keep = in_string.contains(i)
-      split_lines(cs, in_string, i + 1, i + 1, [trimmed(cs, start, i, keep), ..acc])
-    }
-    Some(_) -> split_lines(cs, in_string, start, i + 1, acc)
-  }
-}
-
-fn trimmed(cs: Array[Int], start: Int, end: Int, keep: Bool) -> String {
-  # A `\r` before the newline goes in either case.
-  e = if end > start && cs.get(end - 1) == Some(0x0D) { end - 1 } else { end }
-  stop = if keep { e } else { trim_end_at(cs, start, e) }
-  Source.slice(cs, start, stop)
-}
-
-fn trim_end_at(cs: Array[Int], start: Int, end: Int) -> Int {
-  if end > start && is_space(cs.get(end - 1)) {
-    trim_end_at(cs, start, end - 1)
+  c = byte(src, i)
+  if c < 0 {
+    if start < i || acc.is_empty() { [trimmed(src, start, i, False), ..acc] } else { acc }
+  } else if c != 0x0A {
+    split_lines(src, strings, start, i + 1, acc)
   } else {
-    end
+    ahead = ending_after(strings, i)
+    keep = ahead match {
+      [(from, _), ..] -> from <= i
+      []              -> False
+    }
+    split_lines(src, ahead, i + 1, i + 1, [trimmed(src, start, i, keep), ..acc])
   }
 }
 
-fn is_space(c: Option[Int]) -> Bool {
-  c == Some(0x20) || c == Some(0x09) || c == Some(0x0D) || c == Some(0x0B) || c == Some(0x0C)
+fn ending_after(strings: List[(Int, Int)], i: Int) -> List[(Int, Int)] {
+  strings match {
+    [(_, end), ..rest] where end <= i -> ending_after(rest, i)
+    _                                 -> strings
+  }
+}
+
+fn trimmed(src: Bytes, start: Int, end: Int, keep: Bool) -> String {
+  # A `\r` before the newline goes in either case.
+  e = if end > start && byte(src, end - 1) == 0x0D { end - 1 } else { end }
+  slice(src, start, if keep { e } else { trim_end_at(src, start, e) })
+}
+
+fn trim_end_at(src: Bytes, start: Int, end: Int) -> Int {
+  if end > start && is_space(byte(src, end - 1)) { trim_end_at(src, start, end - 1) } else { end }
+}
+
+fn is_space(c: Int) -> Bool {
+  c == 0x20 || (c >= 0x09 && c <= 0x0D && c != 0x0A)
 }
 
 ## Drops the empty lines at the end (the list is newest first).
 fn drop_blank_tail(lines: List[String]) -> List[String] {
   lines match {
-    [last, ..rest] if last == "" -> drop_blank_tail(rest)
-    _                            -> lines
+    [last, ..rest] where last == "" -> drop_blank_tail(rest)
+    _                               -> lines
   }
 }

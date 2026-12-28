@@ -1,92 +1,119 @@
 ## Shape checks after the tree is built. Follows `validation.rs` of the reference implementation:
 ## the parser reads leniently, and constraints outside the grammar are checked here.
 ##
-## The ranges and codes are the reference's. The messages that show the rewritten form of an old
-## head, clause or anonymous function (E0144, E0145, E0147, E0148) say only what to rewrite.
-import Std.Array.{Array}
+## The nodes are read once, from the last of the flat tree to the first, so an ancestor comes before
+## its descendants. The caller sorts the diagnostics by position, so the order matters only between
+## those with the same range.
+import Cst
 import Cst.{
   Node,
-  Element,
-  NodeElement,
-  TokenElement,
+  child_kind,
   child_token,
+  child_tokens,
   children,
-  children_with_tokens,
-  descendants,
-  parent,
+  has_child,
+  has_children,
+  has_token,
+  holds,
+  node_at,
+  parent_of,
 }
-import Source.{slice}
-import Tree.{
-  NodeKind,
-  Diagnostic,
-  Annotation,
-  AnnotArgList,
-  AnnotArg,
-  FnDecl,
-  LocalFn,
-  TypeDecl,
-  EnumDecl,
-  FieldList,
-  VariantList,
-  Variant,
-  OpSig,
-  MemberSig,
-  HandlerDecl,
-  HandlerEffect,
-  ImplDecl,
-  ImplType,
-  ItemList,
-  TypeParamList,
-  Path,
-  RetType,
-  FailsClause,
-  UsesClause,
-  EffectSet,
-  Literal,
-  String,
-  Interp,
-  NameRef,
-  PathExpr,
-  UnderscoreExpr,
-  UnitExpr,
-  TupleExpr,
-  ListExpr,
-  RestExpr,
-  CallExpr,
-  NamedArg,
-  SpreadArg,
-  PrefixExpr,
-  BlockExpr,
-  Binding,
-  LambdaExpr,
-  ParamList,
-  Param,
-  Error,
-}
-import Token.{
-  Kind,
-  Token,
-  StringText,
-  LowerName,
-  TypeName,
-  UpperName,
-  FnKw,
-  PubKw,
-  SuspendKw,
-  UseKw,
-  ImplKw,
-  SelfKw,
-  SelfTypeKw,
-  Colon,
-  Minus,
-}
+import Rewrite
+import Rewrite.{OR_AT_LINE_START_HELP, is_named}
+import Source.{byte, is_text}
+import Token.{Kind, Token, is_trivia}
+import Tree.{NodeKind, Tree, Diagnostic}
 
 ## The languages that `@external` and `@export` name (`[ext.decl]`), one per build target.
-const EXTERNAL_LANGUAGES = ["js", "wasm", "c"]
+const EXTERNAL_LANGUAGES: List[String] = ["js", "wasm", "c"]
 
-## The diagnostics of `root`, a tree of `src`, in the order they are found.
-pub fn validate(src: Array[Int], root: Node) -> List[Diagnostic] {
-  walk(src, root, []).reverse()
+## The diagnostics of `tree`.
+pub fn validate(tree: Tree) -> List[Diagnostic] {
+  last = tree.nodes.size() - 1
+  walk(tree, last, [], [], future_reserved_names(tree)).reverse()
+}
+
+## Checks the nodes from `i` down to the first. Diagnostics are newest first.
+##
+## `skipped` are the nodes to pass over with their descendants, the next one first: the left side
+## of a binding, which is checked as a pattern, and the attributes of a local fn. `owners` are the
+## declarations with an item list around `i`, innermost first, with their first descendant.
+fn walk(
+  tree: Tree,
+  i: Int,
+  skipped: List[Int],
+  owners: List[(Int, NodeKind)],
+  found: List[Diagnostic],
+) -> List[Diagnostic] {
+  if i < 0 {
+    found
+  } else {
+    kind = tree.nodes.get(i).map(|e| e.kind).or(NodeKind.Error)
+    skipped match {
+      [next, ..rest] where next == i -> {
+        walk(tree, i - node_at(tree, i, []).size, rest, owners, found)
+      }
+      _ -> kind match {
+        # The most common kinds, which have no checks.
+        NodeKind.NameRef  -> walk(tree, i - 1, skipped, owners, found)
+        NodeKind.Path     -> walk(tree, i - 1, skipped, owners, found)
+        NodeKind.PathType -> walk(tree, i - 1, skipped, owners, found)
+        NodeKind.PathExpr -> walk(tree, i - 1, skipped, owners, found)
+        NodeKind.ArgList  -> walk(tree, i - 1, skipped, owners, found)
+        NodeKind.CallExpr -> walk(tree, i - 1, skipped, owners, found)
+        NodeKind.Binding -> children(node_at(tree, i, [])) match {
+          [] -> walk(tree, i - 1, skipped, owners, found)
+          [lhs, ..] -> {
+            walk(tree, i - 1, [lhs.index, ..skipped], owners, binding_target(lhs, found))
+          }
+        }
+        NodeKind.EnsureStmt -> ensure_pattern(node_at(tree, i, [])) match {
+          Some(p) -> {
+            checked = if has_token(node_at(tree, i, []), Kind.EnsureKw) {
+              binding_target(p, found)
+            } else {
+              found
+            }
+            walk(tree, i - 1, [p.index, ..skipped], owners, checked)
+          }
+          None -> walk(tree, i - 1, skipped, owners, found)
+        }
+        NodeKind.LocalFn -> {
+          node = node_at(tree, i, [])
+          # An attribute is already reported as one; what it would say on a top-level fn is not
+          # added.
+          attributes = children(node).filter(|c| c.kind == NodeKind.Annotation).map(|c| c.index)
+          skip = attributes.reverse().append(skipped)
+          walk(tree, i - 1, skip, owners, local_fn_modifiers(node, found))
+        }
+        NodeKind.FnDecl -> {
+          around = owners_of(owners, i)
+          owner = around.head().map(|(_, k)| k)
+          node = node_at(tree, i, [])
+          more = fn_externals(node, pure_mark(node, fn_decl(node, owner, found)))
+          walk(tree, i - 1, skipped, around, more)
+        }
+        _ -> {
+          node = node_at(tree, i, [])
+          with_items = [NodeKind.HandlerDecl, NodeKind.ImplDecl, NodeKind.TraitDecl]
+          around = if with_items.any(|k| k == kind) {
+            [(i - node.size + 1, kind), ..owners_of(owners, i)]
+          } else {
+            owners
+          }
+          walk(tree, i - 1, skipped, around, check(node, found))
+        }
+      }
+    }
+  }
+}
+
+## The owners that hold the node at `i`.
+fn owners_of(owners: List[(Int, NodeKind)], i: Int) -> List[(Int, NodeKind)] {
+  owners match {
+    [(first, _), ..rest] where first > i -> owners_of(rest, i)
+    _                                    -> owners
+  }
 }
 
 fn report(
@@ -96,218 +123,401 @@ fn report(
   code: String,
   message: String,
 ) -> List[Diagnostic] {
-  [Diagnostic(code, start, end, message), ..found]
+  [Diagnostic(code, start, end, message, None), ..found]
+}
+
+fn report_help(
+  found: List[Diagnostic],
+  start: Int,
+  end: Int,
+  code: String,
+  message: String,
+  help: String,
+) -> List[Diagnostic] {
+  [Diagnostic(code, start, end, message, Some(help)), ..found]
 }
 
 fn at_node(found: List[Diagnostic], node: Node, code: String, message: String) -> List[Diagnostic] {
   report(found, node.start, node.end, code, message)
 }
 
-fn walk_children(src: Array[Int], nodes: List[Node], found: List[Diagnostic]) -> List[Diagnostic] {
-  nodes.fold(found, |acc, child| walk(src, child, acc))
+## W1001: a word reserved from 0.30 written as an identifier, in any position (`[kw.future]`).
+## `ensure` and `instead` of an ensure statement are reported as that statement.
+fn future_reserved_names(tree: Tree) -> List[Diagnostic] {
+  count = Token.count(tree.tokens)
+  loop next(i: 0, found: []) {
+    if i >= count {
+      found
+    } else if Token.kind_at(tree.tokens, i) != Kind.LowerName {
+      next(i + 1, found)
+    } else {
+      t = Token.token_at(tree.tokens, i)
+      word = future_reserved(tree, t)
+      if word == "" {
+        next(i + 1, found)
+      } else {
+        holder = innermost(Cst.root(tree), i)
+        if holder == NodeKind.EnsureStmt {
+          next(i + 1, found)
+        } else {
+          help = "rename it; `#{word}` is reserved from 0.30"
+          message = "`#{word}` will be a reserved word"
+          next(i + 1, report_help(found, t.start, t.end, "W1001", message, help))
+        }
+      }
+    }
+  }
 }
 
-## Newest first.
-fn walk(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
-  kind = node.kind
-  if kind == Binding {
-    children(node) match {
-      []            -> found
-      [lhs, ..rest] -> walk_children(src, rest, binding_target(lhs, found))
-    }
-  } else if kind == LocalFn {
-    # An attribute is already reported as one; what it would say on a top-level fn (E0146 for
-    # `@export`) is not added.
-    walk_children(
-      src,
-      children(node).filter(|c| c.kind != Annotation),
-      local_fn_modifiers(node, found),
-    )
-  } else {
-    walk_children(src, children(node), check(src, node, found))
+## The reserved word that `t` is, or an empty string.
+fn future_reserved(tree: Tree, t: Token) -> String {
+  one_of = |words: List[String]| words.find(|w| is_text(tree.src, t.start, t.end, w)).or("")
+  byte(tree.src, t.start) match {
+    0x63 -> one_of(["continue"])
+    0x65 -> one_of(["ensure"])
+    0x66 -> one_of(["finally"])
+    0x69 -> one_of(["instead"])
+    0x6E -> one_of(["null", "nil"])
+    0x74 -> one_of(["typeof"])
+    _    -> ""
+  }
+}
+
+## The kind of the innermost node that holds the token at `i`.
+fn innermost(node: Node, i: Int) -> NodeKind {
+  children(node).find(|c| c.first <= i && i < c.stop) match {
+    Some(child) -> innermost(child, i)
+    None        -> node.kind
   }
 }
 
 ## The checks on `node` itself.
-fn check(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
-  kind = node.kind
-  if kind == FnDecl {
-    fn_externals(src, node, fn_decl(src, node, found))
-  } else if kind == Annotation && is_named(src, node, "export") {
-    export(src, node, found)
-  } else if kind == TypeDecl {
-    # A built-in type of the bundled sources (`Bytes`) has no fields either.
-    missing = if (child_kind(node, FieldList).is_none()
-      && !has_annotation(src, node, "external")
-      && !has_annotation(src, node, "intrinsic")) {
-      name_or(found, node, "E0130", "a type without fields must be `@external`")
+fn check(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  node.kind match {
+    NodeKind.EffectAlias -> effect_alias(node, found)
+    NodeKind.Annotation  -> if is_named(node, "export") { export(node, found) } else { found }
+    NodeKind.TypeDecl -> {
+      # A built-in type of the bundled sources (`Bytes`) has no fields either.
+      missing = if !has_child(node, NodeKind.FieldList)
+        && !has_annotation(node, "external")
+        && !has_annotation(node, "intrinsic") {
+        name_or(found, node, "E1204", "a type without fields must be `@external`")
+      } else {
+        found
+      }
+      # The annotation on `@external type` takes no arguments (spec 12.3).
+      annotations(node, "external").filter_map(|a| child_kind(a, NodeKind.AnnotArgList)).fold(
+        missing,
+        |acc, list| at_node(acc, list, "E1301", "`@external` on a type takes no arguments"),
+      )
+    }
+    NodeKind.OpSig       -> no_uses_clause(node, "effect operations", found)
+    NodeKind.MemberSig   -> no_uses_clause(node, "handler members", found)
+    NodeKind.MatchGuard -> child_token(node, Kind.IfKw) match {
+      Some(t) -> {
+        message = "a guard written after `if` is deprecated"
+        report_help(found, t.start, t.end, "W1401", message, "write `where` instead of `if`")
+      }
+      None -> found
+    }
+    NodeKind.UsesClause -> Rewrite.old_uses_clause(node) match {
+      Some((keyword, uses, old)) -> {
+        report(found, keyword.start, keyword.end, "E1404", "write `#{uses}` instead of `#{old}`")
+      }
+      None -> found
+    }
+    NodeKind.EnumDecl -> child_kind(node, NodeKind.VariantList) match {
+      Some(list) where !has_child(list, NodeKind.Variant) -> {
+        name_or(found, node, "E1206", "an enum needs at least one variant")
+      }
+      _ -> found
+    }
+    NodeKind.ImplDecl -> Rewrite.old_impl_head(node) match {
+      Some((start, end, head)) -> {
+        old = String.join(
+          Source.slice(node.tree.src, start, end).split("\n").flat_map(|l| l.split(" ")).filter(
+            |w| w != "",
+          ),
+          " ",
+        )
+        report(found, start, end, "E1402", "write `#{head}` instead of `#{old}`")
+      }
+      None -> found
+    }
+    NodeKind.HandlerDecl -> {
+      more = Rewrite.old_handler_head(node) match {
+        Some((t, head)) -> {
+          report(found, t.start, t.end, "E1403", "write `#{head}` instead of `implements`")
+        }
+        None -> found
+      }
+      missing_handler_bodies(node, more)
+    }
+    NodeKind.LambdaExpr -> if has_token(node, Kind.FnKw) {
+      Rewrite.old_lambda(node, parent_of(node.tree, node.index)) match {
+        Some((end, written)) -> {
+          message = "anonymous functions are written `|x| body`"
+          report_help(found, node.start, end, "E1405", message, "write `#{written}`")
+        }
+        None -> found
+      }
     } else {
       found
     }
-    # The annotation on `@external type` takes no arguments (spec 12.3).
-    annotations(src, node, "external").filter_map(|a| child_kind(a, AnnotArgList)).fold(
-      missing,
-      |acc, list| at_node(acc, list, "E0141", "`@external` on a type takes no arguments"),
-    )
-  } else if kind == OpSig || kind == MemberSig {
-    child_kind(node, UsesClause) match {
-      Some(clause) -> {
-        what = if kind == OpSig { "effect operations" } else { "handler members" }
-        at_node(found, clause, "E0137", "#{what} cannot have a `uses` clause")
-      }
-      None -> found
+    NodeKind.BlockExpr -> {
+      ensure_without_rest(node, unused_local_fn(node, unused_lambdas(node, found)))
     }
-  } else if kind == UsesClause {
-    (child_token(node, UseKw), child_kind(node, EffectSet)) match {
-      (Some(keyword), Some(_)) -> {
-        report(found, keyword.start, keyword.end, "E0147", "write `uses` instead of `use`")
-      }
-      _ -> found
+    NodeKind.LoopParam   -> loop_param(node, found)
+    NodeKind.UnderscoreExpr -> {
+      at_node(found, node, "E1110", "`_` can only be used in patterns")
     }
-  } else if kind == EnumDecl {
-    child_kind(node, VariantList) match {
-      Some(list) if child_kind(list, Variant).is_none() -> {
-        name_or(found, node, "E0132", "an enum needs at least one variant")
-      }
-      _ -> found
-    }
-  } else if kind == ImplDecl {
-    old_impl_head(src, node) match {
-      Some((start, end)) -> report(
-        found,
-        start,
-        end,
-        "E0144",
-        "write the head as `impl Type: Trait`",
-      )
-      None -> found
-    }
-  } else if kind == HandlerDecl {
-    old_handler_head(src, node) match {
-      Some(t) -> report(found, t.start, t.end, "E0145", "write `:` instead of `implements`")
-      None    -> found
-    }
-  } else if kind == LambdaExpr {
-    old_lambda_head(node) match {
-      Some(end) -> report(
-        found,
-        node.start,
-        end,
-        "E0148",
-        "anonymous functions are written `|x| body`",
-      )
-      None -> found
-    }
-  } else if kind == BlockExpr {
-    unused_local_fn(src, node, unused_lambdas(node, found))
-  } else if kind == UnderscoreExpr {
-    at_node(found, node, "E0123", "`_` can only be used in patterns")
-  } else if (kind == RestExpr || kind == SpreadArg) && children(node).is_empty() {
-    at_node(found, node, "E0124", "`..` without an expression can only be used in patterns")
-  } else {
+    NodeKind.RestExpr    -> bare_rest(node, found)
+    NodeKind.SpreadArg   -> bare_rest(node, found)
+    _                    -> found
+  }
+}
+
+fn bare_rest(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  if has_children(node) {
     found
-  }
-}
-
-## From `fn` to the end of the parameter list of the old form of an anonymous function
-## (`fn(x) { ... }`), as the end of that range. None for the new form, or one too broken to
-## rewrite.
-fn old_lambda_head(node: Node) -> Option[Int] {
-  if child_token(node, FnKw).is_none() || child_kind(node, BlockExpr).is_none() {
-    None
   } else {
-    child_kind(node, ParamList).map(|list| list.end)
+    at_node(found, node, "E1110", "`..` without an expression can only be used in patterns")
   }
 }
 
-## E0149: the value of an anonymous function written as a statement before the last one is
-## discarded (`[fn.block]`).
-fn unused_lambdas(block: Node, found: List[Diagnostic]) -> List[Diagnostic] {
-  stmts = children(block).filter(|n| n.kind != Error)
-  stmts.take(stmts.length() - 1).filter(|s| s.kind == LambdaExpr).fold(found, |acc, s| {
-    at_node(acc, s, "E0149", "this anonymous function is never used")
-  })
+fn no_uses_clause(node: Node, what: String, found: List[Diagnostic]) -> List[Diagnostic] {
+  child_kind(node, NodeKind.UsesClause) match {
+    Some(clause) -> at_node(found, clause, "E1211", "#{what} cannot have a `uses` clause")
+    None         -> found
+  }
 }
 
-## E0151: a local fn as the last statement of its block can never be called (`[fn.local]`).
-fn unused_local_fn(src: Array[Int], block: Node, found: List[Diagnostic]) -> List[Diagnostic] {
-  children(block).filter(|n| n.kind != Error).last() match {
-    Some(last) if last.kind == LocalFn -> {
-      child_token(last, LowerName) match {
-        Some(name) -> {
-          message = "local function `#{slice(src, name.start, name.end)}` is never called"
-          report(found, name.start, name.end, "E0151", message)
+## E1116: an ensure statement as the last statement of its block has no rest to run (`[fn.ensure]`).
+fn ensure_without_rest(block: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  children(block).last() match {
+    Some(last) where last.kind == NodeKind.EnsureStmt -> {
+      ends_in_block = children(last).last().map(|b| b.kind) == Some(NodeKind.BlockExpr)
+      child_token(last, Kind.EnsureKw) match {
+        Some(t) where has_token(last, Kind.InsteadKw) && ends_in_block -> {
+          message = "this `ensure` has nothing after it"
+          help = "write after it the statements that run when the condition holds"
+          report_help(found, t.start, t.end, "E1116", message, help)
         }
-        None -> at_node(found, last, "E0151", "local function `` is never called")
+        _ -> found
       }
     }
     _ -> found
   }
 }
 
-## E0150: what a top-level fn can have and a local fn cannot (`[fn.local]`).
-fn local_fn_modifiers(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
-  children_with_tokens(node).fold(found, |acc, element| {
-    message = element match {
-      NodeElement(n) if n.kind == Annotation -> Some(
-        ("a local function cannot have attributes", n.start, n.end),
-      )
-      NodeElement(n) if n.kind == TypeParamList -> Some(
-        ("a local function cannot have type parameters", n.start, n.end),
-      )
-      TokenElement(t) if t.kind == PubKw -> Some(
-        ("a local function cannot be `pub`", t.start, t.end),
-      )
-      TokenElement(t) if t.kind == SuspendKw -> Some(
-        ("a local function cannot be `suspend`", t.start, t.end),
-      )
-      _ -> None
+## The pattern of an ensure statement: what is before `=`.
+fn ensure_pattern(node: Node) -> Option[Node] {
+  child_token(node, Kind.Eq).and_then(|eq| {
+    children(node).find(|c| c.end <= eq.start && c.kind != NodeKind.Error)
+  })
+}
+
+## E1101 for an element of the parentheses of a loop expression that the parser read without a name
+## (`[fn.loop]`). The message is what the parser expected at the element: a name, or `:` after a
+## name. The help writes the element as a named one.
+fn loop_param(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  (child_token(node, Kind.LowerName), children(node)) match {
+    (Some(name), _) -> child_kind(node, NodeKind.Error) match {
+      Some(b) -> {
+        help = loop_init_type_help(Cst.token_text(node, name))
+        report_help(found, b.start, b.start + 1, "E1101", "expected `)`", help)
+      }
+      None -> found
     }
-    message match {
-      Some((text, start, end)) -> report(acc, start, end, "E0150", text)
-      None                     -> acc
+    (None, []) -> found
+    (None, [element, ..]) -> {
+      text = Cst.text(element)
+      tokens = node.tree.tokens
+      named = Token.kind_at(tokens, element.first) == Kind.LowerName
+      help = if named && element.kind == NodeKind.NameRef {
+        "write `#{text}:` to start `#{text}` from the value of `#{text}`"
+      } else {
+        "give it a name: `name: #{text}`"
+      }
+      if named {
+        after = after_trivia(tokens, element.first + 1)
+        t = Token.token_at(tokens, after)
+        end = if after < Token.count(tokens) { t.end } else { t.start }
+        report_help(found, t.start, end, "E1101", "expected `:`", help)
+      } else {
+        report_help(found, element.start, element.end, "E1101", "expected parameter name", help)
+      }
+    }
+  }
+}
+
+fn after_trivia(tokens: Token.Tokens, i: Int) -> Int {
+  if is_trivia(Token.kind_at(tokens, i)) { after_trivia(tokens, i + 1) } else { i }
+}
+
+## The help for a type written as the initial value of the parameter `name` of a loop expression.
+pub fn loop_init_type_help(name: String) -> String {
+  "the parentheses of `loop` take initial values; the type of `#{name}` is inferred from its initial value"
+}
+
+## E1113: the right side of `x <- R` is not an effect name (`[grammar.lex]`). It is likely a
+## comparison with a negative value written without the space.
+fn effect_alias(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  operand = children(node).find(|c| {
+    c.kind != NodeKind.Path && c.kind != NodeKind.TypeArgList && c.kind != NodeKind.Error
+  })
+  range = (child_kind(node, NodeKind.Path), child_kind(node, NodeKind.Error), operand) match {
+    (Some(path), Some(rest), _) -> Some((path.start, Int.max(path.end, rest.end)))
+    (None, _, Some(o))          -> Some((o.start, o.end))
+    # A missing right side is reported by the parser.
+    _                           -> None
+  }
+  range match {
+    None -> found
+    Some((start, end)) -> {
+      name = child_token(node, Kind.LowerName).map(|t| Cst.token_text(node, t)).or("")
+      right = Source.slice(node.tree.src, start, end)
+      help = "`x <- E` binds an effect; to compare with a negative value, write `#{name} < -#{right}`"
+      report_help(found, start, end, "E1113", "the right side of `<-` must be an effect", help)
+    }
+  }
+}
+
+## E1112: the value of an anonymous function written as a statement before the last one is
+## discarded (`[fn.block]`).
+fn unused_lambdas(block: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  stmts = children(block).filter(|n| n.kind != NodeKind.Error)
+  stmts.take(stmts.length() - 1).filter(|s| s.kind == NodeKind.LambdaExpr).fold(found, |acc, s| {
+    help = if Rewrite.starts_line_with_or(s) { Some(OR_AT_LINE_START_HELP) } else { None }
+    [Diagnostic("E1112", s.start, s.end, "this anonymous function is never used", help), ..acc]
+  })
+}
+
+## E1214: a local fn as the last statement of its block can never be called (`[fn.local]`).
+fn unused_local_fn(block: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  children(block).filter(|n| n.kind != NodeKind.Error).last() match {
+    Some(last) where last.kind == NodeKind.LocalFn -> {
+      (start, end, shown) = child_token(last, Kind.LowerName) match {
+        Some(name) -> (name.start, name.end, Cst.token_text(last, name))
+        None       -> (last.start, last.end, "")
+      }
+      message = "local function `#{shown}` is never called"
+      report_help(found, start, end, "E1214", message, "call it after the declaration")
+    }
+    _ -> found
+  }
+}
+
+## E1212 and E1213: what a top-level fn can have and a local fn cannot (`[fn.local]`).
+fn local_fn_modifiers(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  nodes = children(node).fold(found, |acc, n| {
+    n.kind match {
+      NodeKind.Annotation -> {
+        message = "a local function cannot have attributes"
+        report_help(acc, n.start, n.end, "E1212", message, "remove it")
+      }
+      NodeKind.TypeParamList -> {
+        message = "a local function cannot have type parameters"
+        report_help(acc, n.start, n.end, "E1213", message, "remove it")
+      }
+      _ -> acc
     }
   })
+  child_tokens(node).fold(nodes, |acc, t| {
+    word = t.kind match {
+      Kind.PubKw     -> "pub"
+      Kind.SuspendKw -> "suspend"
+      _              -> ""
+    }
+    if word == "" {
+      acc
+    } else {
+      message = "a local function cannot be `#{word}`"
+      report_help(acc, t.start, t.end, "E1212", message, "remove it")
+    }
+  })
+}
+
+## `pure` is written only on an external function that is not a `suspend fn` (E5005, `[ext.decl]`).
+fn pure_mark(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  child_kind(node, NodeKind.PureMark) match {
+    None -> found
+    Some(mark) -> {
+      misplaced = "`pure` can only be written on an external function"
+      if !has_annotation(node, "external") || has_child(node, NodeKind.BlockExpr) {
+        report_help(found, mark.start, mark.end, "E5005", misplaced, "remove `pure`")
+      } else if has_token(node, Kind.SuspendKw) {
+        message = "an external `suspend fn` cannot be `pure`"
+        report_help(found, mark.start, mark.end, "E5005", message, "remove `pure`")
+      } else {
+        found
+      }
+    }
+  }
+}
+
+## Only a built-in handler (`@intrinsic`, `[kw.annotation]`) leaves out its body and the block of
+## its init.
+fn missing_handler_bodies(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  expected = |acc, end| report(acc, end, end, "E1101", "expected `{`")
+  list = child_kind(node, NodeKind.ItemList)
+  inits = list.map(children).or([]).filter(|c| {
+    c.kind == NodeKind.HandlerInit && !has_child(c, NodeKind.BlockExpr)
+  })
+  if list.is_some() && inits.is_empty() {
+    found
+  } else {
+    top = parent_of(node.tree, node.index) match {
+      Some(p) -> p.kind != NodeKind.ItemList
+      None    -> True
+    }
+    if top && has_annotation(node, "intrinsic") {
+      found
+    } else if list.is_none() {
+      expected(found, node.end)
+    } else {
+      inits.fold(found, |acc, init| expected(acc, init.end))
+    }
+  }
 }
 
 ## Accepts only the expression shapes that correspond to spec 17.6 patterns.
 fn binding_target(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
   kind = node.kind
-  # Not a chain of `||`: at this length `emela fmt` 0.28.2 breaks it into an output that does not
-  # parse (FRICTION.md T3).
-  (ok, inner) = if [UnderscoreExpr, PathExpr, UnitExpr, Literal].any(|k| k == kind) {
+  plain = [NodeKind.UnderscoreExpr, NodeKind.PathExpr, NodeKind.UnitExpr, NodeKind.Literal]
+  (ok, inner) = if plain.any(|k| k == kind) {
     (True, found)
-  } else if kind == NameRef {
+  } else if kind == NodeKind.NameRef {
     # `self` and `Self` are not patterns (`[effect.handler]`).
-    (!has_token(node, SelfKw) && !has_token(node, SelfTypeKw), found)
-  } else if kind == PrefixExpr {
+    (!has_token(node, Kind.SelfKw) && !has_token(node, Kind.SelfTypeKw), found)
+  } else if kind == NodeKind.PrefixExpr {
     # `-1` `-1.5`: a negative number is a pattern (spec 17.6). A Literal holds a number.
     only_literal = children(node) match {
-      [c] -> c.kind == Literal
+      [c] -> c.kind == NodeKind.Literal
       _   -> False
     }
-    (has_token(node, Minus) && only_literal, found)
-  } else if kind == String {
-    (children(node).all(|c| c.kind != Interp), found)
-  } else if kind == TupleExpr || kind == ListExpr {
+    (has_token(node, Kind.Minus) && only_literal, found)
+  } else if kind == NodeKind.String {
+    (children(node).all(|c| c.kind != NodeKind.Interp), found)
+  } else if kind == NodeKind.TupleExpr || kind == NodeKind.ListExpr {
     (True, children(node).fold(found, |acc, c| binding_target(c, acc)))
-  } else if kind == RestExpr {
+  } else if kind == NodeKind.RestExpr {
     # Only a name may follow `..`.
     ok = children(node) match {
       []      -> True
-      [c, ..] -> c.kind == NameRef && has_token(c, LowerName)
+      [c, ..] -> c.kind == NodeKind.NameRef && has_token(c, Kind.LowerName)
     }
     (ok, found)
-  } else if kind == CallExpr {
+  } else if kind == NodeKind.CallExpr {
     # `Circle(radius:)` `User(name: n, ..)`. The callee must be a type reference.
     children(node) match {
       [] -> (False, found)
       [callee, ..lists] -> {
         args = lists.fold(found, |acc, list| {
           children(list).fold(acc, |a, arg| {
-            if arg.kind == NamedArg {
+            if arg.kind == NodeKind.NamedArg {
               children(arg).fold(a, |b, c| binding_target(c, b))
-            } else if arg.kind == SpreadArg && children(arg).is_empty() {
+            } else if arg.kind == NodeKind.SpreadArg && children(arg).is_empty() {
               # Only a bare `..` is a pattern; `..expr` is the partial update syntax.
               a
             } else {
@@ -315,7 +525,7 @@ fn binding_target(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
             }
           })
         })
-        (callee.kind == PathExpr, args)
+        (callee.kind == NodeKind.PathExpr, args)
       }
     }
   } else {
@@ -324,48 +534,47 @@ fn binding_target(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
   if ok {
     inner
   } else {
-    at_node(inner, node, "E0125", "invalid left-hand side of binding: expected a pattern")
+    at_node(inner, node, "E1111", "invalid left-hand side of binding: expected a pattern")
   }
 }
 
 ## Constraints that depend on where the fn is.
-fn fn_decl(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
-  has_body = child_kind(node, BlockExpr).is_some()
-  owner = parent(node) match {
-    Some(list) if list.kind == ItemList -> parent(list).map(|decl| decl.kind)
-    _                                   -> None
-  }
+fn fn_decl(node: Node, owner: Option[NodeKind], found: List[Diagnostic]) -> List[Diagnostic] {
+  has_body = has_child(node, NodeKind.BlockExpr)
   owner match {
     # Top level. Built-in functions of the bundled core omit the body with `@intrinsic`.
     None -> {
-      if has_annotation(src, node, "external") || has_annotation(src, node, "intrinsic") {
+      if has_annotation(node, "external") || has_annotation(node, "intrinsic") {
         found
       } else if !has_body {
-        name_or(found, node, "E0130", "a function without a body must be `@external`")
-      } else if has_token(node, SuspendKw) {
-        name_or(found, node, "E0130", "a top-level `suspend fn` must be `@external`")
+        name_or(found, node, "E1204", "a function without a body must be `@external`")
+      } else if has_token(node, Kind.SuspendKw) {
+        name_or(found, node, "E1204", "a top-level `suspend fn` must be `@external`")
       } else {
         found
       }
     }
-    Some(HandlerDecl) -> {
-      params = child_kind(node, ParamList).map(children).or([])
-      typed = params.filter(|p| !children(p).is_empty()).fold(found, |acc, p| {
-        at_node(acc, p, "E0134", "handler operation parameters take their types from the effect")
-      })
-      if has_body { typed } else { name_or(typed, node, "E0135", "this function needs a body") }
+    Some(NodeKind.HandlerDecl) -> {
+      delegation(node) match {
+        # `suspend fn name by e` is E4017 of the type checker.
+        Some(by) -> if has_token(node, Kind.SuspendKw) { found } else { unsupported_by(by, found) }
+        None     -> needs_body(node, has_body, found)
+      }
     }
-    Some(ImplDecl) -> {
+    Some(NodeKind.ImplDecl) -> {
       clauses = children(node).filter(|c| {
-        c.kind == RetType || c.kind == FailsClause || c.kind == UsesClause
+        (
+          c.kind == NodeKind.RetType
+            || c.kind == NodeKind.FailsClause
+            || c.kind == NodeKind.UsesClause
+        )
       })
       signature = clauses.fold(found, |acc, c| {
-        at_node(acc, c, "E0136", "impl methods take their signature from the trait")
+        at_node(acc, c, "E1210", "impl methods take their signature from the trait")
       })
-      if has_body {
-        signature
-      } else {
-        name_or(signature, node, "E0135", "this function needs a body")
+      delegation(node) match {
+        Some(by) -> unsupported_by(by, signature)
+        None     -> needs_body(node, has_body, signature)
       }
     }
     # A trait fn may omit the body.
@@ -373,19 +582,40 @@ fn fn_decl(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Diagnos
   }
 }
 
+fn needs_body(node: Node, has_body: Bool, found: List[Diagnostic]) -> List[Diagnostic] {
+  if has_body { found } else { name_or(found, node, "E1209", "this function needs a body") }
+}
+
+## The `by e` of `fn name by e`, which the parser reads into an Error.
+pub fn delegation(node: Node) -> Option[Node] {
+  child_kind(node, NodeKind.Error).and_then(|e| {
+    Cst.first_significant_token(e) match {
+      Some(t) where is_text(e.tree.src, t.start, t.end, "by") -> Some(e)
+      _                                                       -> None
+    }
+  })
+}
+
+fn unsupported_by(by: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  message = "expected `(`: `by` after the name of a function is not supported yet"
+  at_node(found, by, "E1101", message)
+}
+
 fn annot_args(annotation: Node) -> List[Node] {
-  child_kind(annotation, AnnotArgList).map(children).or([]).filter(|a| a.kind == AnnotArg)
+  child_kind(annotation, NodeKind.AnnotArgList).map(children).or([]).filter(
+    |a| a.kind == NodeKind.AnnotArg,
+  )
 }
 
 ## Arguments that failed to parse already have a syntax diagnostic; do not pile on.
 fn broken(args: List[Node]) -> Bool {
-  args.any(|arg| descendants(arg).any(|n| n.kind == Error))
+  args.any(|arg| holds(arg, NodeKind.Error))
 }
 
 ## The shape of a fn's `@external(language, "a")` and `@external(language, "a", "b")` (spec 12.1):
 ## one or two strings after the language name, and one annotation per language.
-fn fn_externals(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
-  (out, _) = annotations(src, node, "external").fold((found, []), |(acc, seen), annotation| {
+fn fn_externals(node: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  (out, _) = annotations(node, "external").fold((found, []), |(acc, seen), annotation| {
     args = annot_args(annotation)
     if broken(args) {
       (acc, seen)
@@ -393,20 +623,20 @@ fn fn_externals(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Di
       args match {
         [] -> {
           message = "`@external` on a function needs a language and a name: `@external(js, \"name\")`"
-          (at_node(acc, annotation, "E0138", message), seen)
+          (at_node(acc, annotation, "E1301", message), seen)
         }
-        [first, ..rest] -> annot_name(src, first) match {
+        [first, ..rest] -> annot_name(first) match {
           None -> {
             message = "the first argument of `@external` must be a language name such as `js`"
-            (at_node(acc, first, "E0138", message), seen)
+            (at_node(acc, first, "E1301", message), seen)
           }
           Some(language) -> {
             (checked, now_seen) = if !EXTERNAL_LANGUAGES.any(|l| l == language) {
               message = "unknown language `#{language}` in `@external`: expected `js`, `wasm` or `c`"
-              (at_node(acc, first, "E0140", message), seen)
+              (at_node(acc, first, "E1303", message), seen)
             } else if seen.any(|l| l == language) {
               message = "more than one `@external` for language `#{language}`"
-              (at_node(acc, first, "E0139", message), seen)
+              (at_node(acc, first, "E1302", message), seen)
             } else {
               (acc, [language, ..seen])
             }
@@ -416,13 +646,13 @@ fn fn_externals(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Di
                 Some(False) -> at_node(
                   a,
                   arg,
-                  "E0138",
+                  "E1301",
                   "string interpolation is not allowed in `@external`",
                 )
                 None -> at_node(
                   a,
                   arg,
-                  "E0138",
+                  "E1301",
                   "arguments after the language of `@external` must be strings",
                 )
               }
@@ -430,7 +660,7 @@ fn fn_externals(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Di
             n = rest.length()
             counted = if n < 1 || n > 2 {
               message = "`@external` takes one or two strings after the language, found #{n}"
-              at_node(strings, annotation, "E0138", message)
+              at_node(strings, annotation, "E1301", message)
             } else {
               strings
             }
@@ -445,30 +675,30 @@ fn fn_externals(src: Array[Int], node: Node, found: List[Diagnostic]) -> List[Di
 
 ## The place and the arguments of `@export(language, "name")` and
 ## `@export(language, "interface", "name")` (spec 12.7).
-fn export(src: Array[Int], annotation: Node, found: List[Diagnostic]) -> List[Diagnostic] {
-  on_fn_with_body = parent(annotation) match {
+fn export(annotation: Node, found: List[Diagnostic]) -> List[Diagnostic] {
+  on_fn_with_body = parent_of(annotation.tree, annotation.index) match {
     Some(decl) -> {
-      top_level = parent(decl) match {
-        Some(p) -> p.kind != ItemList
+      top_level = parent_of(decl.tree, decl.index) match {
+        Some(p) -> p.kind != NodeKind.ItemList
         None    -> True
       }
-      decl.kind == FnDecl && top_level && child_kind(decl, BlockExpr).is_some()
+      decl.kind == NodeKind.FnDecl && top_level && child_kind(decl, NodeKind.BlockExpr).is_some()
     }
     None -> False
   }
   malformed = "expected `@export(target, \"name\")`"
   if !on_fn_with_body {
-    at_node(found, annotation, "E0146", "`@export` is written on a top-level fn with a body")
+    at_node(found, annotation, "E1301", "`@export` is written on a top-level fn with a body")
   } else {
     args = annot_args(annotation)
     if broken(args) {
       found
     } else {
       args match {
-        [] -> at_node(found, annotation, "E0146", malformed)
-        [first, ..rest] -> annot_name(src, first) match {
-          None           -> at_node(found, first, "E0146", malformed)
-          Some(language) -> export_args(src, annotation, first, language, rest, found)
+        [] -> at_node(found, annotation, "E1301", malformed)
+        [first, ..rest] -> annot_name(first) match {
+          None           -> at_node(found, first, "E1301", malformed)
+          Some(language) -> export_args(annotation, first, language, rest, found)
         }
       }
     }
@@ -476,7 +706,6 @@ fn export(src: Array[Int], annotation: Node, found: List[Diagnostic]) -> List[Di
 }
 
 fn export_args(
-  src: Array[Int],
   annotation: Node,
   first: Node,
   language: String,
@@ -488,33 +717,33 @@ fn export_args(
     found
   } else {
     message = "unknown language `#{language}` in `@export`: expected `js`, `wasm` or `c`"
-    at_node(found, first, "E0140", message)
+    at_node(found, first, "E1303", message)
   }
   (checked, strings) = rest.fold((known, True), |(acc, ok), arg| {
     annot_string(arg) match {
       Some(True) -> (acc, ok)
       Some(False) -> (
-        at_node(acc, arg, "E0146", "string interpolation is not allowed in `@export`"),
+        at_node(acc, arg, "E1301", "string interpolation is not allowed in `@export`"),
         False,
       )
-      None       -> (at_node(acc, arg, "E0146", malformed), False)
+      None       -> (at_node(acc, arg, "E1301", malformed), False)
     }
   })
   n = rest.length()
   if n < 1 || n > 2 {
-    at_node(checked, annotation, "E0146", malformed)
+    at_node(checked, annotation, "E1301", malformed)
   } else if language == "c" && n == 2 {
     message = "on the native target, `@export` takes one name: `@export(c, \"name\")`"
-    at_node(checked, annotation, "E0146", message)
+    at_node(checked, annotation, "E1301", message)
   } else if strings && language == "js" {
     rest match {
-      [name] if string_value(src, name) == Some("default") -> {
+      [name] where string_value(name) == Some("default") -> {
         message = "on target `js`, the name `\"default\"` is the default export: write `@export(js, \"default\", \"name\")`"
-        at_node(checked, name, "E0146", message)
+        at_node(checked, name, "E1301", message)
       }
-      [interface, _] if string_value(src, interface) != Some("default") -> {
+      [interface, _] where string_value(interface) != Some("default") -> {
         message = "on target `js`, the middle argument of `@export` must be `\"default\"`"
-        at_node(checked, interface, "E0146", message)
+        at_node(checked, interface, "E1301", message)
       }
       _ -> checked
     }
@@ -523,106 +752,47 @@ fn export_args(
   }
 }
 
-## The old head of an impl (`impl Show for User`, `impl[A: Eq] Box[A]: Eq`): the range from `impl`
-## to the end of the head. None for the new form, or one too broken to rewrite.
-fn old_impl_head(src: Array[Int], node: Node) -> Option[(Int, Int)] {
-  leading = child_kind(node, TypeParamList).is_some()
-  has_for = tokens_of(node).any(|t| t.kind == LowerName && slice(src, t.start, t.end) == "for")
-  (child_token(node, ImplKw), child_kind(node, ImplType), child_kind(node, Path)) match {
-    (Some(keyword), Some(ty), Some(trait_ref)) if leading || has_for -> {
-      Some((keyword.start, Int.max(ty.end, trait_ref.end)))
-    }
-    _ -> None
-  }
-}
-
-## The `implements` of the old head of a handler (`handler H implements E`). None for the new
-## form, or one too broken to rewrite.
-fn old_handler_head(src: Array[Int], node: Node) -> Option[Token] {
-  implements = tokens_of(node).find(|t| {
-    t.kind == LowerName && slice(src, t.start, t.end) == "implements"
-  })
-  implements match {
-    None -> None
-    Some(t) -> {
-      # The name, or the field list after it.
-      before = children_with_tokens(node).any(|e| {
-        e match {
-          TokenElement(n) -> n.kind == TypeName && n.end <= t.start
-          NodeElement(n)  -> n.kind == FieldList && n.end <= t.start
-        }
-      })
-      effects = children(node).any(|n| n.kind == HandlerEffect)
-      if before && child_token(node, TypeName).is_some() && effects { Some(t) } else { None }
-    }
-  }
-}
-
 ## The text of a string argument without interpolation, as written.
-fn string_value(src: Array[Int], arg: Node) -> Option[String] {
-  child_kind(arg, String).map(|s| {
-    String.concat(tokens_of(s).filter(|t| t.kind == StringText).map(|t| slice(src, t.start, t.end)))
+fn string_value(arg: Node) -> Option[String] {
+  child_kind(arg, NodeKind.String).map(|s| {
+    texts = child_tokens(s).filter(|t| t.kind == Kind.StringText)
+    String.concat(texts.map(|t| Cst.token_text(s, t)))
   })
-}
-
-## Whether the annotation's name (the token after `@`) is `name`.
-fn is_named(src: Array[Int], annotation: Node, name: String) -> Bool {
-  child_token(annotation, LowerName).map(|t| slice(src, t.start, t.end)) == Some(name)
 }
 
 ## The name of an annotation argument that is a bare name (`js`).
-fn annot_name(src: Array[Int], arg: Node) -> Option[String] {
-  if !children(arg).is_empty() || has_token(arg, Colon) {
+fn annot_name(arg: Node) -> Option[String] {
+  if !children(arg).is_empty() || has_token(arg, Kind.Colon) {
     None
   } else {
-    child_token(arg, LowerName).map(|t| slice(src, t.start, t.end))
+    child_token(arg, Kind.LowerName).map(|t| Cst.token_text(arg, t))
   }
 }
 
 ## Whether the annotation argument is just a string: `Some(True)` without interpolation,
 ## `Some(False)` with it, `None` if it is not a string.
 fn annot_string(arg: Node) -> Option[Bool] {
-  if has_token(arg, LowerName) {
+  if has_token(arg, Kind.LowerName) {
     None
   } else {
-    child_kind(arg, String).map(|s| child_kind(s, Interp).is_none())
+    child_kind(arg, NodeKind.String).map(|s| !has_child(s, NodeKind.Interp))
   }
 }
 
-fn has_annotation(src: Array[Int], node: Node, name: String) -> Bool {
-  !annotations(src, node, name).is_empty()
+fn has_annotation(node: Node, name: String) -> Bool {
+  !annotations(node, name).is_empty()
 }
 
-fn annotations(src: Array[Int], node: Node, name: String) -> List[Node] {
-  children(node).filter(|c| {
-    c.kind == Annotation
-      && tokens_of(c).any(|t| {
-        t.kind == LowerName && slice(src, t.start, t.end) == name
-      })
-  })
-}
-
-fn child_kind(node: Node, kind: NodeKind) -> Option[Node] {
-  children(node).find(|c| c.kind == kind)
-}
-
-## The child tokens of `node`.
-fn tokens_of(node: Node) -> List[Token] {
-  children_with_tokens(node).filter_map(|e| {
-    e match {
-      TokenElement(t) -> Some(t)
-      NodeElement(_)  -> None
-    }
-  })
-}
-
-fn has_token(node: Node, kind: Kind) -> Bool {
-  child_token(node, kind).is_some()
+fn annotations(node: Node, name: String) -> List[Node] {
+  children(node).filter(|c| c.kind == NodeKind.Annotation && is_named(c, name))
 }
 
 ## Reports on the declaration's name token if it has one; a whole declaration is long.
 fn name_or(found: List[Diagnostic], node: Node, code: String, message: String) -> List[Diagnostic] {
-  tokens_of(node).find(|t| t.kind == LowerName || t.kind == TypeName || t.kind == UpperName) match {
+  is_name = |t: Token| (
+    t.kind == Kind.LowerName || t.kind == Kind.TypeName || t.kind == Kind.UpperName
+  )
+  child_tokens(node).find(is_name) match {
     Some(t) -> report(found, t.start, t.end, code, message)
     None    -> at_node(found, node, code, message)
   }

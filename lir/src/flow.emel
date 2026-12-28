@@ -1,0 +1,1281 @@
+## From the Core IR to the low IR. The types are found as in `Core.Typing`, which has accepted the module.
+import Std.Map
+import Std.Map.{Map}
+import Std.State
+import Std.State.{State}
+import Check.Ty.{PFloat, PInt64, PUInt, PUInt64, PUInt8}
+import Core.Ir
+import Core.Ir.{
+  Arm,
+  BAdd,
+  BAnd,
+  BDiv,
+  BEq,
+  BMul,
+  BOr,
+  BRem,
+  BSub,
+  BinOp,
+  Ctor,
+  Expr,
+  Lit,
+  NoWait,
+  OpBool,
+  OpFloat,
+  OpInt,
+  OpInt64,
+  OpString,
+  OpTag,
+  OpTy,
+  OpUInt,
+  OpUInt64,
+  OpUInt8,
+  Pat,
+  QBind,
+  QCtor,
+  QList,
+  QLit,
+  QTuple,
+  QWild,
+  UNot,
+  VBool,
+  VFloat,
+  VInt,
+  VString,
+  VUnit,
+  VWide,
+  Wait,
+  Waits,
+  XBinary,
+  XCall,
+  XCapture,
+  XConcat,
+  XCtor,
+  XElement,
+  XEscape,
+  XFail,
+  XField,
+  XFinally,
+  XHandler,
+  XIf,
+  XLambda,
+  XLet,
+  XList,
+  XLit,
+  XLoop,
+  XMatch,
+  XOp,
+  XProvide,
+  XRecur,
+  XRuntime,
+  XStop,
+  XTuple,
+  XTyped,
+  XUnary,
+  XUse,
+  XVar,
+}
+import Core.Mono.{
+  FnType,
+  MAny,
+  MArray,
+  MBOOL,
+  MCap,
+  MEvidence,
+  MFn,
+  MINT,
+  MList,
+  MNamed,
+  MNever,
+  MPrim,
+  MSTRING,
+  MTuple,
+  MUNIT,
+  NO_SETS,
+  Type,
+  key,
+}
+import Core.Typing
+import Core.Typing.{Shapes}
+import Low.{
+  ALit,
+  ANone,
+  AVar,
+  Again,
+  Block,
+  Break,
+  Case,
+  Code,
+  Constant,
+  Direct,
+  Edge,
+  Fail,
+  Flow,
+  Function,
+  Host,
+  If,
+  Indirect,
+  Lands,
+  Let,
+  Module,
+  Never,
+  Operand,
+  Operation,
+  Protect,
+  Repeat,
+  Return,
+  STRAIGHT,
+  Seq,
+  Stmt,
+  Switch,
+  Term,
+  ToBlock,
+  ToCaller,
+  Unreachable,
+  VBox,
+  VCall,
+  VClosure,
+  VElement,
+  VField,
+  VFn,
+  VHandler,
+  VHead,
+  VIsEmpty,
+  VIsError,
+  VList,
+  VMake,
+  VPrim,
+  VProvide,
+  VRuntime,
+  VTag,
+  VTail,
+  VTuple,
+  VUnary,
+  VUnbox,
+  VUse,
+  Value,
+  Var,
+  Yield,
+  type_of,
+}
+
+type St(
+  next: Int,
+  ## The sequence being written, newest first.
+  stmts: List[Stmt],
+  ## How it ended. What comes after is never reached and is not written.
+  end: Option[Term],
+  ## The locals of the Core IR.
+  locals: Map[String, Operand],
+  ## Locals → the constructor that a match around found them to have.
+  known: Map[String, Ctor],
+  ## The block that a failure leaves, whose value is the error.
+  rescue: Option[String],
+  ## The labels that something leaves for.
+  used: Map[String, Bool],
+  ## The loop around (`XLoop`).
+  around: Option[Turn],
+  ## The loop that a call of the function by itself goes round, in tail position.
+  own: Option[(String, Turn)],
+  ## What could not be converted.
+  problems: List[String],
+  at: String,
+)
+
+type Turn(label: String, types: List[Type])
+
+pub type Flowed(module: Module, problems: List[String])
+
+const UNIT = ALit(VUnit, MUNIT)
+
+pub fn convert(m: Ir.Module, shapes: Shapes) -> Flowed {
+  start = St(1, [], None, Map.empty(), Map.empty(), None, Map.empty(), None, None, [], "")
+  (functions, done) = State.run(start, || m.functions.map(|f| function(shapes, f)))
+  Flowed(
+    Module(functions, Flow, m.ctors, m.error_shows, m.scheduler, m.main, m.exports, m.is_service),
+    done.problems.reverse(),
+  )
+}
+
+fn st() -> St uses { State[St] } {
+  state <- State[St]
+  state.get()
+}
+
+fn upd(f: fn(St) -> St) -> () uses { State[St] } {
+  state <- State[St]
+  state.set(f(state.get()))
+}
+
+fn problem(text: String) -> () uses { State[St] } {
+  upd(|s| St(problems: ["#{s.at}: #{text}", ..s.problems], ..s))
+}
+
+fn fresh(hint: String) -> String uses { State[St] } {
+  n = st().next
+  upd(|s| St(next: n + 1, ..s))
+  "#{hint}%#{n}"
+}
+
+## Whether values of the type have nothing to hold.
+pub fn is_void(ty: Type) -> Bool {
+  ty == MUNIT || ty == MNever
+}
+
+# ---------------------------------------------------------------------------------------------
+# Writing
+
+fn is_over() -> Bool uses { State[St] } {
+  st().end.is_some()
+}
+
+fn put(s: Stmt) -> () uses { State[St] } {
+  if !is_over() { upd(|t| St(stmts: [s, ..t.stmts], ..t)) }
+}
+
+fn finish(t: Term) -> () uses { State[St] } {
+  if !is_over() { upd(|s| St(end: Some(t), ..s)) }
+}
+
+fn leave(label: String, value: Option[Operand]) -> () uses { State[St] } {
+  if !is_over() {
+    finish(Break(label, value))
+    upd(|s| St(used: s.used.insert(label, True), ..s))
+  }
+}
+
+## The variable for a value of the type, if it has one, and the operand that stands for it.
+fn slot(hint: String, ty: Type) -> (Option[Var], Operand) uses { State[St] } {
+  if is_void(ty) {
+    (None, UNIT)
+  } else {
+    v = Var(fresh(hint), ty)
+    (Some(v), AVar(v))
+  }
+}
+
+fn bound(hint: String, ty: Type, value: Value, failure: Edge) -> Operand uses { State[St] } {
+  (dst, o) = slot(hint, ty)
+  put(Let(dst, value, Lands(failure, None, None)))
+  o
+}
+
+fn simple(ty: Type, value: Value) -> Operand uses { State[St] } {
+  bound("t", ty, value, Never)
+}
+
+## The operand as an argument that a function or a sequence gives: none if there is nothing to hold.
+fn given(o: Operand) -> Option[Operand] {
+  if is_void(type_of(o)) { None } else { Some(o) }
+}
+
+## The sequence that `f` writes, ended with `end` where `f` does not end it.
+fn seq(f: fn() -> () fails {} uses { State[St] }, end: Term) -> Seq uses { State[St] } {
+  outer = st()
+  upd(|s| St(stmts: [], end: None, ..s))
+  f()
+  inner = st()
+  upd(|s| St(stmts: outer.stmts, end: outer.end, known: outer.known, ..s))
+  Seq(inner.stmts.reverse(), inner.end.or(end))
+}
+
+fn yields(s: Seq) -> Bool {
+  s.end match {
+    Yield(_) -> True
+    _        -> False
+  }
+}
+
+## Sequences that give a value of one type: `want`, or that of the first that gives one.
+fn branches(
+  shapes: Shapes,
+  all: List[fn() -> Operand fails {} uses { State[St] }],
+  want: Option[Type],
+  end: fn(Option[Operand]) -> Term fails {} uses {},
+) -> (List[Seq], Type) uses { State[St] } {
+  none: List[Seq] = []
+  (seqs, ty) = all.fold((none, want), |(done, ty), f| {
+    outer = st()
+    upd(|s| St(stmts: [], end: None, ..s))
+    o = f()
+    (o2, found) = if is_over() {
+      (o, ty)
+    } else {
+      t = ty.or(type_of(o))
+      (coerce(shapes, o, t), Some(t))
+    }
+    inner = st()
+    upd(|s| St(stmts: outer.stmts, end: outer.end, known: outer.known, ..s))
+    ([Seq(inner.stmts.reverse(), inner.end.or(end(given(o2)))), ..done], found)
+  })
+  (seqs.reverse(), ty.or(MNever))
+}
+
+## A block whose value is that of what leaves it. `f` gets its label.
+fn block(hint: String, ty: Type, f: fn(String) -> () fails {} uses { State[St] }) -> Operand
+  uses { State[St] } {
+  label = fresh(hint)
+  body = seq(|| f(label), Unreachable)
+  (dst, o) = slot(hint, ty)
+  put(Block(dst, label, body))
+  if !st().used.contains(label) { finish(Unreachable) }
+  o
+}
+
+# ---------------------------------------------------------------------------------------------
+# Types
+
+fn coerce(shapes: Shapes, o: Operand, want: Type) -> Operand uses { State[St] } {
+  got = type_of(o)
+  if got == want || is_over() {
+    o
+  } else {
+    (want, got) match {
+      (MNever, _)                -> o
+      (_, MNever)                -> o
+      (MAny, _)                  -> simple(MAny, VBox(o))
+      (_, _) where want == MUNIT -> UNIT
+      (_, MAny)                  -> simple(want, VUnbox(o))
+      (_, _) where got == MUNIT  -> ANone(want)
+      (MFn(f), MFn(g)) -> if Typing.same(shapes, want, got) {
+        o
+      } else {
+        wrapped(shapes, o, f, g)
+      }
+      _ -> o match {
+        ALit(l, _) -> ALit(l, want)
+        _          -> o
+      }
+    }
+  }
+}
+
+## A function of the type `want` that calls `o`, of the type `got`.
+fn wrapped(shapes: Shapes, o: Operand, want: FnType, got: FnType) -> Operand uses { State[St] } {
+  params = want.params.map(|t| slot("x", t))
+  ev = Var(fresh("ev"), MEvidence)
+  body = seq(
+    || {
+      args = params.zip(got.params).map(|((_, x), t)| coerce(shapes, x, t))
+      r = bound(
+        "r",
+        got.ret,
+        VCall(Indirect(o), with_table(args, AVar(ev)), waits_of(want)),
+        ToCaller,
+      )
+      finish(Return(given(coerce(shapes, r, want.ret))))
+    },
+    Unreachable,
+  )
+  vars = params.filter_map(|(v, _)| v).append([ev])
+  simple(MFn(want), VClosure(vars, want.ret, body, want.sets.suspends))
+}
+
+fn waits_of(f: FnType) -> Wait {
+  if f.sets.suspends { Ir.MayWait } else { NoWait }
+}
+
+fn with_table(args: List[Operand], ev: Operand) -> List[Operand] {
+  args.filter_map(given).append([ev])
+}
+
+fn or_unknown(ty: Option[Type], what: String) -> Type uses { State[St] } {
+  ty match {
+    Some(t) -> t
+    None -> {
+      if !is_over() { problem("#{what} has no type") }
+      MAny
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Functions
+
+fn function(shapes: Shapes, f: Ir.Function) -> Function uses { State[St] } {
+  upd(|s| St(at: f.name, locals: Map.empty(), known: Map.empty(), used: Map.empty(), ..s))
+  (types, ret) = shapes.signatures.get(f.name) match {
+    Some(found) -> found
+    None -> {
+      problem("no signature")
+      ([], MUNIT)
+    }
+  }
+  make = |params: List[Var], body: Low.Body| {
+    Function(f.name, f.shown, params, ret, body, f.suspends, False)
+  }
+  returned = |e: Expr| {
+    o = as_result(shapes, e, ret)
+    finish(Return(given(o)))
+  }
+  f.body match {
+    Ir.Host(target, params, r) -> make(
+      f.params.zip(types).filter_map(|(p, t)| if is_void(t) { None } else { Some(Var(p, t)) }),
+      Host(target, params, r),
+    )
+    Ir.Constant(e) -> make([], Constant(seq(|| returned(e), Unreachable)))
+    Ir.Code(e) -> if calls_itself(e, f.name) {
+      label = fresh("own")
+      own = f.params.zip(types).map(|(p, t)| (Var(fresh(p), t), Var(p, t)))
+      held = own.filter(|(outer, _)| !is_void(outer.ty))
+      body = seq(
+        || {
+          inner = seq(
+            || {
+              own.each(|(_, v)| param(shapes, v.name, v))
+              upd(|s| St(own: Some((f.name, Turn(label, types))), ..s))
+              o = as_result(shapes, e, ret)
+              upd(|s| St(own: None, ..s))
+              finish(Yield(given(o)))
+            },
+            Unreachable,
+          )
+          (dst, o) = slot("r", ret)
+          put(Repeat(dst, label, held.map(|(_, v)| v), held.map(|(v, _)| AVar(v)), inner))
+          finish(if yields(inner) { Return(given(o)) } else { Unreachable })
+        },
+        Unreachable,
+      )
+      make(held.map(|(v, _)| v), Code(body))
+    } else {
+      vars = f.params.zip(types).map(|(p, t)| Var(p, t))
+      body = seq(
+        || {
+          vars.each(|v| param(shapes, v.name, v))
+          returned(e)
+        },
+        Unreachable,
+      )
+      make(vars.filter(|v| !is_void(v.ty)), Code(body))
+    }
+  }
+}
+
+## Makes the local `name` stand for `v`, which was given for it. One of the source may have its own type.
+fn param(shapes: Shapes, name: String, v: Var) -> () uses { State[St] } {
+  o = if is_void(v.ty) { UNIT } else { AVar(v) }
+  as_local(shapes, name, o)
+}
+
+fn as_local(shapes: Shapes, name: String, o: Operand) -> () uses { State[St] } {
+  own = shapes.names.get(name) match {
+    Some(t) where t != MAny -> coerce(shapes, o, t)
+    _                       -> o
+  }
+  upd(|s| St(locals: s.locals.insert(name, own), ..s))
+}
+
+## The value that a function with the result `ret` returns. What a release gives is dropped.
+fn as_result(shapes: Shapes, e: Expr, ret: Type) -> Operand uses { State[St] } {
+  if ret == MUNIT {
+    value(shapes, e, None, True)
+    UNIT
+  } else {
+    coerce(shapes, value(shapes, e, Some(ret), True), ret)
+  }
+}
+
+## Whether `e` calls the function `name` in tail position.
+fn calls_itself(e: Expr, name: String) -> Bool {
+  go = |x: Expr| calls_itself(x, name)
+  e match {
+    XCall(XVar(f), _, _, _)                            -> f == name
+    XTyped(v, _)                                       -> go(v)
+    XLet(_, _, body)                                   -> go(body)
+    XIf(_, t, f)                                       -> go(t) || go(f)
+    XMatch(_, arms)                                    -> arms.any(|a| go(a.body))
+    XEscape(_, arms)                                   -> arms.any(|a| go(a.body))
+    XLoop(_, _, body)                                  -> go(body)
+    XBinary(op, _, _, r) where op == BAnd || op == BOr -> go(r)
+    _                                                  -> False
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Expressions
+
+## The value of `e` where one of the type `want` is used.
+fn used_as(shapes: Shapes, e: Expr, want: Type) -> Operand uses { State[St] } {
+  coerce(shapes, value(shapes, e, Some(want), False), want)
+}
+
+fn all_used_as(shapes: Shapes, es: List[Expr], wants: List[Type]) -> List[Operand]
+  uses { State[St] } {
+  es.zip(wants).map(|(e, t)| used_as(shapes, e, t))
+}
+
+## Writes what computes `e`, whose type is not always `want` (see `coerce`). `tail` tells whether the function
+## returns the value as it is.
+fn value(shapes: Shapes, e: Expr, want: Option[Type], tail: Bool) -> Operand uses { State[St] } {
+  go = |x: Expr| value(shapes, x, None, False)
+  as_ = |x: Expr, t: Type| used_as(shapes, x, t)
+  e match {
+    XLit(l)                          -> literal(l, want)
+    XTyped(v, t)                     -> coerce(shapes, value(shapes, v, Some(t), tail), t)
+    XVar(x)                          -> variable(shapes, x)
+    XLet(name, v, body) -> {
+      o = shapes.names.get(name) match {
+        Some(t) -> as_(v, t)
+        None    -> go(v)
+      }
+      upd(|s| St(locals: s.locals.insert(name, o), ..s))
+      value(shapes, body, want, tail)
+    }
+    XCall(callee, args, fails, wait) -> called(shapes, callee, args, fails, wait, want, tail)
+    XRuntime(name, args)             -> runtime(shapes, name, args, want)
+    XStop                            -> simple(MUNIT, VRuntime("$stop", [], Waits))
+    XCapture(run, suspends) -> {
+      f = go(run)
+      wait = if suspends { Ir.MayWait } else { NoWait }
+      simple(or_unknown(want, "a capture"), VRuntime("$capture", [f], wait))
+    }
+    XCtor(k, args) -> {
+      ty = (shapes.made)(k) match {
+        Some(t) -> Some(t)
+        None    -> want.and_then(|t| if t == MAny { None } else { Some(t) })
+      }
+      t = or_unknown(ty, "the constructor #{k.name}")
+      simple(t, VMake(k, all_used_as(shapes, args, (shapes.fields)(k, t))))
+    }
+    XField(base, name) -> {
+      o = go(base)
+      if name == "$tag" { simple(MINT, VTag(o)) } else { field(shapes, base, o, name) }
+    }
+    XTuple(elems) -> want match {
+      Some(MTuple(ts)) -> simple(MTuple(ts), VTuple(all_used_as(shapes, elems, ts)))
+      Some(MCap(all)) where all.length() == elems.length() -> {
+        simple(MCap(all), VTuple(all_used_as(shapes, elems, all.map(|f| MCap([f])))))
+      }
+      _ -> {
+        os = elems.map(go)
+        simple(MTuple(os.map(type_of)), VTuple(os))
+      }
+    }
+    XElement(base, i) -> {
+      o = go(base)
+      ty = type_of(o) match {
+        MTuple(ts) -> ts.get(i)
+        MCap(all)  -> all.get(i).map(|f| MCap([f]))
+        _          -> None
+      }
+      simple(or_unknown(ty, "element #{i} of #{key(type_of(o), True)}"), VElement(o, i))
+    }
+    XList(elems, tail_list)          -> list(shapes, elems, tail_list, want)
+    XIf(c, t, f) -> {
+      cond = as_(c, MBOOL)
+      if_else(shapes, cond, || value(shapes, t, want, tail), || value(shapes, f, want, tail), want)
+    }
+    XMatch(scrutinee, arms)          -> matched(shapes, scrutinee, arms, want, tail)
+    XEscape(body, arms)              -> escaped(shapes, body, arms, want, tail)
+    XBinary(op, ty, l, r)            -> binary(shapes, op, ty, l, r, tail)
+    XUnary(op, ty, v) -> {
+      t = operand_type(ty).or(MAny)
+      simple(t, VUnary(op, ty, as_(v, t)))
+    }
+    XLambda(params, body, suspends)  -> lambda(shapes, params, body, suspends, want)
+    XConcat(parts) -> {
+      simple(MSTRING, VRuntime("$concat", parts.map(|p| as_(p, MSTRING)), NoWait))
+    }
+    XLoop(vars, inits, body) -> {
+      starts = inits.map(go)
+      types = starts.map(type_of)
+      label = fresh("loop")
+      own = vars.zip(types).map(|(x, t)| Var(x, t))
+      outer = st().around
+      run = || {
+        own.each(|v| {
+          upd(
+            |s| St(
+              locals: s.locals.insert(v.name, if is_void(v.ty) { UNIT } else { AVar(v) }),
+              ..s,
+            ),
+          )
+        })
+        upd(|s| St(around: Some(Turn(label, types)), ..s))
+        value(shapes, body, want, tail)
+      }
+      (seqs, ty) = branches(shapes, [run], want, Yield)
+      upd(|s| St(around: outer, ..s))
+      (dst, o) = slot("r", ty)
+      inner = seqs.head().or(Seq([], Unreachable))
+      put(Repeat(dst, label, own.filter(|v| !is_void(v.ty)), starts.filter_map(given), inner))
+      if !yields(inner) { finish(Unreachable) }
+      o
+    }
+    XRecur(args) -> {
+      st().around match {
+        Some(turn) -> go_round(shapes, turn, args)
+        None       -> problem("a turn without a loop")
+      }
+      UNIT
+    }
+    XFail(err) -> {
+      o = coerce(shapes, go(err), MAny)
+      thrown(o)
+      UNIT
+    }
+    XUse(ev, name) -> {
+      table = as_(ev, MEvidence)
+      ty = shapes.effects.get(name).map(|f| MCap([f]))
+      simple(or_unknown(ty, "the effect #{name}"), VUse(table, name))
+    }
+    XProvide(base, bindings) -> {
+      table = base.map(|b| as_(b, MEvidence)).or(ANone(MEvidence))
+      hs = bindings.map(|(name, h)| {
+        ty = shapes.effects.get(name).map(|f| MCap([f]))
+        (name, as_(h, or_unknown(ty, "the effect #{name}")))
+      })
+      if hs.is_empty() { table } else { simple(MEvidence, VProvide(table, hs)) }
+    }
+    XHandler(ops) -> want match {
+      Some(MCap([of])) -> {
+        fs = ops.map(|o| {
+          ty = or_unknown((shapes.op)(of, o.name), "the operation #{o.name}")
+          (o.name, as_(o.value, ty))
+        })
+        simple(MCap([of]), VHandler((shapes.base)(of).def, fs))
+      }
+      _ -> {
+        problem("a handler has no type")
+        UNIT
+      }
+    }
+    XOp(_, name, _) -> {
+      problem("the operation #{name} as a value")
+      UNIT
+    }
+    XFinally(body, cleanup, name) -> {
+      (seqs, ty) = branches(shapes, [|| value(shapes, body, want, False)], want, Yield)
+      inner = seqs.head().or(Seq([], Unreachable))
+      after = seq(
+        || {
+          go(cleanup)
+          ()
+        },
+        Yield(None),
+      )
+      (dst, o) = slot("r", ty)
+      put(Protect(dst, inner, after, name))
+      if !yields(inner) { finish(Unreachable) }
+      o
+    }
+  }
+}
+
+fn if_else(
+  shapes: Shapes,
+  cond: Operand,
+  yes: fn() -> Operand fails {} uses { State[St] },
+  no: fn() -> Operand fails {} uses { State[St] },
+  want: Option[Type],
+) -> Operand uses { State[St] } {
+  (seqs, ty) = branches(shapes, [yes, no], want, Yield)
+  seqs match {
+    [a, b] -> {
+      (dst, o) = slot("r", ty)
+      put(If(dst, cond, a, b))
+      if !yields(a) && !yields(b) { finish(Unreachable) }
+      o
+    }
+    _ -> UNIT
+  }
+}
+
+## Leaves with the error `o`, a value of `MAny`.
+fn thrown(o: Operand) -> () uses { State[St] } {
+  st().rescue match {
+    Some(label) -> leave(label, Some(o))
+    None        -> finish(Fail(o))
+  }
+}
+
+## Where the failure of a call goes.
+fn failure(fails: Bool) -> Edge uses { State[St] } {
+  if fails {
+    st().rescue match {
+      Some(label) -> {
+        if !is_over() { upd(|s| St(used: s.used.insert(label, True), ..s)) }
+        ToBlock(label)
+      }
+      None -> ToCaller
+    }
+  } else {
+    Never
+  }
+}
+
+fn go_round(shapes: Shapes, turn: Turn, args: List[Expr]) -> () uses { State[St] } {
+  os = all_used_as(shapes, args, turn.types)
+  finish(Again(turn.label, os.filter_map(given)))
+}
+
+fn variable(shapes: Shapes, x: String) -> Operand uses { State[St] } {
+  st().locals.get(x) match {
+    Some(o) -> o
+    None -> shapes.signatures.get(x) match {
+      Some((params, ret)) -> {
+        plain = if params.last() == Some(MEvidence) {
+          params.take(params.length() - 1)
+        } else {
+          params
+        }
+        simple(MFn(FnType(plain, ret, NO_SETS)), VFn(x))
+      }
+      None -> {
+        problem("`#{x}` is not known")
+        UNIT
+      }
+    }
+  }
+}
+
+fn called(
+  shapes: Shapes,
+  callee: Expr,
+  args: List[Expr],
+  fails: Bool,
+  wait: Wait,
+  want: Option[Type],
+  tail: Bool,
+) -> Operand uses { State[St] } {
+  callee match {
+    XVar(f) where f.starts_with("$") -> {
+      os = args.map(|a| value(shapes, a, None, False))
+      if f == "$causeRaise" {
+        result("c", MNever, VRuntime(f, os, wait), fails)
+      } else {
+        simple(or_unknown(want, "the runtime function #{f}"), VRuntime(f, os, wait))
+      }
+    }
+    XVar(f) where !st().locals.contains(f) -> {
+      own = st().own.and_then(|(name, turn)| if name == f { Some(turn) } else { None })
+      own match {
+        Some(turn) where tail -> {
+          go_round(shapes, turn, args)
+          UNIT
+        }
+        _ -> {
+          (types, ret) = shapes.signatures.get(f) match {
+            Some(found) -> found
+            None -> {
+              problem("a call of `#{f}`, which is not known")
+              ([], MUNIT)
+            }
+          }
+          os = all_used_as(shapes, args, types)
+          result("c", ret, VCall(Direct(f), os.filter_map(given), wait), fails)
+        }
+      }
+    }
+    XOp(target, name, _) -> {
+      h = value(shapes, target, None, False)
+      (of, ty) = type_of(h) match {
+        MCap([e]) -> ((shapes.base)(e).def, (shapes.op)(e, name))
+        _         -> (-1, None)
+      }
+      by_value(
+        shapes,
+        or_unknown(ty, "the operation #{name}"),
+        Operation(h, of, name),
+        args,
+        fails,
+        wait,
+      )
+    }
+    _ -> {
+      f = value(shapes, callee, None, False)
+      by_value(shapes, type_of(f), Indirect(f), args, fails, wait)
+    }
+  }
+}
+
+fn by_value(
+  shapes: Shapes,
+  ty: Type,
+  callee: Low.Callee,
+  args: List[Expr],
+  fails: Bool,
+  wait: Wait,
+) -> Operand uses { State[St] } {
+  ty match {
+    MFn(f) -> {
+      os = all_used_as(shapes, args, f.params)
+      # Whether there is a table is up to the call: the sets of a function that is held by a variable are not
+      # always known here.
+      ev = args.get(f.params.length()).map(|a| used_as(shapes, a, MEvidence))
+      result("c", f.ret, VCall(callee, with_table(os, ev.or(ANone(MEvidence))), wait), fails)
+    }
+    _ -> {
+      if !is_over() { problem("a call of #{key(ty, True)}") }
+      UNIT
+    }
+  }
+}
+
+fn result(hint: String, ty: Type, call: Value, fails: Bool) -> Operand uses { State[St] } {
+  o = bound(hint, ty, call, failure(fails))
+  if ty == MNever { finish(Unreachable) }
+  o
+}
+
+fn lambda(
+  shapes: Shapes,
+  params: List[String],
+  body: Expr,
+  suspends: Bool,
+  want: Option[Type],
+) -> Operand uses { State[St] } {
+  outer = st()
+  upd(|s| St(rescue: None, around: None, own: None, ..s))
+  (types, ev, ret) = want match {
+    Some(MFn(f)) -> (f.params, f.sets.ev, Some(f.ret))
+    _ -> (params.map(|p| or_unknown(shapes.names.get(p), "the parameter `#{p}`")), False, None)
+  }
+  n = types.length()
+  vars = params.take(n).zip(types).map(|(p, t)| Var(p, t))
+  table = Var(
+    params.get(n) match {
+      Some(p) where ev -> p
+      _                -> fresh("ev")
+    },
+    MEvidence,
+  )
+  run = || {
+    vars.append([table]).each(|v| param(shapes, v.name, v))
+    ret match {
+      Some(t) -> as_result(shapes, body, t)
+      None    -> value(shapes, body, None, True)
+    }
+  }
+  (seqs, found) = branches(shapes, [run], ret, Return)
+  upd(|s| St(rescue: outer.rescue, around: outer.around, own: outer.own, ..s))
+  ty = want match {
+    Some(MFn(f)) -> MFn(f)
+    _            -> MFn(FnType(types, found, NO_SETS))
+  }
+  simple(
+    ty,
+    VClosure(
+      vars.filter(|v| !is_void(v.ty)).append([table]),
+      ret.or(found),
+      seqs.head().or(Seq([], Unreachable)),
+      suspends,
+    ),
+  )
+}
+
+fn list(shapes: Shapes, elems: List[Expr], tail: Option[Expr], want: Option[Type]) -> Operand
+  uses { State[St] } {
+  (ty, first) = want match {
+    Some(MList(t)) -> (t, None)
+    _ -> elems.head() match {
+      Some(e) -> {
+        o = value(shapes, e, None, False)
+        (type_of(o), Some(o))
+      }
+      None -> (MNever, None)
+    }
+  }
+  os = first match {
+    Some(o) -> [o, ..elems.drop(1).map(|e| used_as(shapes, e, ty))]
+    None    -> elems.map(|e| used_as(shapes, e, ty))
+  }
+  if ty == MNever && elems.is_empty() && tail.is_some() {
+    tail.map(|t| value(shapes, t, want, False)).or(UNIT)
+  } else {
+    rest = tail.map(|t| used_as(shapes, t, MList(ty)))
+    simple(MList(ty), VList(os, rest))
+  }
+}
+
+fn literal(l: Lit, want: Option[Type]) -> Operand {
+  ALit(l, Typing.literal(l, want))
+}
+
+fn truth(b: Bool) -> Operand {
+  ALit(VBool(b), MBOOL)
+}
+
+fn operand_type(ty: OpTy) -> Option[Type] {
+  ty match {
+    OpInt    -> Some(MINT)
+    OpInt64  -> Some(MPrim(PInt64))
+    OpUInt8  -> Some(MPrim(PUInt8))
+    OpUInt   -> Some(MPrim(PUInt))
+    OpUInt64 -> Some(MPrim(PUInt64))
+    OpFloat  -> Some(MPrim(PFloat))
+    OpBool   -> Some(MBOOL)
+    OpString -> Some(MSTRING)
+    OpTag    -> None
+  }
+}
+
+fn operator_type(ty: Type) -> OpTy {
+  all = [OpInt, OpInt64, OpUInt8, OpUInt, OpUInt64, OpFloat, OpBool, OpString]
+  all.find(|o| operand_type(o) == Some(ty)).or(OpInt)
+}
+
+fn binary(shapes: Shapes, op: BinOp, ty: OpTy, l: Expr, r: Expr, tail: Bool) -> Operand
+  uses { State[St] } {
+  if op == BAnd || op == BOr {
+    a = used_as(shapes, l, MBOOL)
+    right = || {
+      if op == BAnd { refine(l) }
+      value(shapes, r, Some(MBOOL), tail)
+    }
+    if op == BAnd {
+      if_else(shapes, a, right, || truth(False), Some(MBOOL))
+    } else {
+      if_else(shapes, a, || truth(True), right, Some(MBOOL))
+    }
+  } else {
+    operand_type(ty) match {
+      Some(t) -> {
+        a = used_as(shapes, l, t)
+        b = used_as(shapes, r, t)
+        out = if [BAdd, BSub, BMul, BDiv, BRem].any(|o| o == op) { t } else { MBOOL }
+        simple(out, VPrim(op, ty, a, b))
+      }
+      None -> {
+        a = simple(MINT, VTag(value(shapes, l, None, False)))
+        b = simple(MINT, VTag(value(shapes, r, None, False)))
+        simple(MBOOL, VPrim(op, OpInt, a, b))
+      }
+    }
+  }
+}
+
+fn runtime(shapes: Shapes, name: String, args: List[Expr], want: Option[Type]) -> Operand
+  uses { State[St] } {
+  os = args.enumerate().map(|(i, a)| {
+    inner = want match {
+      Some(MNamed(_, [t])) where name == "$cellNew" && i == 0 -> Some(t)
+      _                                                       -> None
+    }
+    o = value(shapes, a, inner, False)
+    inner.map(|t| coerce(shapes, o, t)).or(o)
+  })
+  held = os.head().map(type_of) match {
+    Some(MNamed(_, [t])) -> Some(t)
+    _                    -> None
+  }
+  (all, ty) = name match {
+    "$cellNew"                        -> (os, (shapes.cell)(os.head().map(type_of).or(MUNIT)))
+    "$cellGet"                        -> (os, or_unknown(held, "the value of a cell"))
+    "$cellSet" -> {
+      new = os.enumerate().map(|(i, o)| {
+        if i == 1 { held.map(|t| coerce(shapes, o, t)).or(o) } else { o }
+      })
+      (new, MUNIT)
+    }
+    "$assertFail"                     -> (os, MNever)
+    "$assertCmp"                      -> (os, MNever)
+    "$debugPrint"                     -> (os, MUNIT)
+    "$arrayToList" -> {
+      ty = os.head().map(type_of) match {
+        Some(MArray(t)) -> Some(MList(t))
+        _               -> None
+      }
+      (os, or_unknown(ty, "the array"))
+    }
+    _ where name.starts_with("$show") -> (os, MSTRING)
+    _                                 -> (os, or_unknown(want, "the runtime function #{name}"))
+  }
+  o = simple(ty, VRuntime(name, all, NoWait))
+  if ty == MNever { finish(Unreachable) }
+  o
+}
+
+# ---------------------------------------------------------------------------------------------
+# Fields and patterns
+
+fn field(shapes: Shapes, base: Expr, o: Operand, name: String) -> Operand uses { State[St] } {
+  ty = type_of(o)
+  found = base match {
+    XVar(x) -> st().known.get(x)
+    _       -> None
+  }
+  k = if found.is_some() { found } else { (shapes.only)(ty) }
+  at = k.and_then(|k| {
+    k.fields.zip((shapes.fields)(k, ty)).enumerate().find(|(_, (f, _))| f == name).map(
+      |(i, (_, t))| (k, i, t),
+    )
+  })
+  at match {
+    Some((k, i, t)) -> simple(t, VField(o, k, i))
+    None -> {
+      if !is_over() { problem("the field #{name} of #{key(ty, True)}") }
+      UNIT
+    }
+  }
+}
+
+fn know(e: Expr, pat: Pat) -> () uses { State[St] } {
+  (e, pat) match {
+    (XVar(x), QCtor(k, _)) -> upd(|s| St(known: s.known.insert(x, k), ..s))
+    (XTyped(v, _), _)      -> know(v, pat)
+    _                      -> ()
+  }
+}
+
+## What is known where the test `e` is true (`Core.Typing`).
+fn refine(e: Expr) -> () uses { State[St] } {
+  e match {
+    XMatch(v, [Arm(pat:, body: XLit(VBool(True)), ..), Arm(pat: QWild, ..)]) -> know(v, pat)
+    _                                                                        -> ()
+  }
+}
+
+## Whether the pattern matches every value of its type.
+fn is_sure(pat: Pat) -> Bool {
+  pat match {
+    QWild          -> True
+    QBind(_)       -> True
+    QLit(l) -> l match {
+      VUnit -> True
+      _     -> False
+    }
+    QCtor(k, args) -> k.is_only && !k.is_error && args.all(is_sure)
+    QTuple(ps)     -> ps.all(is_sure)
+    QList(..)      -> False
+  }
+}
+
+## Whether the pattern only looks at the constructor.
+fn is_flat(pat: Pat) -> Bool {
+  pat match {
+    QCtor(k, args) -> !k.is_only && !k.is_error && args.all(is_sure)
+    QWild          -> True
+    QBind(_)       -> True
+    _              -> False
+  }
+}
+
+fn matched(
+  shapes: Shapes,
+  scrutinee: Expr,
+  arms: List[Arm],
+  want: Option[Type],
+  tail: Bool,
+) -> Operand uses { State[St] } {
+  o = value(shapes, scrutinee, None, False)
+  body = |a: Arm| value(shapes, a.body, want, tail)
+  no_guards = arms.all(|a| a.guard.is_none())
+  arms match {
+    [only] where no_guards -> {
+      know(scrutinee, only.pat)
+      test(shapes, only.pat, o, None)
+      body(only)
+    }
+    _ where no_guards && type_of(o) != MAny && arms.all(|a| is_flat(a.pat)) -> {
+      # Nothing gets to an arm after one that matches everything.
+      n = arms.find_index(|a| is_sure(a.pat)).map(|i| i + 1).or(arms.length())
+      (seqs, ty) = branches(
+        shapes,
+        arms.take(n).map(|a| {
+          || {
+            know(scrutinee, a.pat)
+            test(shapes, a.pat, o, None)
+            body(a)
+          }
+        }),
+        want,
+        Yield,
+      )
+      none: List[Case] = []
+      (cases, other) = arms.zip(seqs).fold((none, None), |(cases, other), (a, s)| {
+        a.pat match {
+          QCtor(k, _) -> if cases.any(|c| c.ctor.name == k.name) {
+            (cases, other)
+          } else {
+            ([Case(k, s), ..cases], other)
+          }
+          _ -> (cases, Some(s))
+        }
+      })
+      (dst, r) = slot("r", ty)
+      put(Switch(dst, o, cases.reverse(), other))
+      if !seqs.any(yields) { finish(Unreachable) }
+      r
+    }
+    _ -> in_turn(shapes, scrutinee, o, arms, no_guards, want, tail, || finish(Unreachable))
+  }
+}
+
+## Tries the arms one after another, and does `none` when none matches. `covers` tells that the last one matches
+## what the others do not.
+fn in_turn(
+  shapes: Shapes,
+  scrutinee: Expr,
+  o: Operand,
+  arms: List[Arm],
+  covers: Bool,
+  want: Option[Type],
+  tail: Bool,
+  none: fn() -> () fails {} uses { State[St] },
+) -> Operand uses { State[St] } {
+  done = fresh("match")
+  n = arms.length()
+  outer = st()
+  upd(|s| St(stmts: [], end: None, ..s))
+  ty = arms.enumerate().fold(want, |ty, (i, a)| {
+    if is_over() {
+      ty
+    } else {
+      is_last = covers && i == n - 1
+      next = fresh("next")
+      run = || {
+        know(scrutinee, a.pat)
+        test(shapes, a.pat, o, if is_last { None } else { Some(next) })
+        a.guard match {
+          Some(g) -> otherwise(used_as(shapes, g, MBOOL), next)
+          None    -> ()
+        }
+        value(shapes, a.body, want, tail)
+      }
+      (seqs, found) = branches(shapes, [run], ty, |v| Break(done, v))
+      s = seqs.head().or(Seq([], Unreachable))
+      s.end match {
+        Break(label, _) -> upd(|t| St(used: t.used.insert(label, True), ..t))
+        _               -> ()
+      }
+      put(Block(None, next, s))
+      if !st().used.contains(next) { finish(Unreachable) }
+      if found == MNever { ty } else { Some(found) }
+    }
+  })
+  if !is_over() { none() }
+  inner = st()
+  upd(|s| St(stmts: outer.stmts, end: outer.end, known: outer.known, ..s))
+  (dst, r) = slot("r", ty.or(MNever))
+  put(Block(dst, done, Seq(inner.stmts.reverse(), inner.end.or(Unreachable))))
+  if !st().used.contains(done) { finish(Unreachable) }
+  r
+}
+
+## Leaves for `label` unless `cond`.
+fn otherwise(cond: Operand, label: String) -> () uses { State[St] } {
+  no = seq(|| leave(label, None), Unreachable)
+  put(If(None, cond, Seq([], Yield(None)), no))
+}
+
+## Binds the variables of the pattern to the parts of `o`. Leaves for `next` when it does not match; without
+## one, it is known to.
+fn test(shapes: Shapes, pat: Pat, o: Operand, next: Option[String]) -> () uses { State[St] } {
+  ty = type_of(o)
+  check = |v: Value| next match {
+    Some(label) -> otherwise(simple(MBOOL, v), label)
+    None        -> ()
+  }
+  pat match {
+    QWild    -> ()
+    QBind(x) -> as_local(shapes, x, o)
+    QLit(l) -> l match {
+      VUnit -> ()
+      VBool(b) -> next match {
+        None -> ()
+        Some(label) -> {
+          v = coerce(shapes, o, MBOOL)
+          otherwise(if b { v } else { simple(MBOOL, VUnary(UNot, OpBool, v)) }, label)
+        }
+      }
+      _ -> {
+        lit = literal(l, Some(ty))
+        check(VPrim(BEq, operator_type(type_of(lit)), coerce(shapes, o, type_of(lit)), lit))
+      }
+    }
+    QCtor(k, args) -> {
+      v = if ty == MAny {
+        if k.is_error { check(VIsError(o, k)) }
+        coerce(shapes, o, or_unknown((shapes.made)(k), "the pattern #{k.name}"))
+      } else {
+        o
+      }
+      if !k.is_only && !(ty == MAny && k.is_error) {
+        next match {
+          Some(_) -> {
+            tag = simple(MINT, VTag(v))
+            check(VPrim(BEq, OpInt, tag, ALit(VInt("#{k.tag}"), MINT)))
+          }
+          None -> ()
+        }
+      }
+      args.zip((shapes.fields)(k, type_of(v))).enumerate().each(|(i, (p, t))| {
+        part(shapes, p, t, VField(v, k, i), next)
+      })
+    }
+    QTuple(ps) -> ty match {
+      MTuple(ts) -> ps.zip(ts).enumerate().each(|(i, (p, t))| {
+        part(shapes, p, t, VElement(o, i), next)
+      })
+      _ -> problem("a pattern of a tuple is of a value without its type")
+    }
+    QList(ps, rest) -> ty match {
+      MList(t) -> {
+        last = ps.fold(o, |l, p| {
+          empty = next match {
+            Some(_) -> simple(MBOOL, VIsEmpty(l))
+            None    -> truth(False)
+          }
+          next match {
+            Some(label) -> otherwise(simple(MBOOL, VUnary(UNot, OpBool, empty)), label)
+            None        -> ()
+          }
+          part(shapes, p, t, VHead(l), next)
+          simple(ty, VTail(l))
+        })
+        rest match {
+          Some(p) -> test(shapes, p, last, next)
+          None    -> check(VIsEmpty(last))
+        }
+      }
+      _ -> problem("a pattern of a list is of a value without its type")
+    }
+  }
+}
+
+## Matches a part of a value, which is read only if the pattern looks at it.
+fn part(shapes: Shapes, pat: Pat, ty: Type, read: Value, next: Option[String]) -> ()
+  uses { State[St] } {
+  pat match {
+    QWild -> ()
+    _ -> {
+      o = if is_void(ty) { UNIT } else { simple(ty, read) }
+      test(shapes, pat, o, next)
+    }
+  }
+}
+
+## `body escape { arms }`: a failure in the body leaves a block with the error, which the arms look at. One that
+## no arm catches goes on outside.
+fn escaped(shapes: Shapes, body: Expr, arms: List[Arm], want: Option[Type], tail: Bool) -> Operand
+  uses { State[St] } {
+  (done, caught) = (fresh("escape"), fresh("caught"))
+  outer = st()
+  upd(|s| St(stmts: [], end: None, rescue: Some(caught), ..s))
+  (seqs, first) = branches(shapes, [|| value(shapes, body, want, False)], want, |v| Break(done, v))
+  upd(|s| St(rescue: outer.rescue, ..s))
+  inner = seqs.head().or(Seq([], Unreachable))
+  inner.end match {
+    Break(label, _) -> upd(|s| St(used: s.used.insert(label, True), ..s))
+    _               -> ()
+  }
+  (dst, err) = slot("err", MAny)
+  put(Block(dst, caught, inner))
+  if !st().used.contains(caught) { finish(Unreachable) }
+  goal = if want.is_some() || first != MNever { Some(first) } else { None }
+  ty = if is_over() {
+    goal
+  } else {
+    r = in_turn(shapes, XStop, err, arms, False, goal, tail, || thrown(err))
+    t = if is_over() { goal } else { Some(goal.or(type_of(r))) }
+    if !is_over() { leave(done, given(t.map(|t| coerce(shapes, r, t)).or(r))) }
+    t
+  }
+  whole = st()
+  upd(|s| St(stmts: outer.stmts, end: outer.end, known: outer.known, ..s))
+  (to, o) = slot("r", ty.or(MNever))
+  put(Block(to, done, Seq(whole.stmts.reverse(), whole.end.or(Unreachable))))
+  if !st().used.contains(done) { finish(Unreachable) }
+  o
+}

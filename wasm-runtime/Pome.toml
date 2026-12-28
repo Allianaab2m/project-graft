@@ -1,0 +1,5 @@
+[pome]
+name = "github.com/Allianaab2m/project-graft/wasm-runtime"
+version = "0.1.0"
+emela = "0.29.3"
+module = "WasmRuntime"

@@ -1,0 +1,365 @@
+## Writes the reference counts: `Dup` and `Drop` so that every reference is given up exactly once on every way.
+## Follows the rules of `heap/rc.rs` of emela-lir, without borrowed parameters.
+##
+## Who owns what:
+##
+## - A variable owns a reference from its definition: parameters, the variables of loops, results, errors.
+## - The record of a function that was lifted (its first parameter) is kept by the caller.
+## - What is read out of a value (`is_view`) owns nothing until a `Dup` right after, which is there if it is
+##   used later: the value may be given up before that.
+## - The arguments of a call, and what is put into a value, are given away, however a call comes back. A `Dup`
+##   comes before if the variable is needed later.
+## - The host, the runtime and everything else only look at what they get, except `gives_away`.
+##
+## The code is walked from its end, with the variables that are needed later. A variable is given up right after
+## its last use, or where a way begins that does not use it. So on every way, what a variable owns is there
+## exactly as long as the variable is needed.
+import Std.Map
+import Std.Map.{Map}
+import Core.Mono.{MBOOL, MEvidence, MINT, MNever, MPrim, MUNIT, Type}
+import Check.Ty.{PFloat, PInt64, PUInt, PUInt64, PUInt8}
+import Low.{
+  AVar,
+  Again,
+  Block,
+  Break,
+  Case,
+  Code,
+  Constant,
+  Counted,
+  Direct,
+  Drop,
+  Dup,
+  Fail,
+  Function,
+  Handled,
+  Host,
+  If,
+  Indirect,
+  Lands,
+  Let,
+  Module,
+  Operand,
+  Operation,
+  Protect,
+  Repeat,
+  Return,
+  Seq,
+  Stmt,
+  Switch,
+  Term,
+  Unreachable,
+  Unwind,
+  VBox,
+  VCall,
+  VCaptured,
+  VElement,
+  VField,
+  VHandler,
+  VHead,
+  VList,
+  VMake,
+  VProvide,
+  VRecord,
+  VRuntime,
+  VTail,
+  VTuple,
+  VUnbox,
+  VUse,
+  Value,
+  Var,
+  Yield,
+  operands,
+}
+
+type Cx(
+  ## The functions of the host, which keep nothing that they get.
+  hosts: Map[String, Bool],
+  ## Blocks and loops → what is needed where a way to them leads.
+  labels: Map[String, Map[String, Var]],
+)
+
+pub fn count(m: Module) -> Module {
+  hosts = hosts_of(m)
+  Module(functions: m.functions.map(|f| function(Cx(hosts, Map.empty()), f)), stage: Counted, ..m)
+}
+
+pub fn hosts_of(m: Module) -> Map[String, Bool] {
+  none: Map[String, Bool] = Map.empty()
+  m.functions.fold(none, |all, f| {
+    f.body match {
+      Host(..) -> all.insert(f.name, True)
+      _        -> all
+    }
+  })
+}
+
+## Whether values of the type are references.
+pub fn is_reference(ty: Type) -> Bool {
+  ty match {
+    MPrim(p) -> !(
+      ty == MINT
+        || ty == MBOOL
+        || ty == MUNIT
+        || p == PInt64
+        || p == PUInt8
+        || p == PUInt
+        || p == PUInt64
+        || p == PFloat
+    )
+    MNever -> False
+    _      -> True
+  }
+}
+
+## Whether it is the record of a function that does not suspend, which its caller keeps.
+pub fn is_kept(v: Var) -> Bool {
+  v.name == "env%"
+}
+
+## Whether it is the record of a function that suspends. Its caller keeps it until the function comes back, so the
+## function takes a reference first if it uses it.
+pub fn is_lent(v: Var) -> Bool {
+  v.name == "own%"
+}
+
+fn is_counted(v: Var) -> Bool {
+  is_reference(v.ty) && !is_kept(v)
+}
+
+fn counted(os: List[Operand]) -> List[Var] {
+  os.filter_map(|o| {
+    o match {
+      AVar(v) where is_counted(v) -> Some(v)
+      _                           -> None
+    }
+  })
+}
+
+## Whether the value is read out of another one, which goes on holding it.
+pub fn is_view(v: Value) -> Bool {
+  v match {
+    VField(..)    -> True
+    VElement(..)  -> True
+    VHead(_)      -> True
+    VTail(_)      -> True
+    VCaptured(..) -> True
+    VUse(..)      -> True
+    VUnbox(_)     -> True
+    _             -> False
+  }
+}
+
+## The operands whose reference the value takes, and those that it looks at.
+pub fn gives_away(hosts: Map[String, Bool], v: Value) -> (List[Operand], List[Operand]) {
+  all = operands(v)
+  v match {
+    VCall(Direct(f), args, _)        -> if hosts.contains(f) { ([], args) } else { (args, []) }
+    VCall(Indirect(f), args, _)      -> (args, [f])
+    VCall(Operation(h, ..), args, _) -> (args, [h])
+    VRuntime(name, args, _) -> name match {
+      "$cellNew"       -> (args, [])
+      "$cellSet"       -> (args.drop(1), args.take(1))
+      # Written in place when nothing else holds it.
+      "$arraySet"      -> (args.take(1), args.drop(1))
+      "$defectResume"  -> (args, [])
+      "$releaseFailed" -> (args.take(1), args.drop(1))
+      _                -> ([], args)
+    }
+    VMake(..)                        -> (all, [])
+    VTuple(_)                        -> (all, [])
+    VList(..)                        -> (all, [])
+    VRecord(..)                      -> (all, [])
+    VProvide(..)                     -> (all, [])
+    VHandler(..)                     -> (all, [])
+    VBox(_)                          -> (all, [])
+    _                                -> ([], all)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Sets of variables
+
+fn none() -> Map[String, Var] {
+  Map.empty()
+}
+
+fn with_all(s: Map[String, Var], vs: List[Var]) -> Map[String, Var] {
+  vs.fold(s, |m, v| m.insert(v.name, v))
+}
+
+fn union(a: Map[String, Var], b: Map[String, Var]) -> Map[String, Var] {
+  if a.size() < b.size() { with_all(b, a.values()) } else { with_all(a, b.values()) }
+}
+
+fn without(s: Map[String, Var], vs: List[Var]) -> Map[String, Var] {
+  vs.fold(s, |m, v| m.remove(v.name))
+}
+
+## A `Drop` for each variable of `have` that `keep` has not.
+fn drops(have: Map[String, Var], keep: Map[String, Var]) -> List[Stmt] {
+  have.values().filter(|v| !keep.contains(v.name)).map(Drop)
+}
+
+fn begin(more: List[Stmt], s: Seq) -> Seq {
+  if more.is_empty() { s } else { Seq(more.append(s.stmts), s.end) }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Code
+
+fn function(c: Cx, f: Function) -> Function {
+  body = f.body match {
+    Host(..)    -> f.body
+    Code(s)     -> Code(whole(c, f, s))
+    Constant(s) -> Constant(whole(c, f, s))
+  }
+  Function(body:, ..f)
+}
+
+fn whole(c: Cx, f: Function, s: Seq) -> Seq {
+  (body, needed) = sequence(c, s, none())
+  (lent, own) = f.params.filter(is_counted).partition(is_lent)
+  taken = lent.filter(|v| needed.contains(v.name)).map(Dup)
+  begin(taken.append(drops(with_all(none(), own), needed)), body)
+}
+
+## The sequence with its counts, and what is needed before it. `after` is needed where its `Yield` leads.
+fn sequence(c: Cx, s: Seq, after: Map[String, Var]) -> (Seq, Map[String, Var]) {
+  (last, needed) = ending(c, s.end, after)
+  s.stmts.reverse().fold((Seq(last, s.end), needed), |(done, needed), x| {
+    (new, before) = statement(c, x, needed)
+    (Seq(new.append(done.stmts), done.end), before)
+  })
+}
+
+## The statements before the end of a sequence, and what is needed before them.
+fn ending(c: Cx, t: Term, after: Map[String, Var]) -> (List[Stmt], Map[String, Var]) {
+  given = |v: Option[Operand]| v.map(|o| [o]).or([])
+  t match {
+    Yield(v)           -> taken(counted(given(v)), after)
+    Return(v)          -> taken(counted(given(v)), none())
+    Fail(e)            -> taken(counted([e]), none())
+    Break(label, v)    -> taken(counted(given(v)), c.labels.get(label).or(none()))
+    Again(label, args) -> taken(counted(args), c.labels.get(label).or(none()))
+    Unwind             -> ([], none())
+    Unreachable        -> ([], none())
+  }
+}
+
+## The `Dup`s before the references of `vs` are given away where `keep` is still needed.
+fn taken(vs: List[Var], keep: Map[String, Var]) -> (List[Stmt], Map[String, Var]) {
+  nothing: List[Stmt] = []
+  (dups, _) = vs.fold((nothing, keep), |(dups, held), v| {
+    if held.contains(v.name) { ([Dup(v), ..dups], held) } else { (dups, held.insert(v.name, v)) }
+  })
+  (dups, with_all(keep, vs))
+}
+
+## The statement with its counts, and what is needed before it.
+fn statement(c: Cx, x: Stmt, after: Map[String, Var]) -> (List[Stmt], Map[String, Var]) {
+  # The variable that it defines, given up at once if nothing needs it.
+  result = |dst: Option[Var]| dst match {
+    Some(d) where is_counted(d) && !after.contains(d.name) -> [Drop(d)]
+    _                                                      -> []
+  }
+  rest = |dst: Option[Var]| without(after, dst.map(|d| [d]).or([]))
+  # Ways that all begin with the variables that one of them needs.
+  ways = |all: List[(Seq, Map[String, Var])], more: List[Var]| {
+    needed = all.fold(with_all(none(), more), |m, (_, n)| union(m, n))
+    (all.map(|(s, n)| begin(drops(needed, n), s)), needed)
+  }
+  x match {
+    Let(dst, v, lands) -> {
+      (away, seen) = gives_away(c.hosts, v)
+      given = counted(away)
+      looked = counted(seen)
+      needed = rest(dst)
+      failed = lands.failure match {
+        Handled(e, s) -> {
+          (body, n) = sequence(c, s, none())
+          unused = if n.contains(e.name) { [] } else { [Drop(e)] }
+          Some((e, begin(unused, body), without(n, [e])))
+        }
+        _ -> None
+      }
+      defect = lands.defect.map(|s| sequence(c, s, none()))
+      # Everything that a way on needs, or that is looked at, is there when the value comes back.
+      owned = with_all(
+        union(
+          union(needed, failed.map(|(_, _, n)| n).or(none())),
+          defect.map(|(_, n)| n).or(none()),
+        ),
+        looked,
+      )
+      (dups, before) = taken(given, owned)
+      failure = failed match {
+        Some((e, s, n)) -> Handled(e, begin(drops(owned, n), s))
+        None            -> lands.failure
+      }
+      to = Lands(failure, defect.map(|(s, n)| begin(drops(owned, n), s)), None)
+      own = dst match {
+        Some(d) where is_counted(d) && is_view(v) -> if after.contains(d.name) {
+          [Dup(d)]
+        } else {
+          []
+        }
+        _ -> result(dst)
+      }
+      (dups.append([Let(dst, v, to)]).append(own).append(drops(owned, needed)), before)
+    }
+    If(dst, cond, t, f) -> {
+      needed = rest(dst)
+      (seqs, before) = ways([sequence(c, t, needed), sequence(c, f, needed)], [])
+      seqs match {
+        [a, b] -> ([If(dst, cond, a, b), ..result(dst)], before)
+        _      -> ([x], after)
+      }
+    }
+    Switch(dst, on, cases, other) -> {
+      needed = rest(dst)
+      all = cases.map(|k| sequence(c, k.body, needed)).append(
+        other.map(|s| [sequence(c, s, needed)]).or([]),
+      )
+      (seqs, before) = ways(all, counted([on]))
+      new = cases.zip(seqs).map(|(k, s)| Case(k.ctor, s))
+      ([Switch(dst, on, new, other.and_then(|_| seqs.last())), ..result(dst)], before)
+    }
+    Block(dst, label, body) -> {
+      needed = rest(dst)
+      inside = Cx(labels: c.labels.insert(label, needed), ..c)
+      (s, before) = sequence(inside, body, needed)
+      ([Block(dst, label, s), ..result(dst)], before)
+    }
+    Repeat(dst, label, vars, inits, body) -> {
+      needed = rest(dst)
+      own = vars.filter(is_counted)
+      (s, inside) = settled(c, label, body, own, needed, none())
+      start = begin(drops(with_all(none(), own), inside), s)
+      (dups, before) = taken(counted(inits), without(inside, own))
+      (dups.append([Repeat(dst, label, vars, inits, start), ..result(dst)]), before)
+    }
+    Protect(..) -> ([x], after)
+    Dup(_)      -> ([x], after)
+    Drop(_)     -> ([x], after)
+  }
+}
+
+## The body of a loop, where each turn needs what the next one does. `head` is what is known to be needed at
+## its start.
+fn settled(
+  c: Cx,
+  label: String,
+  body: Seq,
+  own: List[Var],
+  after: Map[String, Var],
+  head: Map[String, Var],
+) -> (Seq, Map[String, Var]) {
+  (s, inside) = sequence(Cx(labels: c.labels.insert(label, head), ..c), body, after)
+  found = without(inside, own)
+  if found.size() == head.size() {
+    (s, inside)
+  } else {
+    settled(c, label, body, own, after, union(found, head))
+  }
+}

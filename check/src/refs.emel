@@ -1,0 +1,946 @@
+## References to definitions: the instantiation of their declared types with what that requires of the
+## type arguments, the capability sets that a reference stands for (`[type.rules]`), and the type
+## arguments of handlers at the items of a `with` or a layer. Follows `body/refs.rs`,
+## `body/capabilities.rs` and parts of `body/{items,members,with,handlers}.rs` of the reference type
+## checker.
+import IntMap
+import IntMap.{IntMap}
+import Std.State.{State}
+import BodyState.{
+  Body,
+  ByBound,
+  ByCallback,
+  DeferredRef,
+  Env,
+  Group,
+  Here,
+  InstanceSet,
+  ItemInst,
+  Items,
+  Later,
+  RowDiff,
+  SelfObligation,
+  SetObligation,
+  TraitObligation,
+  Typed,
+  coerce_at,
+  def_params,
+  fresh_row,
+  group,
+  here,
+  in_handler,
+  items,
+  lower_type,
+  pending_of,
+  type_of,
+  typed,
+  upd_group,
+  upd_here,
+  upd_items,
+  upd_later,
+  upd_typed,
+}
+import Facts.{
+  Facts,
+  Findings,
+  bound_effect,
+  con_def,
+  decl_caps,
+  def_of,
+  expr_of,
+  external_module,
+  handler_has_parens,
+  is_provided_by_host,
+  item_of,
+  kind_of,
+  local_of,
+  name_of,
+  prelude_def,
+  problem,
+  pure_form,
+  report,
+  res_def,
+  type_ref,
+  unsupported,
+  with_help,
+  with_note,
+}
+import Hir.{
+  EPath,
+  HandlerKind,
+  ICtor,
+  IFn,
+  IHandler,
+  Res,
+  ResDef,
+  ResLocal,
+  SourceModule,
+  Span,
+  TraitFnKind,
+  WithItem,
+}
+import Infer
+import Infer.{Infer, Lambda, add_subset_of, fresh_args, new_row_var, same_tag, shallow_resolve}
+import Layer
+import Signature.{base_of, handler_effect_of, label_base, provides, sig_of}
+import Traits.{not_implemented, unsatisfied, Unsatisfied}
+import Ty.{
+  CapElem,
+  Caps,
+  EMPTY_ROW,
+  Effects,
+  Errors,
+  FLOAT,
+  FnTy,
+  IMMEDIATE,
+  ItemCap,
+  NamedCap,
+  OPENED_IN_INIT,
+  PURE,
+  QuantCap,
+  RBound,
+  RCap,
+  ROf,
+  RTag,
+  RVar,
+  RigidCap,
+  Row,
+  RowElem,
+  SelfCap,
+  SetKind,
+  SetParamKind,
+  Tag,
+  Ty,
+  TyBound,
+  TyCap,
+  TyError,
+  TyFn,
+  TyNamed,
+  TyParam,
+  TySet,
+  TyVar,
+  caps_in,
+  caps_of,
+  child_types,
+  flat_map_row,
+  func,
+  insert,
+  is_empty_row,
+  is_quantified,
+  map_args,
+  map_children,
+  row_of,
+  row_vars,
+  substitute,
+  substitute_row,
+  tag_row,
+  union,
+  var_row,
+}
+import Tylower.{handler_params, set_kind}
+
+# ---------------------------------------------------------------------------------------------
+# Instantiation
+
+## The type of a reference to `def`, with the types and sets put for its type parameters. Both are
+## empty where nothing is instantiated: a definition without type parameters, one of the group without
+## a declared type and without written type parameters, and a definition's references to itself.
+pub fn instantiate_def(g: Env, def: Int, span: Span) -> (Ty, List[Ty], List[Row])
+  uses { State[Body], State[Infer], State[Findings] } {
+  sig_of(g.sigs, def) match {
+    Some(sig) -> {
+      params = sig.scheme.params
+      if params.is_empty() {
+        (anchor_names(g, sig.scheme.ty), [], [])
+      } else {
+        (tys, rows) = fresh_args(params)
+        require_sets(g, def, params, rows, span)
+        require_traits(params, tys, span)
+        require_known_self(g, def, params, sig.scheme.ty, tys, span)
+        (anchor_names(g, substitute(sig.scheme.ty, tys, rows)), tys, rows)
+      }
+    }
+    None -> pending_of(def) match {
+      Some(p) where here().def == def || p.params.is_empty() -> (p.ty, [], [])
+      # Its type parameters only mean something inside the definition, so another definition puts fresh
+      # variables for them. The parts not known yet may turn out to be those type parameters, so they
+      # are fresh too, and are compared once the group is inferred.
+      Some(p) -> {
+        ty = Infer.resolve(p.ty)
+        (args, rows) = fresh_args(p.params)
+        require_sets(g, def, p.params, rows, span)
+        require_traits(p.params, args, span)
+        (freshened, _) = freshen(substitute(ty, args, rows), IntMap.empty())
+        instance = own_sets(ty, freshened, args, rows)
+        upd_group(
+          |s| Group(deferred: [DeferredRef(def, args, rows, instance, span), ..s.deferred], ..s),
+        )
+        (instance, args, rows)
+      }
+      None -> {
+        report(unsupported(Some(span), "reference to this kind of definition"))
+        (TyError, [], [])
+      }
+    }
+  }
+}
+
+## Replaces the undetermined type variables with fresh ones, consistently.
+fn freshen(ty: Ty, known: IntMap[Ty]) -> (Ty, IntMap[Ty]) uses { State[Infer] } {
+  vars = Infer.free_vars(ty)
+  fresh = vars.fold(known, |m, v| if m.contains(v) { m } else { m.insert(v, Infer.new_var()) })
+  (if vars.is_empty() { ty } else { put_vars(Infer.resolve(ty), fresh) }, fresh)
+}
+
+fn put_vars(ty: Ty, fresh: IntMap[Ty]) -> Ty {
+  ty match {
+    TyVar(v) -> fresh.get(v).or(ty)
+    _        -> map_children(ty, |child| put_vars(child, fresh))
+  }
+}
+
+## Gives the reference's function type `instance` its own E and R where those of the referenced
+## definition (`ty`) are inferred. Their solutions can name that definition's type parameters and
+## invisible sets, so they are placed with the reference's arguments once solved.
+fn own_sets(ty: Ty, instance: Ty, args: List[Ty], rows: List[Row]) -> Ty
+  uses { State[Body], State[Infer] } {
+  (ty, instance) match {
+    (TyFn(def_fn), TyFn(f)) -> {
+      place = |inferred: Row, kind: SetKind, as_it_is: Row| {
+        if row_vars(inferred).is_empty() {
+          as_it_is
+        } else {
+          own_set(inferred, kind, args, rows)
+        }
+      }
+      fails = place(def_fn.fails, Errors, f.fails)
+      uses_ = place(def_fn.uses, Effects, f.uses)
+      func(f.params, f.ret, fails, uses_)
+    }
+    _ -> instance
+  }
+}
+
+## A set variable that contains the solution of `inferred` with `args` and `rows` placed.
+fn own_set(inferred: Row, kind: SetKind, args: List[Ty], rows: List[Row]) -> Row
+  uses { State[Body], State[Infer] } {
+  v = new_row_var()
+  upd_group(|s| Group(instances: [InstanceSet(inferred, v, kind, args, rows), ..s.instances], ..s))
+  var_row(v)
+}
+
+## The type of a reference to a function value, with fresh set variables added to E and R: a function
+## may be used as one with a larger E and R, so functions with different ones can be combined in
+## branches and lists.
+pub fn open_fails(ty: Ty) -> Ty uses { State[Infer] } {
+  shallow_resolve(ty) match {
+    TyFn(f) -> {
+      fails = insert(f.fails, RVar(new_row_var()))
+      func(f.params, f.ret, fails, insert(f.uses, RVar(new_row_var())))
+    }
+    _ -> ty
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# What a reference requires
+
+pub fn add_trait_obligations(found: List[TraitObligation]) -> () uses { State[Body] } {
+  if !found.is_empty() {
+    upd_later(|l| Later(traits: found.append(l.traits), ..l))
+  }
+}
+
+fn obligations(
+  params: List[TyParam],
+  tys: List[Ty],
+  span: Span,
+  owner: Int,
+) -> List[TraitObligation] {
+  params.zip(tys).flat_map(|(p, ty)| p.traits.map(|t| TraitObligation(ty, t, span, owner, False)))
+}
+
+## The trait constraints of the type parameters `params` instantiated with `tys`.
+fn require_traits(params: List[TyParam], tys: List[Ty], span: Span) -> () uses { State[Body] } {
+  add_trait_obligations(obligations(params, tys, span, here().def))
+}
+
+## `ty` must satisfy the Prelude's trait `name`: an operand of `==` (Eq) or of a comparison (Ord), or
+## an interpolated value (Show). The comparison of Floats is built in.
+pub fn require_prelude_trait(g: Env, ty: Ty, name: String, span: Span) -> () uses { State[Body] } {
+  prelude_def(g.x, name) match {
+    Some(t) -> add_trait_obligations([TraitObligation(ty, t, span, here().def, name == "Ord")])
+    None    -> ()
+  }
+}
+
+## The `Self` of a trait function whose parameters do not mention it (`Parse.parse`): only the result
+## type picks the impl, so it must be known once the group is inferred (E3307).
+fn require_known_self(
+  g: Env,
+  def: Int,
+  params: List[TyParam],
+  ty: Ty,
+  tys: List[Ty],
+  span: Span,
+) -> () uses { State[Body] } {
+  if kind_of(g.x, def) == TraitFnKind {
+    (tys, params, ty) match {
+      ([self_ty, ..], [TyParam(traits: [trait_def, ..], ..), ..], TyFn(f)) -> {
+        if !f.params.any(|p| mentions(p, 0)) {
+          upd_later(|l| Later(selves: [SelfObligation(self_ty, trait_def, span), ..l.selves], ..l))
+        }
+      }
+      _ -> ()
+    }
+  }
+}
+
+fn mentions(ty: Ty, index: Int) -> Bool {
+  ty match {
+    TyBound(i) -> i == index
+    _          -> child_types(ty).any(|c| mentions(c, index))
+  }
+}
+
+## The sets put for set type parameters that have to be Immediate or Pure. The invisible sets of an
+## external function (`R(f)`) are those of its callbacks: the External of its module may be in them,
+## since the host calls them as a host side effect that a handler of that module gave it.
+fn require_sets(g: Env, def: Int, params: List[TyParam], rows: List[Row], span: Span) -> ()
+  uses { State[Body] } {
+  params.zip(rows).each(|(p, row)| {
+    pure = p.bounds.any(|b| b == PURE)
+    if pure || p.bounds.any(|b| b == IMMEDIATE) {
+      at = here()
+      callee = name_of(g.x, def)
+      external = item_of(g.x, def) match {
+        Some(IFn(f)) where f.is_external -> Some(f)
+        _                                -> None
+      }
+      is_callback = external.is_some() && p.name.contains("(")
+      form = if is_callback { external.and_then(pure_form) } else { None }
+      need = SetObligation(
+        row,
+        span,
+        at.def,
+        at.in_init.is_some(),
+        if is_callback { ByCallback(callee, form) } else { ByBound(p.name, callee) },
+        pure,
+        external.map(|f| is_borrowed(g.x, f, p.name)).or(False),
+        external.and_then(|_| {
+          def_of(g.x, def).module match {
+            SourceModule(m) -> g.x.program.externals.get(m)
+            _               -> None
+          }
+        }),
+      )
+      # A Pure set is Immediate, so Immediate is checked apart only for a callback of a pure fn, whose
+      # effects that are not Immediate are reported for it.
+      upd_later(
+        |l| Later(
+          pures: if pure { [need, ..l.pures] } else { l.pures },
+          immediate: if !pure || form.is_some() { [need, ..l.immediate] } else { l.immediate },
+          ..l,
+        ),
+      )
+    }
+  })
+}
+
+## Whether the parameter that the invisible set `set` (`R(f)`) belongs to is `@borrowed`.
+fn is_borrowed(x: Facts, f: Hir.FnItem, set: String) -> Bool {
+  f.sig.params.any(|p| {
+    name = local_of(x, p.local).name
+    p.borrowed.is_some() && (set.ends_with("(#{name})") || set.contains("(#{name}, "))
+  })
+}
+
+## Reports the `Self` of trait functions left undetermined (E3307).
+pub fn check_known_selves(g: Env, found: List[SelfObligation]) -> ()
+  uses { State[Infer], State[Findings] } {
+  found.each(|o| {
+    shallow_resolve(o.ty) match {
+      TyVar(_) -> report(
+        problem(
+          Some(o.span),
+          "E3307",
+          "cannot infer which impl of `#{name_of(g.x, o.trait_def)}` to use: add a type annotation",
+        ),
+      )
+      _ -> ()
+    }
+  })
+}
+
+## Checks trait constraints (E3302). A type parameter of the definition with the reference satisfies
+## what its own constraints imply.
+pub fn check_traits(g: Env, found: List[TraitObligation]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  found.each(|o| {
+    ty = Infer.resolve(o.ty)
+    if !(o.float_ok && ty == FLOAT) {
+      env = def_params(g, o.owner)
+      unsatisfied(g.x, g.traits, ty, o.trait_def, env, None) match {
+        # Unsolved sets of a function type say nothing here.
+        Some(e) -> report(
+          not_implemented(g.x, Some(o.span), Unsatisfied(ty: without_set_vars(e.ty), ..e), env),
+        )
+        None -> ()
+      }
+    }
+  })
+}
+
+fn without_set_vars(ty: Ty) -> Ty {
+  known = |row: Row| Row(
+    row.elems.filter(|e| {
+      e match {
+        RVar(_) -> False
+        _       -> True
+      }
+    }),
+  )
+  map_children(ty, without_set_vars) match {
+    TyFn(f) -> func(f.params, f.ret, known(f.fails), known(f.uses))
+    t       -> t
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Capability sets
+
+## The capability set of `use E` written as `expr`. An effect alias (and `(use E).op`) is the effect
+## itself, resolved at the call. A value of `use E` is a capability of the name E.
+pub fn use_caps(g: Env, expr: Int, tag: Tag) -> Row uses { State[Body], State[Infer] } {
+  if g.x.program.alias_uses.contains(expr) { Row([RTag(tag)]) } else { Row([anchor(g, tag)]) }
+}
+
+## The name of the effect of `tag` where the expression is: the named effect of the innermost `with`
+## of the same function that provides it by name, or the effect itself, which the caller provides.
+pub fn anchor(g: Env, tag: Tag) -> RowElem uses { State[Body], State[Infer] } {
+  anchor_in(g, here().providers, tag)
+}
+
+fn anchor_in(g: Env, providers: List[Option[(Int, List[Tag])]], tag: Tag) -> RowElem
+  uses { State[Infer] } {
+  providers match {
+    [Some((site, given)), ..outer] -> {
+      if given.any(|p| same_tag(p, tag)) {
+        RCap(CapElem(NamedCap(site, tag.def), name_of(g.x, tag.def), tag))
+      } else {
+        anchor_in(g, outer, tag)
+      }
+    }
+    _ -> RTag(tag)
+  }
+}
+
+## `ty`, the type of a reference, with each name of an effect in a capability set given to the `with`
+## that provides the effect at the reference.
+fn anchor_names(g: Env, ty: Ty) -> Ty uses { State[Body], State[Infer] } {
+  here().providers match {
+    [Some(_), ..] -> anchor_all(g, ty)
+    _             -> ty
+  }
+}
+
+fn anchor_all(g: Env, ty: Ty) -> Ty uses { State[Body], State[Infer] } {
+  in_row = |caps: Row| row_of(
+    caps.elems.map(|e| {
+      e match {
+        RTag(t) -> anchor(g, t)
+        _       -> e
+      }
+    }),
+  )
+  ty match {
+    TyCap(tags, caps) -> TyCap(tags.map(|t| map_args(t, |a| anchor_all(g, a))), in_row(caps))
+    TySet(Caps, caps) -> TySet(Caps, in_row(caps))
+    _                 -> map_children(ty, |child| anchor_all(g, child))
+  }
+}
+
+## The capability that the `item`-th item of a `with` makes, named by `name`.
+pub fn item_cap(site: Int, item: Int, name: String, tag: Tag) -> Row {
+  Row([RCap(CapElem(ItemCap(site, item), name, tag))])
+}
+
+## `ty` with each capability set in a position that only gives values replaced by a fresh set variable
+## that contains it. A variable then fits where capabilities of other `with`s are put together with it
+## (`[x, y]`). Positions inside function types are kept.
+pub fn fresh_caps(ty: Ty) -> Ty uses { State[Infer] } {
+  widened = |caps: Row| {
+    v = fresh_row()
+    add_subset_of(Caps, caps, v, Lambda)
+    v
+  }
+  shallow_resolve(ty) match {
+    TyCap(tags, caps) -> TyCap(tags, widened(caps))
+    TySet(Caps, caps) -> TySet(Caps, widened(caps))
+    TySet(kind, row)  -> TySet(kind, row)
+    TyFn(f)           -> TyFn(f)
+    t                 -> map_children(t, fresh_caps)
+  }
+}
+
+## `ty`, written where omitted clauses are empty, with each capability set given a fresh set variable:
+## a capability type written in an expression records the capabilities it is used with.
+pub fn infer_written_caps(ty: Ty) -> Ty uses { State[Infer] } {
+  ty match {
+    TyCap(tags, caps) where is_empty_row(caps) -> TyCap(
+      tags.map(|t| map_args(t, infer_written_caps)),
+      fresh_row(),
+    )
+    _ -> map_children(ty, infer_written_caps)
+  }
+}
+
+## The type of the lambda `binder` with its unknown sets quantified again, and in its R.
+pub fn requantify(ty: Ty, binder: Int) -> Ty uses { State[Infer] } {
+  ty match {
+    TyFn(f) -> {
+      params = f.params.map(|p| requantify_in(Infer.resolve(p), binder))
+      func(params, f.ret, f.fails, params.fold(f.uses, add_quantified))
+    }
+    _ -> ty
+  }
+}
+
+fn requantify_in(ty: Ty, binder: Int) -> Ty {
+  in_row = |row: Row| row_of(
+    row.elems.map(|e| {
+      e match {
+        RCap(CapElem(RigidCap(b, index), name, tag)) where b == binder -> RCap(
+          CapElem(QuantCap(index), name, tag),
+        )
+        _ -> e
+      }
+    }),
+  )
+  ty match {
+    TyCap(tags, caps) -> TyCap(tags, in_row(caps))
+    TySet(kind, caps) -> TySet(kind, in_row(caps))
+    TyFn(_)           -> ty
+    _                 -> map_children(ty, |c| requantify_in(c, binder))
+  }
+}
+
+fn add_quantified(row: Row, ty: Ty) -> Row {
+  own = |caps: Row| caps.elems.fold(row, |acc, e| {
+    e match {
+      RCap(CapElem(QuantCap(_), _, _)) -> insert(acc, e)
+      _                                -> acc
+    }
+  })
+  ty match {
+    TyCap(_, caps) -> own(caps)
+    TySet(_, caps) -> own(caps)
+    TyFn(_)        -> row
+    _              -> child_types(ty).fold(row, add_quantified)
+  }
+}
+
+## The capabilities in the types of the parameters of an init once its arguments are checked: what an
+## item of a `with`, or a handler member that is opened, captures.
+pub fn arg_caps(params: List[Ty]) -> Row uses { State[Body], State[Infer] } {
+  params.fold(EMPTY_ROW, |acc, p| union(acc, captured_by(p)))
+}
+
+## The capabilities that a value of type `ty` holds.
+pub fn captured_by(ty: Ty) -> Row uses { State[Body], State[Infer] } {
+  (out, in_fn_params) = caps_in(Infer.resolve(ty))
+  # Quantified sets and skolems are not capabilities.
+  in_fn_params.elems.fold(out, |acc, e| {
+    e match {
+      _ where is_quantified(e) -> acc
+      RVar(v) -> {
+        d = Infer.new_effect_row_var()
+        upd_group(|s| Group(diffs: [RowDiff(d, v, [], True), ..s.diffs], ..s))
+        insert(acc, RVar(d))
+      }
+      _                        -> insert(acc, e)
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Handlers
+
+## `ty`, the type `def` names, with its hidden capability sets replaced by fresh set variables.
+pub fn fresh_hidden_caps(g: Env, def: Int, ty: Ty) -> Ty uses { State[Infer] } {
+  (ty, decl_caps(g.x, def)) match {
+    (TyNamed(con, args), Some(caps)) -> TyNamed(
+      con,
+      args.enumerate().map(|(i, a)| if i >= caps.visible { TySet(Caps, fresh_row()) } else { a }),
+    )
+    _ -> ty
+  }
+}
+
+## The sets of the fields of a handler as they are in its operation bodies and release: the hidden set
+## type parameters of the handler's type. Each item of a `with` that runs the init decides them.
+pub fn field_sets(g: Env, handler_def: Int) -> List[RowElem] {
+  (decl_caps(g.x, handler_def), Tylower.self_ty(g.x, handler_def)) match {
+    (Some(caps), Some(TyNamed(_, args))) -> List.range(caps.visible, args.length()).map(RBound)
+    _                                    -> []
+  }
+}
+
+## The type of opening `member` as the inner handler `handler_def` implements it: the effect's type
+## parameters are the type arguments written in the head of the outer handler. The set type parameters
+## that follow them, those of the capabilities in the parameters of the init, become `RBound(0)` and
+## on, as in the parameters of the init of `handler_def`.
+pub fn inner_member_ty(g: Env, handler_def: Int, member: Int) -> Option[FnTy]
+  uses { State[Infer] } {
+  (def_of(g.x, handler_def).parent, sig_of(g.sigs, member)) match {
+    (Some(outer), Some(sig)) -> {
+      args = handler_effect_of(g.x, g.sigs, outer, member).map(|t| t.args).or([])
+      params = sig.scheme.params
+      own = args.take(params.length())
+      begin: (List[Row], Int) = (own.map(set_arg).reverse(), 0)
+      # A type parameter of the member's own is E1213 and stands for no type here.
+      (rows, _) = params.drop(own.length()).fold(begin, |(acc, sets), p| {
+        if p.kind == SetParamKind {
+          ([Row([RBound(sets)]), ..acc], sets + 1)
+        } else {
+          ([EMPTY_ROW, ..acc], sets)
+        }
+      })
+      tys = own.append(params.drop(own.length()).map(|_| TyError))
+      Infer.resolve(substitute(sig.scheme.ty, tys, rows.reverse())) match {
+        TyFn(f) -> Some(f)
+        _       -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+## The set that a type argument is, for a set type parameter.
+pub fn set_arg(ty: Ty) -> Row {
+  ty match {
+    TySet(_, row) -> row
+    _             -> EMPTY_ROW
+  }
+}
+
+## A handler value's constructor can only be used inside that handler's init (E4005): elsewhere it
+## would skip init and release.
+pub fn check_handler_ctor(g: Env, def: Int, span: Span) -> ()
+  uses { State[Body], State[Findings] } {
+  item_of(g.x, def) match {
+    Some(ICtor(c)) where kind_of(g.x, c.owner) == HandlerKind
+      && here().in_init != Some(c.owner) -> {
+      name = name_of(g.x, c.owner)
+      item = if handler_has_parens(g.x, c.owner) { "#{name}(...)" } else { name }
+      report(
+        with_help(
+          problem(
+            Some(span),
+            "E4005",
+            "handler `#{name}` can only be constructed in its own `init`",
+          ),
+          "use `with #{item} { ... }`; `init` and `release` run there",
+        ),
+      )
+    }
+    _ -> ()
+  }
+}
+
+## A value of a capability-bound type of E can only be constructed inside a handler of E (E4407).
+## Returns the capability the value records: the handler's `self`.
+pub fn check_bound_ctor(g: Env, def: Int, span: Span) -> Option[CapElem]
+  uses { State[Body], State[Findings] } {
+  owner = item_of(g.x, def) match {
+    Some(ICtor(c)) -> Some(c.owner)
+    _              -> None
+  }
+  (owner, owner.and_then(|o| bound_effect(g.x, o))) match {
+    (Some(ty_def), Some(eff)) -> {
+      h = here().def
+      made_by = if in_handler(g) { provides(g.sigs, h).find(|t| t.def == eff) } else { None }
+      if made_by.is_none() {
+        ty = name_of(g.x, ty_def)
+        effect_name = name_of(g.x, eff)
+        report(
+          with_note(
+            problem(
+              Some(span),
+              "E4407",
+              "a value of `#{ty}` can only be made inside a handler of `#{effect_name}`",
+            ),
+            "a value of `#{ty}` lives only while a capability of `#{effect_name}` does, so only a handler of `#{effect_name}` can make one",
+          ),
+        )
+      }
+      made_by.map(|tag| CapElem(SelfCap(h), "self", tag))
+    }
+    _ -> None
+  }
+}
+
+## Puts `cap` in the set of the capability-bound type that a constructor of type `ty` makes.
+pub fn record_maker(g: Env, ty: Ty, cap: CapElem) -> () uses { State[Infer] } {
+  made = ty match {
+    TyFn(f) -> f.ret
+    _       -> ty
+  }
+  made match {
+    TyNamed(con, args) -> {
+      set = decl_caps(g.x, con_def(g.x, con)).and_then(|c| args.get(c.visible))
+      set match {
+        Some(TySet(Caps, row)) -> add_subset_of(Caps, Row([RCap(cap)]), row, Lambda)
+        _                      -> ()
+      }
+    }
+    _ -> ()
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Handler members
+
+pub fn parent_name(x: Facts, def: Int) -> String {
+  def_of(x, def).parent.map(|p| name_of(x, p)).or("")
+}
+
+## The type of opening a handler member through a label: it requires the label, not its base.
+pub fn through_label(ty: Ty, label: Int) -> Ty {
+  ty match {
+    TyFn(f) -> func(f.params, f.ret, f.fails, tag_row(label))
+    _       -> ty
+  }
+}
+
+## A handler member is opened only as an item of `with` and, as a call, inside an init (E4106).
+## Records the opening. `ty` is the type of opening it, through the capability `base` or by the name of
+## its effect: the capability opened records the `with` inside the init that provides its provider, if
+## any, which it cannot leave.
+pub fn open_member(g: Env, expr: Int, member: Int, base: Option[Int], span: Span, ty: Ty) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  upd_typed(|t| Typed(opens: t.opens.insert(expr, member), ..t))
+  at = here()
+  if at.in_init.is_none() || at.callee != expr {
+    name = name_of(g.x, member)
+    report(
+      with_help(
+        problem(
+          Some(span),
+          "E4106",
+          "handler member `#{name}` can only be opened in `with` or called in an `init`",
+        ),
+        "open it as an item of `with`: `with x = #{parent_name(g.x, member)}.#{name}(...) { ... }`",
+      ),
+    )
+  }
+  site = if at.init_withs.is_empty() {
+    None
+  } else {
+    caps = providers_of(g, member, base)
+    at.init_withs.find(
+      |w| caps.any(|c| {
+        c.id match {
+          ItemCap(s, _)  -> s == w
+          NamedCap(s, _) -> s == w
+          _              -> False
+        }
+      }),
+    )
+  }
+  site match {
+    None -> ty
+    Some(w) -> {
+      upd_typed(|t| Typed(open_withs: t.open_withs.insert(expr, w), ..t))
+      ty match {
+        TyFn(FnTy(params, TyCap([first, ..more], _), fails, used)) -> {
+          opened = item_cap(w, OPENED_IN_INIT, name_of(g.x, member), first)
+          func(params, TyCap([first, ..more], opened), fails, used)
+        }
+        _ -> ty
+      }
+    }
+  }
+}
+
+fn providers_of(g: Env, member: Int, base: Option[Int]) -> List[CapElem]
+  uses { State[Body], State[Infer] } {
+  base match {
+    Some(e) -> {
+      # The local's own type: a reference to it has a fresh set that contains it.
+      own = expr_of(g.x, e).kind match {
+        EPath(ResLocal(l)) -> typed().locals.get(l)
+        _                  -> None
+      }
+      ty = own match {
+        Some(t) -> t
+        None    -> type_of(e)
+      }
+      shallow_resolve(ty) match {
+        TyCap(_, caps) -> caps_of(Infer.resolve_row(caps))
+        _              -> []
+      }
+    }
+    None -> def_of(g.x, member).parent.map(|eff| {
+      anchor(g, Tag(eff, [])) match {
+        RCap(c) -> [c]
+        _       -> []
+      }
+    }).or([])
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# The type arguments of handlers at items
+
+fn no_inst() -> ItemInst uses { State[Body] } {
+  ItemInst([], None, None, False, here().def, False, False, False, None)
+}
+
+## Instantiates the handler that an item names, and unifies its type arguments with those written.
+## Type arguments of anything but a handler with type parameters, or a wrong number of them, are
+## E3101; the bounds of the type parameters are checked once the R of the group is found.
+pub fn instantiate_item(
+  g: Env,
+  target: Res,
+  written: List[Int],
+  span: Span,
+  in_layer: Bool,
+) -> ItemInst uses { State[Body], State[Infer], State[Findings] } {
+  none = no_inst()
+  target match {
+    ResDef(def) -> {
+      params = item_of(g.x, def) match {
+        Some(IHandler(_)) -> handler_params(g.x, def)
+        _                 -> []
+      }
+      (n, given) = (params.length(), written.length())
+      if given != n && given != 0 {
+        report(
+          problem(
+            Some(span),
+            "E3101",
+            "wrong number of type arguments: `#{name_of(g.x, def)}` takes #{n}, found #{given}",
+          ),
+        )
+        written.each(|t| {
+          _ = lower_type(g, t)
+        })
+      }
+      if n == 0 {
+        none
+      } else {
+        # A set type parameter of a built-in handler is a set variable, solved from what the body
+        # starts. A capability that a task cannot use is reported at the item.
+        args = List.range(0, n).map(|i| {
+          set_kind(g.x, def, i) match {
+            Some(kind) -> TySet(kind, var_row(Infer.new_row_var_at(span)))
+            None       -> Infer.new_var()
+          }
+        })
+        determined = given == n
+        if determined {
+          args.zip(written).each(|(arg, t)| {
+            ty = lower_type(g, t)
+            coerce_at(g, type_ref(g.x, t).span.or(span), arg, ty)
+          })
+        }
+        found = obligations(params, args, span, here().def)
+        if !found.is_empty() {
+          upd_later(|l| Later(item_traits: found.append(l.item_traits), ..l))
+        }
+        ItemInst(args:, handler_def: Some(def), span: Some(span), determined:, in_layer:, ..none)
+      }
+    }
+    _ -> none
+  }
+}
+
+## Whether the type arguments of `inst` contain no type variable.
+pub fn is_known(inst: ItemInst) -> Bool uses { State[Infer] } {
+  inst.args.all(|t| Infer.free_vars(t).is_empty())
+}
+
+## Replaces the type arguments with what they resolve to once they contain no type variable.
+pub fn freeze(inst: ItemInst) -> ItemInst uses { State[Infer] } {
+  if !inst.args.is_empty() && is_known(inst) {
+    ItemInst(args: inst.args.map(Infer.resolve), ..inst)
+  } else {
+    inst
+  }
+}
+
+## Unifies the effect of the handler on the right of `by` that serves `label` with the effect that the
+## label stands for. A label has no type parameters, so it fits in one way only.
+pub fn unify_with_label(g: Env, label: Res, inst: ItemInst) -> () uses { State[Infer] } {
+  (res_def(label).and_then(|l| label_base(g.sigs, l)), inst.handler_def) match {
+    (Some(base), Some(h)) -> {
+      tags = Layer.handler_tags(g.x, g.sigs, h, inst.args)
+      _ = tags.find(|t| t.def == base.def).map(|t| same_tag(t, base))
+    }
+    _ -> ()
+  }
+}
+
+## The E or the R that a built-in handler adds to its `with` at an item with the type arguments
+## `args`: the sets of its set type parameters of that kind. The errors of the tasks of a handler whose
+## init takes parameters (`Background(on_failure:)`) go to them instead. None for other handlers.
+pub fn builtin_handler_sets(
+  x: Facts,
+  handler_def: Int,
+  args: List[Ty],
+  kind: SetKind,
+) -> Option[Row] {
+  item_of(x, handler_def) match {
+    Some(IHandler(h)) where h.is_intrinsic -> {
+      sets = args.enumerate().filter_map(
+        |(i, a)| set_kind(x, handler_def, i).map(|k| (k, set_arg(a))),
+      )
+      to_init = kind == Errors && !h.init_params.is_empty()
+      if sets.is_empty() {
+        None
+      } else {
+        Some(
+          sets.fold(EMPTY_ROW, |acc, (k, row)| {
+            if k == kind && !to_init { union(acc, row) } else { acc }
+          }),
+        )
+      }
+    }
+    _ -> None
+  }
+}
+
+## requires(H) or the E of the init of a handler, instantiated with the type arguments of an item and
+## the capability sets that the item gives the parameters of init. For a handler of this group it is a
+## set variable not solved yet, and a fresh one stands for the instance.
+pub fn instantiate_facts(facts: Row, args: List[Ty], rows: List[Row], kind: SetKind) -> Row
+  uses { State[Body], State[Infer] } {
+  if args.is_empty() && rows.is_empty() {
+    facts
+  } else if row_vars(facts).is_empty() {
+    substitute_row(facts, args, rows)
+  } else {
+    own_set(facts, kind, args, rows)
+  }
+}
+
+## The capability sets that the item of `e` in the `with` expression `site` gives the parameters of the
+## init it runs.
+pub fn item_cap_rows(site: Int, e: Layer.Entry) -> List[Row] uses { State[Body] } {
+  e.args match {
+    Layer.ItemArgs(i)     -> items().cap_rows.get(site).and_then(|rows| rows.get(i)).or([])
+    Layer.LayerArgs(_, _) -> e.cap_rows
+  }
+}
+
+## `Memory[S]`: a handler with its type parameters, for diagnostics.
+pub fn handler_with_params(x: Facts, handler_def: Int) -> String {
+  params = handler_params(x, handler_def)
+  name = name_of(x, handler_def)
+  if params.is_empty() || kind_of(x, handler_def) != HandlerKind {
+    name
+  } else {
+    "#{name}[#{String.join(params.map(|p| p.name), ", ")}]"
+  }
+}

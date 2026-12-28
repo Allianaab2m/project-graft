@@ -1,0 +1,124 @@
+## Defects and failures: what a call leaves pending beside its result.
+##
+## `$defect` is the pending defect, or 0: an object with its message, what the scheduler notes about it
+## (`$kernel_marks`) and whether it is the reference of a const to itself. An interruption unwinds like a defect; it
+## is an object of another descriptor, without a message. It is one object from where it is raised until the program
+## ends with it, so that a note is seen wherever it goes. `$failure` is the pending error, or 0.
+##
+## The code that the compiler emits looks at both after each call that can leave one.
+import Entry
+import Entry.{Entry, Word}
+import Layout
+import Layout.{DESC}
+
+pub const MESSAGE = 8
+
+pub const MARKS = 16
+
+## 1 for the defect of a const that refers to itself.
+pub const SELF = 24
+
+pub fn entries() -> List[Entry] {
+  [
+    Entry.code("defect", [], "(global $defect (mut i32) (i32.const 0))"),
+    Entry.code("failure", [], "(global $failure (mut i32) (i32.const 0))"),
+    Entry.descriptor("defect_desc", 0, 3, [0, 1]),
+    Entry.descriptor("interrupted_desc", 0, 3, [0, 1]),
+    Entry.string("empty_text", ""),
+    Entry.data("concat_parts", [Word(0), Word(0), Word(0), Word(0)]),
+    Entry.code(
+      "concat_4",
+      ["concat_parts", "string_concat"],
+      """
+      ;; `concat_4(a, b, c, d) -> string`
+      (func $concat_4 (param $a i32) (param $b i32) (param $c i32) (param $d i32) (result i32)
+        (i32.store (global.get $concat_parts) (local.get $a))
+        (i32.store offset=4 (global.get $concat_parts) (local.get $b))
+        (i32.store offset=8 (global.get $concat_parts) (local.get $c))
+        (i32.store offset=12 (global.get $concat_parts) (local.get $d))
+        (call $string_concat (global.get $concat_parts) (i32.const 4)))
+      """,
+    ),
+    Entry.code(
+      "defect_new",
+      ["alloc", "defect_desc"],
+      """
+      ;; `defect_new(message) -> defect`: takes the message.
+      (func $defect_new (param $message i32) (result i32)
+        (local $d i32)
+        (local.set $d (call $alloc (i32.const #{Layout.size(3)}) (global.get $defect_desc)))
+        (i32.store offset=#{MESSAGE} (local.get $d) (local.get $message))
+        (i32.store offset=#{MARKS} (local.get $d) (i32.const 0))
+        (i32.store offset=#{SELF} (local.get $d) (i32.const 0))
+        (local.get $d))
+      """,
+    ),
+    Entry.code(
+      "interrupted_new",
+      ["defect_new", "interrupted_desc"],
+      """
+      (func $interrupted_new (result i32)
+        (local $d i32)
+        (local.set $d (call $defect_new (i32.const 0)))
+        (i32.store offset=#{DESC} (local.get $d) (global.get $interrupted_desc))
+        (local.get $d))
+      """,
+    ),
+    Entry.code(
+      "is_interrupted",
+      ["interrupted_desc"],
+      """
+      ;; `is_interrupted(defect) -> bool`: also of 0.
+      (func $is_interrupted (param $d i32) (result i32)
+        (i32.eq (i32.load offset=#{DESC} (local.get $d)) (global.get $interrupted_desc)))
+      """,
+    ),
+    Entry.code(
+      "throw",
+      ["defect", "drop"],
+      """
+      ;; `throw(defect)`: makes the defect, whose reference it takes, the pending one in place of the one before.
+      (func $throw (param $d i32)
+        (call $drop (global.get $defect))
+        (global.set $defect (local.get $d)))
+      """,
+    ),
+    Entry.code(
+      "raise",
+      ["throw", "defect_new"],
+      """
+      ;; `raise(message)`: makes a defect with the message, whose reference it takes, the pending one.
+      (func $raise (param $message i32)
+        (call $throw (call $defect_new (local.get $message))))
+      """,
+    ),
+    Entry.code(
+      "defect_take",
+      ["defect", "defect_new", "empty_text"],
+      """
+      ;; `defect_take() -> defect`: the pending defect, which is no longer pending.
+      (func $defect_take (result i32)
+        (local $d i32)
+        (local.set $d (global.get $defect))
+        (global.set $defect (i32.const 0))
+        (if (i32.eqz (local.get $d))
+          (then (local.set $d (call $defect_new (global.get $empty_text)))))
+        (local.get $d))
+      """,
+    ),
+    Entry.code(
+      "defect_extend",
+      ["concat_4", "drop"],
+      """
+      ;; `defect_extend(defect, before, between, after)`: puts the texts around the message.
+      (func $defect_extend (param $d i32) (param $before i32) (param $between i32) (param $after i32)
+        (local $message i32)
+        (local.set $message (i32.load offset=#{MESSAGE} (local.get $d)))
+        (i32.store offset=#{MESSAGE} (local.get $d)
+          (call $concat_4 (local.get $before) (local.get $message) (local.get $between)
+            (local.get $after)))
+        (call $drop (local.get $message)))
+      """,
+    ),
+  ]
+}

@@ -1,0 +1,781 @@
+## Expressions, patterns and local fns. Follows `lower/expr.rs`, `operators.rs` and `local_fn.rs` of
+## emela-core.
+import Std.State.{State}
+import Check.Facts.{
+  con_def,
+  expr_of,
+  is_prelude,
+  item_of,
+  kind_of,
+  local_of,
+  name_of,
+  pat_of,
+  prelude_def,
+}
+import Check.Hir.{
+  Block,
+  EAssert,
+  EBinary,
+  EBlock,
+  ECall,
+  EDivert,
+  EEscape,
+  EFail,
+  EField,
+  EIf,
+  EInterpolated,
+  ELambda,
+  EList,
+  ELit,
+  EMatch,
+  EMissing,
+  EPath,
+  ERejoin,
+  ETuple,
+  EUnary,
+  EUnit,
+  EUpdate,
+  EUse,
+  EWith,
+  IConst,
+  ICtor,
+  IError,
+  IFn,
+  LFloat,
+  LInt,
+  LString,
+  LocalFn,
+  OpAdd,
+  OpAnd,
+  OpDiv,
+  OpEq,
+  OpGe,
+  OpGt,
+  OpLe,
+  OpLt,
+  OpMul,
+  OpNe,
+  OpNeg,
+  OpNot,
+  OpOr,
+  OpPipe,
+  OpRem,
+  OpSub,
+  PBind,
+  PConst,
+  PCtor,
+  PList,
+  PLit,
+  PTuple,
+  PUnit,
+  PWild,
+  Res,
+  ResDef,
+  ResErr,
+  ResLocal,
+  SExpr,
+  SInterp,
+  SLet,
+  SLocalFn,
+  SText,
+  SelfLocal,
+  Span,
+  TraitFnKind,
+}
+import Check.Hir
+import Check.Numbers.{value_of}
+import Check.Ty.{PInt64, PUInt64, Tag, Ty, TyCap, TyError, TyFn, TyNamed, TyPrim}
+import Call.{as_lambda, in_written_order, lifted_value, lower_call, op_value}
+import Cx.{
+  Build,
+  Cx,
+  Frame,
+  Lifted,
+  SelfCap,
+  Whole,
+  bind_local,
+  build,
+  call_made,
+  ctor,
+  ctors_of,
+  define,
+  ev_arg,
+  expr_ty,
+  fn_sets,
+  frame,
+  fresh,
+  full_name,
+  instance,
+  is_typed,
+  known,
+  lookup_effect,
+  local,
+  local_type,
+  note,
+  sign,
+  here,
+  ty_args,
+  type_of,
+  unsupported,
+  upd_frame,
+  with_ev,
+}
+import Derive
+import Derive.{compare, eq, op_ty, show, show_nested}
+import Fiber.{place}
+import Intrinsics
+import Ir.{
+  Arm,
+  BAdd,
+  BAnd,
+  BDiv,
+  BEq,
+  BGe,
+  BGt,
+  BLe,
+  BLt,
+  BMul,
+  BNe,
+  BOr,
+  BRem,
+  BSub,
+  BinOp,
+  Code,
+  Expr,
+  Function,
+  Lit,
+  NoWait,
+  OpBool,
+  Pat,
+  QBind,
+  QCtor,
+  QList,
+  QLit,
+  QTuple,
+  QWild,
+  UNIT,
+  UNeg,
+  UNot,
+  VBool,
+  VFloat,
+  VInt,
+  VString,
+  VUnit,
+  VWide,
+  XBinary,
+  XCall,
+  XConcat,
+  XCtor,
+  XElement,
+  XEscape,
+  XFail,
+  XField,
+  XIf,
+  XLambda,
+  XLet,
+  XList,
+  XLit,
+  XMatch,
+  XRuntime,
+  XTuple,
+  XTyped,
+  XUnary,
+  XVar,
+  is_atomic,
+  lets,
+  text,
+  truth,
+}
+import Mono.{MAny, MUNIT, NO_SETS, Type}
+import Syntax.Source.{slice}
+import Walk.{child_exprs}
+import With.{lower_with}
+
+pub fn lower_expr(c: Cx, id: Int) -> Expr uses { State[Build], State[Frame] } {
+  value = typed(c, id, kind(c, id))
+  narrowings = c.types.typed.narrowings
+  if narrowings.is_empty() {
+    value
+  } else {
+    narrowings.get(id) match {
+      Some(wanted) -> narrow(c, id, value, wanted)
+      None         -> value
+    }
+  }
+}
+
+## `value` with the type of the expression `id`, unless it is plain to see or the target needs none.
+fn typed(c: Cx, id: Int, value: Expr) -> Expr uses { State[Frame] } {
+  value match {
+    _ where !is_typed(c) -> value
+    XVar(_)              -> value
+    XLit(_)              -> value
+    XTyped(..)           -> value
+    _                    -> XTyped(value, type_of(c, id))
+  }
+}
+
+fn kind(c: Cx, id: Int) -> Expr uses { State[Build], State[Frame] } {
+  e = expr_of(c.x, id)
+  go = |i: Int| lower_expr(c, i)
+  e.kind match {
+    ELit(l)                  -> XLit(lit(expr_ty(c, id), l))
+    EPath(res)               -> path(c, id, res, e.span)
+    ECall(callee, args) -> {
+      written = args.map(|a| a.value)
+      base = if c.types.typed.methods.contains(callee) {
+        expr_of(c.x, callee).kind match {
+          EField(b, _) -> [b]
+          _            -> []
+        }
+      } else {
+        []
+      }
+      lower_call(c, id, callee, base.append(written))
+    }
+    EBinary(OpPipe, lhs, rhs) -> expr_of(c.x, rhs).kind match {
+      ECall(callee, args) -> lower_call(c, id, callee, [lhs, ..args.map(|a| a.value)])
+      _                   -> lower_call(c, id, rhs, [lhs])
+    }
+    EBinary(op, lhs, rhs)    -> binary(c, op, type_of(c, lhs), go(lhs), go(rhs), e.span)
+    EUnary(OpNot, v)         -> XUnary(UNot, OpBool, go(v))
+    EUnary(OpNeg, v) -> op_ty(type_of(c, v)) match {
+      Some(ty) -> XUnary(UNeg, ty, go(v))
+      None     -> unsupported(Some(e.span), "negation of this type")
+    }
+    EUnit                    -> UNIT
+    ETuple(es)               -> XTuple(es.map(go))
+    EList(elems, rest)       -> XList(elems.map(go), rest.map(go))
+    EBlock(b)                -> block(c, b)
+    EIf(cond, t, f)          -> XIf(go(cond), go(t), f.map(go).or(UNIT))
+    EInterpolated(parts) -> XConcat(
+      parts.map(|p| {
+        p match {
+          SText(s)   -> text(s)
+          SInterp(v) -> show(c, type_of(c, v), go(v))
+        }
+      }),
+    )
+    EField(base, _) -> c.types.typed.fields.get(id) match {
+      Some(i) -> XField(go(base), field_name(c, expr_ty(c, base), i))
+      None -> c.types.typed.ops.get(id) match {
+        Some(op) -> op_value(c, id, op)
+        None     -> as_lambda(c, id)
+      }
+    }
+    EMatch(s, arms) -> {
+      scrutinee = go(s)
+      XMatch(scrutinee, arms.map(|a| arm(c, a)))
+    }
+    EEscape(s, arms) -> {
+      body = go(s)
+      XEscape(body, arms.map(|a| arm(c, a)))
+    }
+    ELambda(params, body)    -> lambda(c, id, params.map(|p| p.local), body)
+    EAssert(v)               -> assertion(c, v, e.span)
+    EUpdate(k, fields, base) -> update(c, id, k, fields.map(|f| f.value), base)
+    EFail(v)                 -> XFail(go(v))
+    EDivert(v)               -> divert(c, v)
+    ERejoin(v, tag)          -> rejoin(c, v, tag, e.span)
+    EUse(_, _) -> {
+      found = expr_ty(c, id) match {
+        TyCap([tag], _) -> lookup_effect(c, tag)
+        _               -> None
+      }
+      found match {
+        Some(h) -> h
+        None    -> unsupported(Some(e.span), "`use` without a provided effect")
+      }
+    }
+    EWith(items, body)       -> lower_with(c, id, items, body)
+    EMissing                 -> unsupported(Some(e.span), "missing expression")
+  }
+}
+
+## The capability `value` passed as one of the effects `wanted`.
+fn narrow(c: Cx, id: Int, value: Expr, wanted: List[Tag]) -> Expr
+  uses { State[Build], State[Frame] } {
+  expr_ty(c, id) match {
+    TyCap(have, _) where have.length() > 1 -> {
+      at = |t: Tag| have.find_index(|h| h.def == t.def).or(0)
+      wanted match {
+        [one] -> XElement(value, at(one))
+        _ -> {
+          all = fresh("cap")
+          XLet(all, value, XTuple(wanted.map(|t| XElement(XVar(all), at(t)))))
+        }
+      }
+    }
+    _ -> value
+  }
+}
+
+fn field_name(c: Cx, ty: Ty, i: Int) -> String uses { State[Build] } {
+  owner = ty match {
+    TyNamed(con, _) -> ctors_of(c, con_def(c.x, con)).head()
+    _               -> None
+  }
+  owner.and_then(|d| ctor(c, d).fields.get(i)).or("")
+}
+
+fn lit(ty: Ty, l: Hir.Literal) -> Lit {
+  l match {
+    LInt(digits) -> {
+      value = value_of(digits, False)
+      ty match {
+        TyPrim(PInt64)  -> VWide(value)
+        TyPrim(PUInt64) -> VWide(value)
+        _               -> VInt(value)
+      }
+    }
+    LFloat(t)  -> VFloat(t)
+    LString(s) -> VString(s)
+  }
+}
+
+## The value of a constructor of Bool.
+fn bool_of(c: Cx, def: Int) -> Option[Bool] {
+  name_of(c.x, def) match {
+    "True" where is_prelude(c.x, def, "True")   -> Some(True)
+    "False" where is_prelude(c.x, def, "False") -> Some(False)
+    _                                           -> None
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# References
+
+fn path(c: Cx, id: Int, res: Res, span: Span) -> Expr uses { State[Build], State[Frame] } {
+  own = c.types.typed.self_caps
+  if !own.is_empty() && own.contains(id) && frame().self_cap.is_some() {
+    self_capability(res)
+  } else {
+    res match {
+      ResLocal(l) -> {
+        r = frame()
+        r.local_fns.get(l) match {
+          Some(f) -> lifted_value(c, id, f)
+          None -> if local_of(c.x, l).kind == SelfLocal && !r.locals.contains(l) {
+            # A handler without a state.
+            UNIT
+          } else {
+            XVar(local(c, l))
+          }
+        }
+      }
+      ResDef(def) -> reference(c, id, def, span)
+      ResErr      -> unsupported(Some(span), "unresolved name")
+    }
+  }
+}
+
+fn reference(c: Cx, id: Int, def: Int, span: Span) -> Expr uses { State[Build], State[Frame] } {
+  as_ctor = || bool_of(c, def) match {
+    Some(b) -> truth(b)
+    None -> {
+      k = ctor(c, def)
+      if k.fields.is_empty() { XCtor(k, []) } else { as_lambda(c, id) }
+    }
+  }
+  item_of(c.x, def) match {
+    Some(IFn(f)) where f.is_intrinsic -> as_lambda(c, id)
+    Some(ICtor(_))  -> as_ctor()
+    Some(IError(_)) -> as_ctor()
+    Some(IConst(_)) -> XCall(
+      XVar(instance(c, def, ty_args(c, def, id), Whole).name),
+      [],
+      False,
+      NoWait,
+    )
+    Some(IFn(_))    -> XVar(Derive.target(c, def, ty_args(c, def, id)).name)
+    _ -> if kind_of(c.x, def) == TraitFnKind {
+      XVar(Derive.target(c, def, ty_args(c, def, id)).name)
+    } else if c.types.typed.opens.contains(id) {
+      as_lambda(c, id)
+    } else {
+      unsupported(Some(span), "reference to this kind of definition")
+    }
+  }
+}
+
+## `self` as the capability of the handler: the call of the function that makes the handler value.
+fn self_capability(res: Res) -> Expr uses { State[Frame] } {
+  r = frame()
+  r.self_cap match {
+    Some(own) -> {
+      state = own.state.map(
+        |s| res match {
+          ResLocal(l) -> r.locals.get(l).or(s)
+          _           -> s
+        },
+      )
+      call_made(own.made, state.map(|s| [XVar(s)]).or([]), own.ev.map(XVar).or(UNIT))
+    }
+    None -> UNIT
+  }
+}
+
+fn lambda(c: Cx, id: Int, params: List[Int], body: Int) -> Expr
+  uses { State[Build], State[Frame] } {
+  names = params.map(|p| local(c, p))
+  sets = Cx.callee_sets(c, id)
+  if sets.ev {
+    ev = fresh("ev")
+    value = with_ev(Some(ev), || lower_expr(c, body))
+    XLambda(names.append([ev]), value, sets.suspends)
+  } else {
+    outer = frame().ev
+    XLambda(names, with_ev(outer, || lower_expr(c, body)), sets.suspends)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Operators
+
+fn binary(c: Cx, op: Hir.BinaryOp, ty: Type, l: Expr, r: Expr, span: Span) -> Expr
+  uses { State[Build] } {
+  on = |b: BinOp| op_ty(ty) match {
+    Some(t) -> XBinary(b, t, l, r)
+    None    -> unsupported(Some(span), "this operator on this type")
+  }
+  op match {
+    OpAdd  -> on(BAdd)
+    OpSub  -> on(BSub)
+    OpMul  -> on(BMul)
+    OpDiv  -> on(BDiv)
+    OpRem  -> on(BRem)
+    OpAnd  -> XBinary(BAnd, OpBool, l, r)
+    OpOr   -> XBinary(BOr, OpBool, l, r)
+    OpPipe -> UNIT
+    OpEq   -> eq(c, ty, l, r)
+    OpNe -> op_ty(ty) match {
+      Some(t) -> XBinary(BNe, t, l, r)
+      None    -> Ir.not(eq(c, ty, l, r))
+    }
+    OpLt   -> ordered(c, BLt, ty, l, r)
+    OpLe   -> ordered(c, BLe, ty, l, r)
+    OpGt   -> ordered(c, BGt, ty, l, r)
+    OpGe   -> ordered(c, BGe, ty, l, r)
+  }
+}
+
+fn ordered(c: Cx, op: BinOp, ty: Type, l: Expr, r: Expr) -> Expr uses { State[Build] } {
+  op_ty(ty) match {
+    Some(t) -> XBinary(op, t, l, r)
+    None -> {
+      (name, when) = op match {
+        BLt -> ("Less", True)
+        BLe -> ("Greater", False)
+        BGt -> ("Greater", True)
+        _   -> ("Less", False)
+      }
+      XMatch(
+        compare(c, ty, l, r),
+        [
+          Arm(QCtor(ctor(c, known(c, name)), []), None, truth(when)),
+          Arm(QWild, None, truth(!when)),
+        ],
+      )
+    }
+  }
+}
+
+fn shown_op(op: Hir.BinaryOp) -> Option[String] {
+  op match {
+    OpEq -> Some("==")
+    OpNe -> Some("!=")
+    OpLt -> Some("<")
+    OpLe -> Some("<=")
+    OpGt -> Some(">")
+    OpGe -> Some(">=")
+    _    -> None
+  }
+}
+
+## `assert v`: a comparison shows its sides when it fails.
+fn assertion(c: Cx, v: Int, span: Span) -> Expr uses { State[Build], State[Frame] } {
+  e = expr_of(c.x, v)
+  source = text(source_text(c, e.span))
+  at = text(location(c, span))
+  sides = e.kind match {
+    EBinary(op, l, r) -> shown_op(op).map(|s| (op, s, l, r))
+    _                 -> None
+  }
+  sides match {
+    Some((op, shown, l, r)) -> {
+      ty = type_of(c, l)
+      (a, b) = (fresh("left"), fresh("right"))
+      binds = [(a, lower_expr(c, l)), (b, lower_expr(c, r))]
+      test = binary(c, op, ty, XVar(a), XVar(b), e.span)
+      failure = XRuntime(
+        "$assertCmp",
+        [source, text(shown), show_nested(c, ty, XVar(a)), show_nested(c, ty, XVar(b)), at],
+      )
+      lets(binds, XIf(test, UNIT, failure))
+    }
+    None -> XIf(lower_expr(c, v), UNIT, XRuntime("$assertFail", [source, at]))
+  }
+}
+
+fn source_text(c: Cx, s: Span) -> String {
+  c.sources.get(s.module).map(|b| slice(b, s.start, s.end)).or("")
+}
+
+## `path:line:column`, with columns in characters.
+fn location(c: Cx, s: Span) -> String {
+  before = c.sources.get(s.module).map(|b| slice(b, 0, s.start)).or("")
+  lines = before.split("\n")
+  column = lines.last().map(|l| l.length()).or(0) + 1
+  "#{c.files.get(s.module).or("")}:#{lines.length()}:#{column}"
+}
+
+## A record update: the fields as they are written, then the base.
+fn update(c: Cx, id: Int, k: Int, fields: List[Int], base: Int) -> Expr
+  uses { State[Build], State[Frame] } {
+  slots = c.types.typed.calls.get(id).or([])
+  def = expr_of(c.x, k).kind match {
+    EPath(ResDef(d)) -> d
+    _                -> -1
+  }
+  made = ctor(c, def)
+  given = fields.map(|f| {
+    value = lower_expr(c, f)
+    if is_atomic(value) {
+      (f, value, None)
+    } else {
+      name = fresh("arg")
+      (f, XVar(name), Some((name, value)))
+    }
+  })
+  b = fresh("base")
+  binds = given.filter_map(|(_, _, l)| l).append([(b, lower_expr(c, base))])
+  args = slots.zip(made.fields).map(|(slot, name)| {
+    given.find(|(f, _, _)| slot == Some(f)).map(|(_, v, _)| v).or(XField(XVar(b), name))
+  })
+  lets(binds, XCtor(made, args))
+}
+
+# ---------------------------------------------------------------------------------------------
+# `option-error-operators`
+
+fn only(pat: Pat, body: Expr) -> Arm {
+  Arm(pat, None, body)
+}
+
+fn divert(c: Cx, v: Int) -> Expr uses { State[Build], State[Frame] } {
+  value = lower_expr(c, v)
+  owner = expr_ty(c, v) match {
+    TyNamed(con, _) -> con_def(c.x, con)
+    _               -> -1
+  }
+  x = fresh("v")
+  if is_prelude(c.x, owner, "Option") {
+    missing = c.x.missing.map(|d| XCtor(ctor(c, d), [])).or(UNIT)
+    XMatch(
+      value,
+      [
+        only(QCtor(ctor(c, known(c, "Some")), [QBind(x)]), XVar(x)),
+        only(QCtor(ctor(c, known(c, "None")), []), XFail(missing)),
+      ],
+    )
+  } else if is_prelude(c.x, owner, "Result") {
+    e = fresh("e")
+    XMatch(
+      value,
+      [
+        only(QCtor(ctor(c, known(c, "Ok")), [QBind(x)]), XVar(x)),
+        only(QCtor(ctor(c, known(c, "Err")), [QBind(e)]), XFail(XVar(e))),
+      ],
+    )
+  } else {
+    value
+  }
+}
+
+fn rejoin(c: Cx, v: Int, tag: Option[(Res, Span)], span: Span) -> Expr
+  uses { State[Build], State[Frame] } {
+  value = lower_expr(c, v)
+  tag match {
+    Some((ResDef(t), _)) -> {
+      caught = ctor(c, t)
+      fields = caught.fields.map(|_| fresh("f"))
+      again = XCtor(caught, fields.map(XVar))
+      XEscape(
+        XCtor(ctor(c, known(c, "Ok")), [value]),
+        [only(QCtor(caught, fields.map(QBind)), XCtor(ctor(c, known(c, "Err")), [again]))],
+      )
+    }
+    Some(_) -> unsupported(Some(span), "postfix `?T?` on this name")
+    None -> c.x.missing match {
+      Some(missing) -> XEscape(
+        XCtor(ctor(c, known(c, "Some")), [value]),
+        [only(QCtor(ctor(c, missing), []), XCtor(ctor(c, known(c, "None")), []))],
+      )
+      None -> unsupported(Some(span), "postfix `?` without the core")
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Blocks and patterns
+
+enum Bind {
+  Var(name: String, value: Expr)
+  Matched(pat: Pat, value: Expr)
+}
+
+fn block(c: Cx, b: Block) -> Expr uses { State[Build], State[Frame] } {
+  binds = b.stmts.filter_map(|s| {
+    s match {
+      SLocalFn(f) -> {
+        local_fn(c, f)
+        None
+      }
+      SExpr(e) -> Some(Var(fresh("_"), lower_expr(c, e)))
+      SLet(p, _, e) -> {
+        value = lower_expr(c, e)
+        pat_of(c.x, p).kind match {
+          PWild    -> Some(Var(fresh("_"), value))
+          PBind(l) -> Some(Var(new_local(c, l), value))
+          _        -> Some(Matched(pattern(c, p), value))
+        }
+      }
+    }
+  })
+  tail = b.tail.map(|e| lower_expr(c, e)).or(UNIT)
+  binds.reverse().fold(tail, |rest, bind| {
+    bind match {
+      Var(name, value)    -> XLet(name, value, rest)
+      Matched(pat, value) -> XMatch(value, [only(pat, rest)])
+    }
+  })
+}
+
+fn new_local(c: Cx, l: Int) -> String uses { State[Build], State[Frame] } {
+  local(c, l)
+}
+
+fn arm(c: Cx, a: Hir.Arm) -> Arm uses { State[Build], State[Frame] } {
+  upd_frame(|r| Frame(guards: [], ..r))
+  pat = pattern(c, a.pat)
+  consts = frame().guards.reverse()
+  upd_frame(|r| Frame(guards: [], ..r))
+  all = consts.append(a.guard.map(|g| [lower_expr(c, g)]).or([]))
+  guard = all match {
+    []            -> None
+    [one, ..rest] -> Some(rest.fold(one, |l, r| XBinary(BAnd, OpBool, l, r)))
+  }
+  Arm(pat, guard, lower_expr(c, a.body))
+}
+
+fn pattern(c: Cx, id: Int) -> Pat uses { State[Build], State[Frame] } {
+  p = pat_of(c.x, id)
+  ty = || c.types.typed.pats.get(id).or(TyError)
+  p.kind match {
+    PWild      -> QWild
+    PBind(l)   -> QBind(local(c, l))
+    PLit(l)    -> QLit(lit(ty(), l))
+    PUnit      -> QLit(VUnit)
+    PTuple(ps) -> QTuple(ps.map(|q| pattern(c, q)))
+    PList(elems, rest) -> QList(
+      elems.map(|q| pattern(c, q)),
+      rest.map(|r| r.binding.map(|l| QBind(local(c, l))).or(QWild)),
+    )
+    PCtor(ResDef(def), _, _) -> bool_of(c, def) match {
+      Some(b) -> QLit(VBool(b))
+      None -> {
+        k = ctor(c, def)
+        args = c.types.typed.pat_fields.get(id) match {
+          Some(fs) -> fs.map(|f| f.map(|q| pattern(c, q)).or(QWild))
+          None     -> k.fields.map(|_| QWild)
+        }
+        QCtor(k, args)
+      }
+    }
+    PConst(ResDef(def)) -> {
+      x = fresh("c")
+      value = XCall(XVar(instance(c, def, ty_args(c, def, -1), Whole).name), [], False, NoWait)
+      test = eq(c, here(c, ty()), XVar(x), value)
+      upd_frame(|r| Frame(guards: [test, ..r.guards], ..r))
+      QBind(x)
+    }
+    _ -> {
+      unsupported(Some(p.span), "this pattern")
+      QWild
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Local fns
+
+## A local fn becomes a function of the module that takes what it captures first.
+fn local_fn(c: Cx, f: LocalFn) -> () uses { State[Build], State[Frame] } {
+  outer = frame()
+  (found, _) = captures(c, outer, f.body, ([], [f.local]))
+  taken = found.reverse()
+  sets = c.types.typed.locals.get(f.local) match {
+    Some(TyFn(t)) -> fn_sets(c, outer.scope, t.fails, t.uses)
+    _             -> NO_SETS
+  }
+  shown = local_of(c.x, f.local).name
+  name = fresh("#{outer.shown}_#{shown}")
+  upd_frame(
+    |r| Frame(
+      local_fns: r.local_fns.insert(f.local, Lifted(name, taken, sets)),
+      shown: "#{outer.shown}_#{shown}",
+      ..r,
+    ),
+  )
+  params = taken.map(|l| {
+    p = fresh(local_of(c.x, l).name)
+    if is_typed(c) { note(p, local_type(c, l)) }
+    bind_local(l, p)
+    p
+  })
+  own = f.sig.params.map(|p| local(c, p.local))
+  ev = if sets.ev { Some(fresh("ev")) } else { None }
+  upd_frame(|r| Frame(self_cap: r.self_cap.map(|s| SelfCap(ev:, ..s)), ..r))
+  body = with_ev(ev, || lower_expr(c, f.body))
+  if is_typed(c) {
+    types = build().names
+    all = params.append(own).map(|p| types.get(p).or(MAny))
+    ret = c.types.typed.locals.get(f.local) match {
+      Some(TyFn(t)) -> here(c, t.ret)
+      _             -> MUNIT
+    }
+    sign(name, all, sets.ev, ret)
+  }
+  define(
+    Function(
+      name,
+      shown,
+      params.append(own).append(ev.map(|e| [e]).or([])),
+      Code(place(c, body, sets.suspends)),
+      sets.suspends,
+    ),
+  )
+  upd_frame(
+    |r| Frame(
+      locals: outer.locals.fold(r.locals, |m, k, v| m.insert(k, v)),
+      shown: outer.shown,
+      self_cap: outer.self_cap,
+      ..r,
+    ),
+  )
+}
+
+## The locals that `e` captures: those that are bound outside, newest first, and those seen.
+fn captures(c: Cx, r: Frame, e: Int, acc: (List[Int], List[Int])) -> (List[Int], List[Int]) {
+  refs = expr_of(c.x, e).kind match {
+    EPath(ResLocal(l)) -> r.local_fns.get(l) match {
+      Some(f) -> f.captures
+      None    -> if r.locals.contains(l) { [l] } else { [] }
+    }
+    _ -> []
+  }
+  with_refs = refs.fold(acc, |(found, seen), l| {
+    if seen.any(|s| s == l) { (found, seen) } else { ([l, ..found], [l, ..seen]) }
+  })
+  child_exprs(c.x, e).fold(with_refs, |a, k| captures(c, r, k, a))
+}

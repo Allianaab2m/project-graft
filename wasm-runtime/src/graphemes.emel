@@ -1,0 +1,313 @@
+## Grapheme clusters: the extended ones of UAX #29 in Unicode 17.0.0.
+##
+## `$grapheme_table` has a word for each run of code points of one class, in order: the first code point times
+## 256, and the class. A class has what the rules look at:
+##
+## ```text
+## bits 0 to 3  Grapheme_Cluster_Break
+## bits 4 to 5  Indic_Conjunct_Break
+## bit 6        Extended_Pictographic
+## ```
+import Entry
+import Entry.{Entry, Word}
+import GraphemeTables.{RUNS}
+import Layout
+import Layout.{BYTES, LENGTH}
+
+# Grapheme_Cluster_Break. Other is 0.
+const CR = 1
+
+const LF = 2
+
+const CONTROL = 3
+
+const EXTEND = 4
+
+const ZWJ = 5
+
+const REGIONAL_INDICATOR = 6
+
+const PREPEND = 7
+
+const SPACING_MARK = 8
+
+const L = 9
+
+const V = 10
+
+const T = 11
+
+const LV = 12
+
+const LVT = 13
+
+# Indic_Conjunct_Break. None is 0.
+const CONSONANT = 1
+
+const LINKER = 2
+
+const CONJUNCT_EXTEND = 3
+
+const PICTOGRAPHIC = 0x40
+
+pub fn entries() -> List[Entry] {
+  table = words(RUNS)
+  [
+    Entry.data("grapheme_table", table.map(|n| Word(n))),
+    grapheme_class(table.length()),
+    grapheme_end(),
+    string_length(),
+    string_chars(),
+  ]
+}
+
+## The table from its text: a number of code points and the letter of their class for each run.
+fn words(runs: String) -> List[Int] {
+  (found, _, _) = runs.code_points().fold(([], 0, 0), |(found, first, count), c| {
+    if c >= 0x30 && c <= 0x39 {
+      (found, first, 10 * count + c - 0x30)
+    } else if count > 0 {
+      ([256 * first + class(c), ..found], first + count, 0)
+    } else {
+      (found, first, 0)
+    }
+  })
+  found.reverse()
+}
+
+## The class of a letter in the text of the table, of which `LETTERS` in scripts/grapheme-tables.py says what
+## they mean.
+fn class(letter: Int) -> Int {
+  letter match {
+    0x6F -> 0
+    0x72 -> CR
+    0x6E -> LF
+    0x63 -> CONTROL
+    0x65 -> EXTEND
+    0x78 -> EXTEND + 16 * CONJUNCT_EXTEND
+    0x6B -> EXTEND + 16 * LINKER
+    0x7A -> ZWJ + 16 * CONJUNCT_EXTEND
+    0x69 -> REGIONAL_INDICATOR
+    0x70 -> PREPEND
+    0x73 -> SPACING_MARK
+    0x6C -> L
+    0x76 -> V
+    0x74 -> T
+    0x64 -> 16 * CONSONANT
+    0x67 -> PICTOGRAPHIC
+    _    -> panic("no class for the letter #{letter}")
+  }
+}
+
+## `grapheme_class(code) -> class`: the class of a code point. The Hangul syllables are computed: every 28th
+## is LV. Otherwise it is in the last run that does not start after the code point.
+fn grapheme_class(runs: Int) -> Entry {
+  Entry.code(
+    "grapheme_class",
+    ["grapheme_table"],
+    """
+    (func $grapheme_class (param $code i32) (result i32)
+      (local $low i32) (local $high i32) (local $middle i32)
+      (if (i32.lt_u (i32.sub (local.get $code) (i32.const 0x20)) (i32.const 0x5f))
+        (then (return (i32.const 0))))
+      (if (i32.lt_u (i32.sub (local.get $code) (i32.const 0xac00)) (i32.const 11172)) (then
+        (return (select (i32.const #{LVT}) (i32.const #{LV})
+          (i32.rem_u (i32.sub (local.get $code) (i32.const 0xac00)) (i32.const 28))))))
+      (local.set $high (i32.const #{runs}))
+      (loop $search
+        (local.set $middle
+          (i32.shr_u (i32.add (local.get $low) (local.get $high)) (i32.const 1)))
+        (if (i32.le_u
+              (i32.shr_u (i32.load (i32.add (global.get $grapheme_table)
+                (i32.shl (local.get $middle) (i32.const 2)))) (i32.const 8))
+              (local.get $code))
+          (then (local.set $low (local.get $middle)))
+          (else (local.set $high (local.get $middle))))
+        (br_if $search (i32.gt_u (i32.sub (local.get $high) (local.get $low)) (i32.const 1))))
+      (i32.load8_u (i32.add (global.get $grapheme_table)
+        (i32.shl (local.get $low) (i32.const 2)))))
+    """,
+  )
+}
+
+## The code of a set of values of Grapheme_Cluster_Break: whether `value`, WAT of one, is in it.
+fn among(value: String, set: List[Int]) -> String {
+  bits = set.fold(0, |bits, n| Int.bit_or(bits, Int.shift_left(1, n)))
+  "(i32.and (i32.shr_u (i32.const #{bits}) #{value}) (i32.const 1))"
+}
+
+## `grapheme_end(at, end) -> address`: where the cluster that starts at `at` ends, in text that ends at `end` and
+## goes on after `at`. The locals that the rules look at:
+##
+## ```text
+## $before   Grapheme_Cluster_Break of the code point before
+## $picture  for GB11: 1 after a pictograph and any number of Extend, 2 after a ZWJ that follows them
+## $odd      for GB12 and GB13: whether the regional indicators up to here in a row are odd in number
+## $conjunct for GB9c: 1 after a consonant, 2 if a linker followed it, with Extend anywhere between
+## ```
+fn grapheme_end() -> Entry {
+  before = "(local.get $before)"
+  here = "(local.get $break)"
+  Entry.code(
+    "grapheme_end",
+    ["grapheme_class"],
+    """
+    (func $grapheme_end (param $at i32) (param $end i32) (result i32)
+      (local $inside i32) (local $code i32) (local $next i32) (local $class i32)
+      (local $break i32) (local $indic i32) (local $pictographic i32)
+      (local $before i32) (local $picture i32) (local $odd i32) (local $conjunct i32)
+      (loop $more
+        ;; The code point at `$at`, and `$next` after it. The high bits of the first byte that
+        ;; say that there are more bytes leave a bit that makes `$code` too large for fewer.
+        (local.set $code (i32.load8_u (local.get $at)))
+        (local.set $next (i32.add (local.get $at) (i32.const 1)))
+        (if (i32.ge_u (local.get $code) (i32.const 0x80))
+          (then
+            (local.set $next (i32.add (local.get $at) (i32.const 2)))
+            (local.set $code (i32.or
+              (i32.shl (i32.and (local.get $code) (i32.const 0x3f)) (i32.const 6))
+              (i32.and (i32.load8_u offset=1 (local.get $at)) (i32.const 0x3f))))
+            (if (i32.ge_u (local.get $code) (i32.const 0x800)) (then
+              (local.set $next (i32.add (local.get $at) (i32.const 3)))
+              (local.set $code (i32.or
+                (i32.shl (i32.and (local.get $code) (i32.const 0x7ff)) (i32.const 6))
+                (i32.and (i32.load8_u offset=2 (local.get $at)) (i32.const 0x3f))))
+              (if (i32.ge_u (local.get $code) (i32.const 0x10000)) (then
+                (local.set $next (i32.add (local.get $at) (i32.const 4)))
+                (local.set $code (i32.or
+                  (i32.shl (i32.and (local.get $code) (i32.const 0x7fff)) (i32.const 6))
+                  (i32.and (i32.load8_u offset=3 (local.get $at)) (i32.const 0x3f)))))))))
+          (else
+            ;; ASCII before ASCII needs no table, except CR.
+            (if (i32.and (i32.eqz (local.get $inside)) (i32.ne (local.get $code) (i32.const 13)))
+              (then
+                (if (i32.eq (local.get $next) (local.get $end)) (then (return (local.get $next))))
+                (if (i32.lt_u (i32.load8_u (local.get $next)) (i32.const 0x80))
+                  (then (return (local.get $next))))))))
+        (local.set $class (call $grapheme_class (local.get $code)))
+        (local.set $break (i32.and (local.get $class) (i32.const 15)))
+        (local.set $indic
+          (i32.and (i32.shr_u (local.get $class) (i32.const 4)) (i32.const 3)))
+        (local.set $pictographic
+          (i32.and (local.get $class) (i32.const #{PICTOGRAPHIC})))
+        (if (local.get $inside) (then
+          (block $joined
+            ;; GB3, GB4, GB5
+            (br_if $joined (i32.and
+              (i32.eq (local.get $before) (i32.const #{CR}))
+              (i32.eq (local.get $break) (i32.const #{LF}))))
+            (if (i32.or #{among(before, [CR, LF, CONTROL])}
+                #{among(here, [CR, LF, CONTROL])})
+              (then (return (local.get $at))))
+            ;; GB9, GB9a, GB9b
+            (br_if $joined #{among(here, [EXTEND, ZWJ, SPACING_MARK])})
+            (br_if $joined (i32.eq (local.get $before) (i32.const #{PREPEND})))
+            ;; GB6, GB7, GB8
+            (br_if $joined (i32.and
+              (i32.eq (local.get $before) (i32.const #{L}))
+              #{among(here, [L, V, LV, LVT])}))
+            (br_if $joined (i32.and #{among(before, [LV, V])}
+              #{among(here, [V, T])}))
+            (br_if $joined (i32.and #{among(before, [LVT, T])}
+              (i32.eq (local.get $break) (i32.const #{T}))))
+            ;; GB9c
+            (br_if $joined (i32.and
+              (i32.eq (local.get $indic) (i32.const #{CONSONANT}))
+              (i32.eq (local.get $conjunct) (i32.const 2))))
+            ;; GB11
+            (br_if $joined (i32.and
+              (i32.ne (local.get $pictographic) (i32.const 0))
+              (i32.eq (local.get $picture) (i32.const 2))))
+            ;; GB12, GB13
+            (br_if $joined (i32.and
+              (i32.eq (local.get $break) (i32.const #{REGIONAL_INDICATOR}))
+              (local.get $odd)))
+            (return (local.get $at)))))
+        (local.set $picture
+          (if (result i32) (local.get $pictographic)
+            (then (i32.const 1))
+            (else
+              (if (result i32) (i32.eq (local.get $picture) (i32.const 1))
+                (then
+                  (if (result i32) (i32.eq (local.get $break) (i32.const #{ZWJ}))
+                    (then (i32.const 2))
+                    (else (i32.eq (local.get $break) (i32.const #{EXTEND})))))
+                (else (i32.const 0))))))
+        (local.set $odd (i32.and
+          (i32.eq (local.get $break) (i32.const #{REGIONAL_INDICATOR}))
+          (i32.eqz (local.get $odd))))
+        (local.set $conjunct
+          (if (result i32) (i32.eq (local.get $indic) (i32.const #{CONSONANT}))
+            (then (i32.const 1))
+            (else
+              (if (result i32) (i32.eq (local.get $indic) (i32.const #{CONJUNCT_EXTEND}))
+                (then (local.get $conjunct))
+                (else
+                  (select (i32.const 2) (i32.const 0) (i32.and
+                    (i32.eq (local.get $indic) (i32.const #{LINKER}))
+                    (i32.ne (local.get $conjunct) (i32.const 0)))))))))
+        (local.set $before (local.get $break))
+        (local.set $inside (i32.const 1))
+        (local.set $at (local.get $next))
+        (br_if $more (i32.lt_u (local.get $at) (local.get $end))))
+      (local.get $end))
+    """,
+  )
+}
+
+## `string_length(string) -> count`: the number of its grapheme clusters.
+fn string_length() -> Entry {
+  Entry.code(
+    "string_length",
+    ["grapheme_end"],
+    """
+    (func $string_length (param $string i32) (result i32)
+      (local $at i32) (local $end i32) (local $count i32)
+      (local.set $at (i32.add (local.get $string) (i32.const #{BYTES})))
+      (local.set $end
+        (i32.add (local.get $at) (i32.load offset=#{LENGTH} (local.get $string))))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $at) (local.get $end)))
+          (local.set $at (call $grapheme_end (local.get $at) (local.get $end)))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (br $more)))
+      (local.get $count))
+    """,
+  )
+}
+
+## `string_chars(string) -> list`: its grapheme clusters, each a String.
+fn string_chars() -> Entry {
+  Entry.code(
+    "string_chars",
+    ["grapheme_end", "alloc_sized", "string", "cons", "cons_ref"],
+    """
+    (func $string_chars (param $string i32) (result i32)
+      (local $at i32) (local $end i32) (local $size i32) (local $char i32)
+      (local $list i32) (local $last i32) (local $cell i32)
+      (local.set $at (i32.add (local.get $string) (i32.const #{BYTES})))
+      (local.set $end
+        (i32.add (local.get $at) (i32.load offset=#{LENGTH} (local.get $string))))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $at) (local.get $end)))
+          (local.set $size
+            (i32.sub (call $grapheme_end (local.get $at) (local.get $end)) (local.get $at)))
+          (local.set $char (call $alloc_sized
+            (i32.add (local.get $size) (i32.const #{BYTES + 1})) (global.get $string)))
+          (i32.store offset=#{LENGTH} (local.get $char) (local.get $size))
+          (memory.copy (i32.add (local.get $char) (i32.const #{BYTES}))
+            (local.get $at) (local.get $size))
+          (local.set $cell (call $cons (i64.extend_i32_u (local.get $char)) (i32.const 0)
+            (global.get $cons_ref)))
+          (if (local.get $last)
+            (then (i32.store offset=#{Layout.slot(1)} (local.get $last) (local.get $cell)))
+            (else (local.set $list (local.get $cell))))
+          (local.set $last (local.get $cell))
+          (local.set $at (i32.add (local.get $at) (local.get $size)))
+          (br $more)))
+      (local.get $list))
+    """,
+  )
+}

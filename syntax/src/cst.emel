@@ -1,12 +1,25 @@
-## Navigating the syntax tree as the reference formatter does with rowan's red tree: a node knows
-## its ancestors, so the printer can look up (`parent`, `ancestors`) as well as down.
-import Tree.{NodeKind, Tree, Branch, Leaf}
-import Token.{Kind, Token, is_trivia, Newline, Comment, DocComment}
+## Navigating the flat syntax tree (`Tree.Tree`). A node knows its ancestors, so that the formatter
+## can look up (`parent`, `ancestors`) as well as down.
+import Std.Bytes.{Bytes}
+import Source.{slice}
+import Token.{Kind, Token, is_trivia}
+import Tree.{NodeKind, Tree, Entry}
 
-## A node with its ancestors, innermost first.
+## A node with its ancestors, innermost first. `start` and `end` are bytes; `first` and `stop` the
+## tokens of the node, trivia included; `index` is its place in the tree.
 ##
 ## The fields are not named `children` and `ancestors`: a function of the module has each name.
-pub type Node(kind: NodeKind, start: Int, end: Int, trees: List[Tree], outer: List[Node])
+pub type Node(
+  kind: NodeKind,
+  start: Int,
+  end: Int,
+  first: Int,
+  stop: Int,
+  index: Int,
+  size: Int,
+  tree: Tree,
+  outer: List[Node],
+)
 
 pub enum Element {
   NodeElement(node: Node)
@@ -19,22 +32,52 @@ pub enum ElementKind {
   OfNode(kind: NodeKind)
 } derive Eq
 
-pub fn root(tree: Tree) -> Node {
-  tree match {
-    Branch(kind, start, end, children) -> Node(kind, start, end, children, [])
-    Leaf(t)                            -> Node(Tree.Root, t.start, t.end, [tree], [])
-  }
+const NOTHING: Entry = Entry(NodeKind.Error, 0, 0, 1)
+
+fn entry(tree: Tree, index: Int) -> Entry {
+  tree.nodes.get(index).or(NOTHING)
 }
 
-## Two nodes are equal when they are the same node of a tree, as rowan's nodes are: the contents
-## are not compared. Nested nodes of the same kind never span the same range at the same depth.
-## Nodes of different trees are not meant to be compared.
+## The node at `index`, under `outer`. With no `outer`, its ancestors are not known.
+pub fn node_at(tree: Tree, index: Int, outer: List[Node]) -> Node {
+  Entry(kind, first, end, size) = entry(tree, index)
+  Node(
+    kind:,
+    start: Token.start_at(tree.tokens, first),
+    end: Token.start_at(tree.tokens, end),
+    first:,
+    stop: end,
+    index:,
+    size:,
+    tree:,
+    outer:,
+  )
+}
+
+pub fn root(tree: Tree) -> Node {
+  node_at(tree, tree.nodes.size() - 1, [])
+}
+
+## The parent of the node at `index`, found by reading forward past its later siblings: for a node
+## read without its ancestors, where only a few need them.
+pub fn parent_of(tree: Tree, index: Int) -> Option[Node] {
+  fn from(i: Int) -> Option[Node] {
+    if i >= tree.nodes.size() {
+      None
+    } else if i - entry(tree, i).size < index {
+      Some(node_at(tree, i, []))
+    } else {
+      from(i + 1)
+    }
+  }
+  from(index + 1)
+}
+
+## Two nodes are equal when they are the same node of a tree. Nodes of different trees are not
+## meant to be compared.
 impl Node: Eq {
   fn eq(self, other) {
-    self.kind == other.kind
-      && self.start == other.start
-      && self.end == other.end
-      && self.outer.length() == other.outer.length()
+    self.index == other.index
   }
 }
 
@@ -42,27 +85,77 @@ pub fn parent(node: Node) -> Option[Node] {
   node.outer.head()
 }
 
-fn child_of(parent: Node, tree: Tree) -> Element {
-  tree match {
-    Branch(kind, start, end, children) -> {
-      NodeElement(Node(kind, start, end, children, [parent, ..parent.outer]))
-    }
-    Leaf(t) -> TokenElement(t)
-  }
+pub fn src(node: Node) -> Bytes {
+  node.tree.src
 }
 
-pub fn children_with_tokens(node: Node) -> List[Element] {
-  node.trees.map(|c| child_of(node, c))
+pub fn text(node: Node) -> String {
+  slice(node.tree.src, node.start, node.end)
+}
+
+pub fn token_text(node: Node, token: Token) -> String {
+  slice(node.tree.src, token.start, token.end)
+}
+
+## Folds the child nodes from the last to the first.
+fn fold_back[B](node: Node, init: B, f: fn(B, Int) -> B) -> B {
+  first = node.index - node.size + 1
+  loop next(i: node.index - 1, acc: init) {
+    if i < first { acc } else { next(i - entry(node.tree, i).size, f(acc, i)) }
+  }
 }
 
 ## The child nodes, without tokens.
 pub fn children(node: Node) -> List[Node] {
-  node.trees.filter_map(|c| {
-    child_of(node, c) match {
-      NodeElement(n)  -> Some(n)
-      TokenElement(_) -> None
-    }
+  outer = [node, ..node.outer]
+  fold_back(node, [], |acc, i| [node_at(node.tree, i, outer), ..acc])
+}
+
+fn tokens_between(node: Node, first: Int, stop: Int, acc: List[Element]) -> List[Element] {
+  if stop <= first {
+    acc
+  } else {
+    t = TokenElement(Token.token_at(node.tree.tokens, stop - 1))
+    tokens_between(node, first, stop - 1, [t, ..acc])
+  }
+}
+
+pub fn children_with_tokens(node: Node) -> List[Element] {
+  outer = [node, ..node.outer]
+  (acc, stop) = fold_back(node, ([], node.stop), |(acc, stop), i| {
+    child = node_at(node.tree, i, outer)
+    ([NodeElement(child), ..tokens_between(node, child.stop, stop, acc)], child.first)
   })
+  tokens_between(node, node.first, stop, acc)
+}
+
+## The tokens directly under the node, trivia included.
+pub fn child_tokens(node: Node) -> List[Token] {
+  fn between(first: Int, stop: Int, acc: List[Token]) -> List[Token] {
+    if stop <= first {
+      acc
+    } else {
+      between(first, stop - 1, [Token.token_at(node.tree.tokens, stop - 1), ..acc])
+    }
+  }
+  (acc, stop) = fold_back(node, ([], node.stop), |(acc, stop), i| {
+    child = entry(node.tree, i)
+    (between(child.end, stop, acc), child.first)
+  })
+  between(node.first, stop, acc)
+}
+
+pub fn child_kind(node: Node, kind: NodeKind) -> Option[Node] {
+  found = fold_back(node, -1, |acc, i| if entry(node.tree, i).kind == kind { i } else { acc })
+  if found < 0 { None } else { Some(node_at(node.tree, found, [node, ..node.outer])) }
+}
+
+pub fn has_child(node: Node, kind: NodeKind) -> Bool {
+  fold_back(node, False, |acc, i| acc || entry(node.tree, i).kind == kind)
+}
+
+pub fn has_children(node: Node) -> Bool {
+  node.size > 1
 }
 
 pub fn element_kind(element: Element) -> ElementKind {
@@ -88,7 +181,7 @@ pub fn is_node(element: Element, kind: NodeKind) -> Bool {
 
 ## Not trivia and not a Newline.
 pub fn is_significant(kind: Kind) -> Bool {
-  !is_trivia(kind) && kind != Newline
+  !is_trivia(kind) && kind != Kind.Newline
 }
 
 ## Children other than trivia and Newline.
@@ -103,46 +196,63 @@ pub fn significant_children(node: Node) -> List[Element] {
 
 ## All the tokens under `node`, in order.
 pub fn tokens(node: Node) -> List[Token] {
-  tokens_onto(node.trees, []).reverse()
+  List.range(node.first, node.stop).map(|i| Token.token_at(node.tree.tokens, i))
 }
 
-fn tokens_onto(trees: List[Tree], acc: List[Token]) -> List[Token] {
-  trees.fold(acc, |a, tree| {
-    tree match {
-      Leaf(t)                   -> [t, ..a]
-      Branch(_, _, _, children) -> tokens_onto(children, a)
-    }
-  })
+## The first token under `node`, from `i`, that satisfies `f`.
+fn token_from(node: Node, i: Int, f: fn(Kind) -> Bool) -> Option[Token] {
+  if i >= node.stop {
+    None
+  } else if f(Token.kind_at(node.tree.tokens, i)) {
+    Some(Token.token_at(node.tree.tokens, i))
+  } else {
+    token_from(node, i + 1, f)
+  }
 }
 
 ## Declaration nodes contain the preceding `##` and newline, so leading items are looked up by
 ## this token rather than by the first token.
 pub fn first_significant_token(node: Node) -> Option[Token] {
-  tokens(node).find(|t| is_significant(t.kind))
+  token_from(node, node.first, is_significant)
 }
 
 pub fn last_token(node: Node) -> Option[Token] {
-  tokens(node).last()
-}
-
-pub fn child_token(node: Node, kind: Kind) -> Option[Token] {
-  node.trees.find(|c| {
-    c match {
-      Leaf(t) -> t.kind == kind
-      _       -> False
-    }
-  }) match {
-    Some(Leaf(t)) -> Some(t)
-    _             -> None
+  if node.stop > node.first {
+    Some(Token.token_at(node.tree.tokens, node.stop - 1))
+  } else {
+    None
   }
 }
 
+## The first token of kind `kind` directly under `node`.
+pub fn child_token(node: Node, kind: Kind) -> Option[Token] {
+  fn between(i: Int, stop: Int, acc: Int) -> Int {
+    if i >= stop {
+      acc
+    } else if Token.kind_at(node.tree.tokens, i) == kind {
+      i
+    } else {
+      between(i + 1, stop, acc)
+    }
+  }
+  (acc, stop) = fold_back(node, (-1, node.stop), |(acc, stop), i| {
+    child = entry(node.tree, i)
+    (between(child.end, stop, acc), child.first)
+  })
+  found = between(node.first, stop, acc)
+  if found < 0 { None } else { Some(Token.token_at(node.tree.tokens, found)) }
+}
+
+pub fn has_token(node: Node, kind: Kind) -> Bool {
+  child_token(node, kind).is_some()
+}
+
 pub fn has_newline_child(node: Node) -> Bool {
-  child_token(node, Newline).is_some()
+  has_token(node, Kind.Newline)
 }
 
 pub fn has_comments(node: Node) -> Bool {
-  tokens(node).any(|t| t.kind == Comment || t.kind == DocComment)
+  token_from(node, node.first, |k| k == Kind.Comment || k == Kind.DocComment).is_some()
 }
 
 ## The ancestors of `node`, itself first.
@@ -157,4 +267,27 @@ pub fn descendants(node: Node) -> List[Node] {
 
 fn descendants_onto(node: Node, acc: List[Node]) -> List[Node] {
   children(node).fold([node, ..acc], |a, child| descendants_onto(child, a))
+}
+
+## Whether `node` or a descendant is of the kind `kind`.
+pub fn holds(node: Node, kind: NodeKind) -> Bool {
+  List.range(node.index - node.size + 1, node.index + 1).any(|i| {
+    entry(node.tree, i).kind == kind
+  })
+}
+
+## The tree as `Kind@start..end` lines, nested elements indented by two spaces.
+pub fn dump(tree: Tree) -> List[String] {
+  dump_onto(root(tree), "", []).reverse()
+}
+
+fn dump_onto(node: Node, indent: String, acc: List[String]) -> List[String] {
+  line = "#{indent}#{node.kind}@#{node.start}..#{node.end}\n"
+  inner = "#{indent}  "
+  children_with_tokens(node).fold([line, ..acc], |lines, child| {
+    child match {
+      NodeElement(n)  -> dump_onto(n, inner, lines)
+      TokenElement(t) -> ["#{inner}#{t.kind}@#{t.start}..#{t.end}\n", ..lines]
+    }
+  })
 }

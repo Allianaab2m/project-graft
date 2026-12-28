@@ -1,2 +1,2 @@
 target/
-tools/oracle/target/
+__pycache__/

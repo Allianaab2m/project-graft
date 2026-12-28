@@ -1,0 +1,924 @@
+## The E and the R of each expression (`[type.rules]`). Follows the first halves of `body/errors.rs` and
+## `body/effects.rs` of the reference type checker.
+##
+## The tree is walked again after the types are inferred: what a call adds is in the type of its callee,
+## which is settled then. Inclusion constraints for definitions, lambdas and local fns go into the table
+## that unification filled, and are solved together (`Solve`).
+##
+## What an `escape` catches or a `with` provides is removed from a set. A set variable in it is replaced
+## with a fresh one whose solution leaves those out (`RowDiff`); nothing is removed from a set type
+## parameter, whose contents are unknown.
+import IntMap
+import IntMap.{IntMap}
+import Std.State.{State}
+import BodyState.{
+  Body,
+  Env,
+  EscapeOf,
+  Group,
+  Here,
+  Later,
+  PendingWith,
+  RowDiff,
+  Rows,
+  def_ty,
+  entries_of,
+  fn_parts,
+  group,
+  handler_deps,
+  here,
+  init_fails,
+  insts_of,
+  items,
+  provided_hosts,
+  rows,
+  type_of,
+  typed,
+  upd_group,
+  upd_here,
+  upd_later,
+  upd_rows,
+}
+import Coverage.{escaped}
+import Facts.{
+  Facts,
+  Findings,
+  def_of,
+  expr_of,
+  is_provided_by_host,
+  item_of,
+  kind_of,
+  local_of,
+  pat_of,
+  prelude_def,
+  problem,
+  report,
+  show,
+}
+import Hir.{
+  Arm,
+  BinaryOp,
+  Block,
+  EAssert,
+  EBinary,
+  EBlock,
+  ECall,
+  EDivert,
+  EEscape,
+  EFail,
+  EField,
+  EIf,
+  EInterpolated,
+  ELambda,
+  EList,
+  EMatch,
+  EPath,
+  ERejoin,
+  ETuple,
+  EUnary,
+  EUpdate,
+  EUse,
+  EWith,
+  ErrorKind,
+  HandlerItem,
+  IConst,
+  IHandler,
+  ILayer,
+  LayerItem,
+  OpPipe,
+  PCtor,
+  PMissing,
+  PWild,
+  ResDef,
+  SExpr,
+  SInterp,
+  SLet,
+  SLocalFn,
+  SText,
+  SelfLocal,
+  SourceModule,
+  Span,
+  WithItem,
+}
+import Infer
+import Infer.{
+  Closed,
+  HandlerOp,
+  Infer,
+  Instance,
+  LayerArg,
+  LocalFnBody,
+  MemberInit,
+  Release,
+  add_subset,
+  add_subset_of,
+  same_tag,
+  shallow_resolve,
+}
+import Items.{check_several_fits}
+import Layer
+import Layer.{
+  Entry,
+  FromEffect,
+  FromHandler,
+  FromMember,
+  check_with_items,
+  init_param_types,
+  item_args,
+  item_evaluated,
+}
+import Refs.{
+  arg_caps,
+  builtin_handler_sets,
+  field_sets,
+  inner_member_ty,
+  instantiate_facts,
+  item_cap_rows,
+}
+import Signature.{defaults_of}
+import Ty.{
+  CapElem,
+  EMPTY_ROW,
+  Effects,
+  Errors,
+  ItemCap,
+  NamedCap,
+  OPENED_IN_INIT,
+  RBound,
+  RCap,
+  ROf,
+  RTag,
+  RVar,
+  Row,
+  RowElem,
+  SelfCap,
+  Tag,
+  Ty,
+  TyBound,
+  TyCap,
+  TyError,
+  TyFn,
+  TyNamed,
+  TyNever,
+  TyVar,
+  caps_in,
+  insert,
+  is_empty_row,
+  row_of,
+  union,
+  var_row,
+}
+
+# ---------------------------------------------------------------------------------------------
+# Expressions
+
+## The expressions whose E and R flow into that of `expr`, in source order. The bodies of lambdas and
+## local fns are left out, and so are the arguments of a handler that a later item of the same `with`
+## overrides, which are not evaluated.
+pub fn sub_exprs(g: Env, expr: Int) -> List[Int] uses { State[Body] } {
+  expr_of(g.x, expr).kind match {
+    EInterpolated(parts) -> parts.filter_map(|p| {
+      p match {
+        SInterp(e) -> Some(e)
+        SText(_)   -> None
+      }
+    })
+    EField(base, _)             -> [base]
+    ECall(callee, args)         -> [callee, ..args.map(|a| a.value)]
+    EUnary(_, operand)          -> [operand]
+    EBinary(_, lhs, rhs)        -> [lhs, rhs]
+    ETuple(elems)               -> elems
+    EList(elems, rest)          -> elems.append(of_option(rest))
+    EBlock(block) -> block.stmts.filter_map(|s| {
+      s match {
+        SLet(_, _, value) -> Some(value)
+        SExpr(e)          -> Some(e)
+        SLocalFn(_)       -> None
+      }
+    }).append(of_option(block.tail))
+    EIf(cond, yes, no)          -> [cond, yes, ..of_option(no)]
+    EMatch(inner, arms)         -> [inner, ..arm_exprs(arms)]
+    EEscape(inner, arms)        -> [inner, ..arm_exprs(arms)]
+    EFail(e)                    -> [e]
+    EAssert(e)                  -> [e]
+    EDivert(e)                  -> [e]
+    ERejoin(e, _)               -> [e]
+    EUpdate(ctor, fields, base) -> [ctor, ..fields.map(|f| f.value)].append([base])
+    EWith(listed, body) -> {
+      is_run = evaluated(g, expr, listed)
+      listed.zip(is_run).flat_map(|(item, run)| if run { item_args(item) } else { [] }).append(
+        [body],
+      )
+    }
+    _                           -> []
+  }
+}
+
+fn of_option(e: Option[Int]) -> List[Int] {
+  e match {
+    Some(x) -> [x]
+    None    -> []
+  }
+}
+
+fn arm_exprs(arms: List[Arm]) -> List[Int] {
+  arms.flat_map(|arm| of_option(arm.guard).append([arm.body]))
+}
+
+## Whether the arguments of each item of the `with` expression `site` are evaluated.
+pub fn evaluated(g: Env, site: Int, listed: List[WithItem]) -> List[Bool] uses { State[Body] } {
+  entries = entries_of(g, site)
+  insts = insts_of(site)
+  listed.enumerate().map(|(i, item)| item_evaluated(g.x, entries, insts, i, item))
+}
+
+fn union_all(found: List[Row]) -> Row {
+  found.fold(EMPTY_ROW, union)
+}
+
+## `row` without the elements `minus`, for a set of errors (`effects` is False) or of effects. A tag
+## removes only the same tag, whose type arguments are unified first if they are not known, and a
+## capability only the same capability. In R, the name of an effect is the effect.
+fn without(row: Row, minus: List[RowElem], effects: Bool) -> Row
+  uses { State[Body], State[Infer] } {
+  resolved = Infer.resolve_row(row)
+  if minus.is_empty() || is_empty_row(resolved) {
+    resolved
+  } else {
+    row_of(
+      resolved.elems.filter_map(|e| {
+        e match {
+          RVar(v) -> {
+            d = if effects { Infer.new_effect_row_var() } else { Infer.new_row_var() }
+            upd_group(|s| Group(diffs: [RowDiff(d, v, minus, False), ..s.diffs], ..s))
+            Some(RVar(d))
+          }
+          _ -> if removes(minus, e) { None } else { Some(e) }
+        }
+      }),
+    )
+  }
+}
+
+## Whether `minus` has the element `e` of a set.
+pub fn removes(minus: List[RowElem], e: RowElem) -> Bool uses { State[Infer] } {
+  e match {
+    RTag(t) -> minus.any(|m| {
+      m match {
+        RTag(own) -> same_tag(own, t)
+        _         -> False
+      }
+    })
+    RCap(c) -> {
+      is_name = c.id match {
+        NamedCap(_, _) -> True
+        _              -> False
+      }
+      minus.any(|m| {
+        m match {
+          RCap(own) -> own.id == c.id
+          RTag(own) -> is_name && same_tag(own, c.tag)
+          _         -> False
+        }
+      })
+    }
+    # The set of a field of a handler, removed at the end of the body.
+    RBound(_) -> minus.any(|m| m == e)
+    _         -> False
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# E
+
+## Finds the E of `expr` and records it.
+fn fails_of(g: Env, expr: Int) -> Row uses { State[Body], State[Infer], State[Findings] } {
+  row = fails_in(g, expr)
+  record_fails(expr, row)
+  row
+}
+
+fn record_fails(expr: Int, row: Row) -> () uses { State[Body] } {
+  if row != EMPTY_ROW {
+    upd_rows(|r| {
+      fails = r.fails
+      rest = Rows(fails: IntMap.empty(), ..r)
+      Rows(fails: fails.insert(expr, row), ..rest)
+    })
+  }
+}
+
+fn sub_fails(g: Env, expr: Int) -> Row uses { State[Body], State[Infer], State[Findings] } {
+  sub_exprs(g, expr).fold(EMPTY_ROW, |acc, e| union(acc, fails_of(g, e)))
+}
+
+fn fails_in(g: Env, expr: Int) -> Row uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  e = expr_of(x, expr)
+  e.kind match {
+    ECall(callee, _) -> {
+      row = sub_fails(g, expr)
+      union(row, callee_fails(g, callee, e.span))
+    }
+    EBinary(OpPipe, lhs, rhs) -> {
+      left = fails_of(g, lhs)
+      # `x |> f(a)` is `f(x, a)`: the call on the right has its own E without that of `x`.
+      right = expr_of(x, rhs).kind match {
+        ECall(callee, _) -> {
+          row = sub_fails(g, rhs)
+          own = union(row, callee_fails(g, callee, e.span))
+          record_fails(rhs, own)
+          own
+        }
+        _ -> {
+          row = fails_of(g, rhs)
+          union(row, callee_fails(g, rhs, e.span))
+        }
+      }
+      union(left, right)
+    }
+    EBlock(block) -> {
+      local_fn_fails(g, block)
+      sub_fails(g, expr)
+    }
+    EEscape(inner, arms) -> escape_fails(g, inner, arms)
+    # `e!` fails as `e` does, and with the absence it diverts.
+    EDivert(inner) -> {
+      row = fails_of(g, inner)
+      union(row, divert_row(g, inner))
+    }
+    # `e?` and `e?T?` are an escape that catches one error; `e?` catches `Option.Missing`.
+    ERejoin(inner, tag) -> {
+      row = fails_of(g, inner)
+      tag match {
+        Some((ResDef(t), span)) -> {
+          upd_rows(|r| Rows(named_rejoins: [(inner, span, t), ..r.named_rejoins], ..r))
+          without(row, [RTag(Tag(t, []))], False)
+        }
+        # Not an error (E2106): everything counts as caught, so that errors do not cascade.
+        Some(_) -> EMPTY_ROW
+        None    -> without(row, of_option(x.missing).map(|t| RTag(Tag(t, []))), False)
+      }
+    }
+    EFail(inner) -> {
+      row = fails_of(g, inner)
+      ty = Infer.resolve(type_of(inner))
+      if may_be_error(ty) {
+        insert(row, ROf(ty))
+      } else {
+        report(not_an_error(x, expr_of(x, inner).span, ty))
+        row
+      }
+    }
+    EWith(listed, _)     -> with_fails(g, expr, listed)
+    # The E of the body is in the type of the lambda; it comes out where the lambda is called.
+    ELambda(_, body) -> {
+      row = fails_of(g, body)
+      group().lambdas.get(expr) match {
+        Some((v, _)) -> add_subset(row, var_row(v), Infer.Lambda)
+        None         -> ()
+      }
+      EMPTY_ROW
+    }
+    _                    -> sub_fails(g, expr)
+  }
+}
+
+## Whether `ty` can stand for one error type: an error, a type parameter, a type variable not yet
+## determined. `Never` and a broken type are accepted, so that errors do not cascade.
+pub fn may_be_error(ty: Ty) -> Bool uses { State[Infer] } {
+  ty match {
+    TyNamed(con, _) -> Infer.error_tag(con).is_some()
+    TyBound(_)      -> True
+    TyVar(_)        -> True
+    TyNever         -> True
+    TyError         -> True
+    _               -> False
+  }
+}
+
+fn not_an_error(x: Facts, span: Span, found: Ty) -> Facts.TyDiag {
+  problem(Some(span), "E3202", "expected an error value, found `#{show(x, [], found)}`")
+}
+
+## The E of the function type of a callee. A single-error type parameter with a type that is not an
+## error is E3202.
+fn callee_fails(g: Env, callee: Int, span: Span) -> Row
+  uses { State[Body], State[Infer], State[Findings] } {
+  shallow_resolve(type_of(callee)) match {
+    TyFn(f) -> f.fails.elems.fold(EMPTY_ROW, |acc, e| {
+      wrong = e match {
+        ROf(ty) -> {
+          t = Infer.resolve(ty)
+          if may_be_error(t) { None } else { Some(t) }
+        }
+        _ -> None
+      }
+      wrong match {
+        Some(t) -> {
+          report(not_an_error(g.x, span, t))
+          acc
+        }
+        None -> insert(acc, e)
+      }
+    })
+    _ -> EMPTY_ROW
+  }
+}
+
+## What `e!` adds to the E of `e`: `Option.Missing`, or the error of a Result.
+fn divert_row(g: Env, operand: Int) -> Row uses { State[Body], State[Infer] } {
+  Infer.resolve(type_of(operand)) match {
+    TyNamed(con, args) -> if Some(con) == g.known.option {
+      Row(of_option(g.x.missing).map(|t| RTag(Tag(t, []))))
+    } else if Some(con) == g.known.result {
+      args.get(1).map(|e| Row([ROf(e)])).or(EMPTY_ROW)
+    } else {
+      EMPTY_ROW
+    }
+    _ -> EMPTY_ROW
+  }
+}
+
+## The E of the body of a local fn is in its type; it comes out where the local fn is called.
+fn local_fn_fails(g: Env, block: Block) -> () uses { State[Body], State[Infer], State[Findings] } {
+  block.stmts.each(|s| {
+    s match {
+      SLocalFn(f) -> group().local_fns.get(f.local) match {
+        Some(info) -> {
+          row = fails_of(g, info.body)
+          add_subset(row, info.fails, LocalFnBody(f.local))
+        }
+        None -> ()
+      }
+      _ -> ()
+    }
+  })
+}
+
+fn is_wild(x: Facts, pat: Int) -> Bool {
+  pat_of(x, pat).kind match {
+    PWild -> True
+    _     -> False
+  }
+}
+
+fn escape_fails(g: Env, inner: Int, arms: List[Arm]) -> Row
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  inner_row = fails_of(g, inner)
+  # The first `_` without a guard handles every error that reaches it, so the arms below it never run.
+  wildcard = arms.find_index(|arm| arm.guard.is_none() && is_wild(x, arm.pat))
+  above = wildcard.map(|i| arms.take(i)).or(arms)
+  caught = above.filter_map(|arm| {
+    pat_of(x, arm.pat).kind match {
+      PCtor(ResDef(def), _, _) where kind_of(x, def) == ErrorKind -> Some((arm, def))
+      _                                                           -> None
+    }
+  })
+  # The fields of an error caught by its constructor record the capabilities that its tag records: the
+  # tag in E is compared with that of the pattern, whose sets take those of the tag.
+  caught.each(|(arm, def)| {
+    typed().pats.get(arm.pat) match {
+      Some(TyNamed(_, [first, ..more])) -> {
+        sup = insert(var_row(Infer.new_row_var()), RTag(Tag(def, [first, ..more])))
+        add_subset(inner_row, sup, Infer.Lambda)
+      }
+      _ -> ()
+    }
+  })
+  # With an arm that is a variable or a guarded `_` (E3203), everything counts as caught, so that errors
+  # do not cascade.
+  broken = arms.any(|arm| {
+    pat_of(x, arm.pat).kind match {
+      PCtor(_, _, _) -> False
+      PMissing       -> False
+      PWild          -> arm.guard.is_some()
+      _              -> True
+    }
+  })
+  left = if broken || wildcard.is_some() {
+    EMPTY_ROW
+  } else {
+    # Only errors whose values the arms fully catch are removed.
+    without(inner_row, escaped(g, caught).map(|d| RTag(Tag(d, []))), False)
+  }
+  row = arm_exprs(arms).fold(left, |acc, e| union(acc, fails_of(g, e)))
+  found = EscapeOf(
+    inner,
+    caught.map(|(arm, d)| (arm.pat, d)),
+    wildcard.and_then(|i| arms.get(i)).map(|arm| arm.pat),
+  )
+  upd_rows(|r| Rows(escapes: [found, ..r.escapes], ..r))
+  row
+}
+
+## The E of a `with`: that of the body, of the arguments of the items that are initialized, and of the
+## inits of their handlers.
+fn with_fails(g: Env, expr: Int, listed: List[WithItem]) -> Row
+  uses { State[Body], State[Infer], State[Findings] } {
+  is_run = evaluated(g, expr, listed)
+  # The arguments of the others are looked at for what they report.
+  listed.zip(is_run).each(|(item, run)| {
+    if !run {
+      item_args(item).each(|arg| {
+        _ = fails_of(g, arg)
+      })
+    }
+  })
+  inner = sub_fails(g, expr)
+  of_inits = entries_of(g, expr).fold(inner, |acc, e| {
+    own = e.source match {
+      FromHandler(h) -> builtin_handler_sets(g.x, h, e.ty_args, Errors) match {
+        # The tasks of a built-in handler fail the `with`.
+        Some(set) -> set
+        # An error of init can record a capability that init receives: it is that of the argument.
+        None      -> instantiate_facts(init_fails(g, h), e.ty_args, item_cap_rows(expr, e), Errors)
+      }
+      _ -> EMPTY_ROW
+    }
+    union(union(acc, own), e.needs.map(|n| n.fails).or(EMPTY_ROW))
+  })
+  items().members.get(expr).or([]).fold(
+    of_inits,
+    |acc, (i, f)| if is_run.get(i) == Some(True) { union(acc, f.fails) } else { acc },
+  )
+}
+
+# ---------------------------------------------------------------------------------------------
+# R
+
+## Finds the R of `expr` and records it. `called` tells whether it is the callee of a call.
+fn uses_of(g: Env, expr: Int, called: Bool) -> Row
+  uses { State[Body], State[Infer], State[Findings] } {
+  row = uses_in(g, expr, called)
+  if row != EMPTY_ROW {
+    upd_rows(|r| {
+      used = r.uses_
+      rest = Rows(uses_: IntMap.empty(), ..r)
+      Rows(uses_: used.insert(expr, row), ..rest)
+    })
+  }
+  row
+}
+
+fn sub_uses(g: Env, expr: Int) -> Row uses { State[Body], State[Infer], State[Findings] } {
+  sub_exprs(g, expr).fold(EMPTY_ROW, |acc, e| union(acc, uses_of(g, e, False)))
+}
+
+fn callee_uses(callee: Int) -> Row uses { State[Body], State[Infer] } {
+  shallow_resolve(type_of(callee)) match {
+    TyFn(f) -> f.uses
+    _       -> EMPTY_ROW
+  }
+}
+
+fn uses_in(g: Env, expr: Int, called: Bool) -> Row
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  expr_of(x, expr).kind match {
+    # `use` of a host effect is E4402 and adds nothing.
+    EUse(ResDef(eff), _) where is_provided_by_host(x, eff) -> EMPTY_ROW
+    EUse(_, _) -> type_of(expr) match {
+      TyCap(tags, _) -> row_of(tags.map(RTag))
+      _              -> EMPTY_ROW
+    }
+    ELambda(_, body) -> {
+      row = body_uses(g, expr, body)
+      # The unknown sets of a closure checked against a quantified function type are in the R of that
+      # type; the side that calls it provides them.
+      own = without_rigid(row, expr)
+      group().lambdas.get(expr) match {
+        Some((_, v)) -> add_subset_of(Effects, own, var_row(v), Infer.Lambda)
+        None         -> ()
+      }
+      EMPTY_ROW
+    }
+    EBlock(block) -> {
+      block.stmts.each(|s| {
+        s match {
+          SLocalFn(f) -> group().local_fns.get(f.local) match {
+            Some(info) -> {
+              row = body_uses(g, info.body, info.body)
+              add_subset_of(Effects, row, info.uses, LocalFnBody(f.local))
+            }
+            None -> ()
+          }
+          _ -> ()
+        }
+      })
+      sub_uses(g, expr)
+    }
+    EWith(listed, body)                                    -> with_uses(g, expr, listed, body)
+    # `x.op` without a call, through an effect alias or `(use E)`, is a function value that finds E when
+    # it is called: E is in the R of its type.
+    EField(base, _) where !called
+      && typed().ops.contains(expr)
+      && x.program.alias_uses.contains(base) -> EMPTY_ROW
+    ECall(callee, args) -> {
+      first = uses_of(g, callee, True)
+      row = args.fold(first, |acc, a| union(acc, uses_of(g, a.value, False)))
+      union(row, callee_uses(callee))
+    }
+    EBinary(OpPipe, lhs, rhs) -> {
+      left = uses_of(g, lhs, False)
+      expr_of(x, rhs).kind match {
+        # The call on the right adds the R of its callee.
+        ECall(_, _) -> union(left, uses_of(g, rhs, False))
+        _ -> {
+          right = uses_of(g, rhs, True)
+          union(union(left, right), callee_uses(rhs))
+        }
+      }
+    }
+    _                                                      -> sub_uses(g, expr)
+  }
+}
+
+fn without_rigid(row: Row, binder: Int) -> Row uses { State[Body], State[Infer] } {
+  group().rigid.get(binder) match {
+    Some(caps) -> without(row, caps.map(RCap), True)
+    None       -> row
+  }
+}
+
+## The R of the body of a lambda or a local fn, with the capabilities in the types of the values that it
+## captures. The `with`s around it do not provide it.
+fn body_uses(g: Env, binder: Int, body: Int) -> Row
+  uses { State[Body], State[Infer], State[Findings] } {
+  Infer.enter_scope(binder)
+  row = uses_of(g, body, False)
+  Infer.exit_scope()
+  typed().captured.get(binder).or([]).reverse().fold(row, |acc, local| {
+    h = here().def
+    captured = if local_of(g.x, local).kind == SelfLocal && kind_of(g.x, h) == Hir.HandlerKind {
+      # A captured `self` is the capability of its handler.
+      Row([self_cap(h)])
+    } else {
+      typed().locals.get(local).map(Refs.captured_by).or(EMPTY_ROW)
+    }
+    union(acc, captured)
+  })
+}
+
+fn self_cap(handler_def: Int) -> RowElem {
+  RCap(CapElem(SelfCap(handler_def), "self", Tag(handler_def, [])))
+}
+
+## The R of a `with`: that of the body without the effects provided, and what each provider requires
+## without what the others in the same `with` provide. The arguments of init are evaluated outside, so
+## their R is added as it is.
+##
+## A label listed alone provides its base and requires the label; `L by P` provides L and requires what P
+## requires. A provider of an effect also provides the effect's labels declared `default`, unless the
+## same `with` gives them a provider; those are removed from the R of the body only.
+fn with_uses(g: Env, expr: Int, listed: List[WithItem], body: Int) -> Row
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  arg_rows = listed.map(|item| item_args(item).map(|arg| uses_of(g, arg, False)))
+  entries = entries_of(g, expr)
+  provided = entries.filter(|e| e.named).map(|e| e.eff)
+  Infer.enter_scope(expr)
+  body_row = uses_of(g, body, False)
+  Infer.exit_scope()
+  check_with_items(x, g.sigs, listed, insts_of(expr))
+  opened = items().members.get(expr).or([])
+  deps = entries.map(|e| requirement(g, expr, e, opened))
+  check_several_fits(g, expr, entries, body_row, deps)
+  begin: List[(Tag, Int)] = []
+  defaults = entries.enumerate().fold(begin, |acc, (i, e)| {
+    if e.named {
+      defaults_of(g.sigs, e.eff).map(|l| Tag(l, [])).fold(acc, |found, tag| {
+        if provided.any(|p| p == tag) || found.any(|(t, _)| t == tag) {
+          found
+        } else {
+          found.append([(tag, i)])
+        }
+      })
+    } else {
+      acc
+    }
+  })
+  own = |i: Int| RCap(CapElem(ItemCap(expr, i), "", Tag(here().def, [])))
+  made = listed.enumerate().map(|(i, _)| own(i))
+  # The effects provided and the capabilities made are removed at once: a set variable made outside the
+  # `with` cannot have its capabilities, even on the way. The members that an init opened through the
+  # handlers of this `with` end with it too.
+  minus = provided.append(defaults.map(|(t, _)| t)).map(RTag).append(made).append(
+    [own(OPENED_IN_INIT)],
+  )
+  start = without(body_row, minus, True)
+  required = entries.zip(deps).fold(start, |acc, (e, dep)| {
+    others = provided.filter(|p| !e.own.any(|t| t == p))
+    is_builtin = e.source match {
+      FromHandler(h) -> builtin_handler_sets(x, h, e.ty_args, Effects).is_some()
+      _              -> False
+    }
+    row = if is_builtin {
+      # The tasks of a built-in handler may use the capabilities of the items before it. Its own and
+      # those of the items after it are removed too, so that they do not leave through the R of the
+      # `with`: the set type argument of the item reports them (`Leaks`).
+      same = if e.named { e.own.filter(|t| is_group(g, t.def)) } else { [] }
+      Infer.push_hint(e.span)
+      out = without(dep, others.append(same).map(RTag).append(made), True)
+      Infer.pop_hint()
+      out
+    } else {
+      without(dep, others.map(RTag), True)
+    }
+    union(acc, row)
+  })
+  # After the effects above are compared, which may determine type arguments.
+  captured = entries.fold(required, |acc, e| union(acc, captured_by_item(g, expr, e, opened)))
+  is_run = evaluated(g, expr, listed)
+  row = arg_rows.zip(is_run).fold(
+    captured,
+    |acc, (found, run)| if run { union(acc, union_all(found)) } else { acc },
+  )
+  waiting = PendingWith(expr, body, entries, deps, defaults, is_run)
+  upd_later(|l| Later(withs: [waiting, ..l.withs], ..l))
+  row
+}
+
+## requires(H) of the provider `e` of the `with` expression `site`: the effect or the label that an item
+## names, or the capability that a handler member is opened through.
+fn requirement(g: Env, site: Int, e: Entry, opened: List[(Int, Ty.FnTy)]) -> Row
+  uses { State[Body], State[Infer] } {
+  e.source match {
+    FromHandler(h) -> builtin_handler_sets(g.x, h, e.ty_args, Effects) match {
+      Some(set) -> set
+      None      -> instantiate_facts(handler_deps(g, h), e.ty_args, item_cap_rows(site, e), Effects)
+    }
+    FromEffect(t) -> Row([RTag(t)])
+    FromMember(_, _, item) -> e.needs match {
+      Some(n) -> n.uses
+      None    -> opened.find(|(i, _)| i == item).map(|(_, f)| f.uses).or(EMPTY_ROW)
+    }
+  }
+}
+
+## captures(H): the capabilities in the types of the arguments of the init that an item runs, whatever the
+## init does with them.
+fn captured_by_item(g: Env, site: Int, e: Entry, opened: List[(Int, Ty.FnTy)]) -> Row
+  uses { State[Body], State[Infer] } {
+  e.source match {
+    FromHandler(h) -> arg_caps(init_param_types(g.sigs, h, e.ty_args, item_cap_rows(site, e)))
+    FromEffect(_)  -> EMPTY_ROW
+    FromMember(_, _, item) -> e.needs match {
+      Some(n) -> n.arg_caps
+      None    -> arg_caps(opened.find(|(i, _)| i == item).map(|(_, f)| f.params).or([]))
+    }
+  }
+}
+
+## Whether `eff` is the effect of a task group or of a background.
+pub fn is_group(g: Env, eff: Int) -> Bool {
+  g.known.tasks == Some(eff) || g.known.spawn == Some(eff)
+}
+
+## `row` without what ends with the body of an operation, the init or the release of the handler `def`:
+## its `self`, the sets of its fields (of the parameters of the init, in the init), which are values that
+## the handler holds or is given, and the External of its module, which only the handlers of a module
+## provide.
+fn end_self(g: Env, row: Row, def: Int, in_init: Bool) -> Row uses { State[Body], State[Infer] } {
+  sets = if in_init { Signature.init_captures(g.sigs, def).elems } else { field_sets(g, def) }
+  external = def_of(g.x, def).module match {
+    SourceModule(m) -> of_option(g.x.program.externals.get(m))
+    _               -> []
+  }
+  without(row, [self_cap(def), ..sets].append(external.map(|d| RTag(Tag(d, [])))), True)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Definitions
+
+## Makes `def` the definition whose expressions are looked at.
+fn at_def(def: Int) -> () uses { State[Body], State[Infer] } {
+  upd_here(|h| Here(def:, ..h))
+  Infer.reset_scopes()
+}
+
+## The bodies whose E and R must be in what is declared.
+fn declared_body(g: Env, def: Int) -> Option[(Int, Ty.FnTy)] uses { State[Body], State[Infer] } {
+  body = fn_parts(g.x, def).and_then(|p| p.body)
+  (body, def_ty(g, def).map(shallow_resolve)) match {
+    (Some(b), Some(TyFn(f))) -> Some((b, f))
+    _                        -> None
+  }
+}
+
+fn layer_arg_exprs(l: LayerItem) -> List[(Int, Int)] {
+  l.members.enumerate().flat_map(|(i, m)| m.args.map(|a| a.args).or([]).map(|arg| (i, arg.value)))
+}
+
+## Finds the E of the bodies of the definitions, and requires that it is in what is declared.
+pub fn infer_fails(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  group().defs.reverse().each(|def| {
+    at_def(def)
+    item_of(g.x, def) match {
+      # The value of a const cannot fail.
+      Some(IConst(c)) -> {
+        row = fails_of(g, c.value)
+        add_subset(row, EMPTY_ROW, Infer.Body(def))
+      }
+      Some(IHandler(h)) -> handler_fails(g, def, h)
+      # Nor can the arguments of the items of a layer.
+      Some(ILayer(l)) -> layer_arg_exprs(l).each(|(i, arg)| {
+        row = fails_of(g, arg)
+        add_subset(row, EMPTY_ROW, LayerArg(def, i, arg))
+      })
+      _ -> declared_body(g, def) match {
+        Some((body, f)) -> {
+          row = fails_of(g, body)
+          add_subset(row, f.fails, Infer.Body(def))
+        }
+        None -> ()
+      }
+    }
+  })
+}
+
+fn handler_fails(g: Env, def: Int, item: HandlerItem) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  s = group()
+  s.bodies.reverse().filter(|b| b.owner == def).each(|b| {
+    row = fails_of(g, b.body)
+    add_subset(row, b.fails, HandlerOp(def, b.index))
+  })
+  s.parts.reverse().filter(|p| p.owner == def).each(|p| {
+    row = fails_of(g, p.body)
+    if p.is_release {
+      add_subset(row, EMPTY_ROW, Release(def))
+    } else {
+      # The init of an inner handler fails as its handler member declares.
+      item.member.and_then(Facts.res_def).and_then(|m| inner_member_ty(g, def, m)) match {
+        Some(f) -> add_subset(row, f.fails, MemberInit(def))
+        None    -> ()
+      }
+      add_subset(row, init_fails(g, def), Infer.HandlerPart)
+    }
+  })
+}
+
+## Finds the R of the bodies of the definitions, and requires that it is in what is declared or, for a
+## handler, in its dependencies.
+pub fn infer_uses(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  group().defs.reverse().each(|def| {
+    at_def(def)
+    item_of(x, def) match {
+      Some(IConst(c)) -> {
+        row = uses_of(g, c.value, False)
+        add_subset_of(Effects, row, EMPTY_ROW, Infer.Body(def))
+      }
+      Some(IHandler(h)) -> handler_uses(g, def, h)
+      Some(ILayer(l)) -> layer_arg_exprs(l).each(|(i, arg)| {
+        row = uses_of(g, arg, False)
+        add_subset_of(Effects, row, EMPTY_ROW, LayerArg(def, i, arg))
+      })
+      _ -> declared_body(g, def) match {
+        None -> ()
+        Some((body, f)) -> {
+          row = uses_of(g, body, False)
+          closed = g.closed.get(def)
+          closed match {
+            # The entry provides its host effects.
+            Some(context) -> {
+              hosts = provided_hosts(context).filter_map(|n| prelude_def(x, n))
+              allowed = row_of(hosts.map(|d| RTag(Tag(d, []))))
+              add_subset_of(Effects, row, allowed, Closed(def))
+            }
+            None -> ()
+          }
+          # For `main` or a test function with a `uses` clause, only that it is not empty is reported.
+          written = fn_parts(x, def).and_then(|p| p.sig).and_then(|sig| sig.uses).is_some()
+          if closed.is_none() || !written {
+            add_subset_of(Effects, row, f.uses, Infer.Body(def))
+          }
+        }
+      }
+    }
+  })
+}
+
+fn handler_uses(g: Env, def: Int, item: HandlerItem) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  s = group()
+  deps = handler_deps(g, def)
+  s.bodies.reverse().filter(|b| b.owner == def).each(|b| {
+    Infer.enter_scope(b.body)
+    row = uses_of(g, b.body, False)
+    Infer.exit_scope()
+    # The capability parameters end with the body.
+    own = without_rigid(end_self(g, row, def, False), b.body)
+    add_subset_of(Effects, own, deps, HandlerOp(def, b.index))
+  })
+  # The R of init and release are dependencies too.
+  s.parts.reverse().filter(|p| p.owner == def).each(|p| {
+    row = uses_of(g, p.body, False)
+    own = end_self(g, row, def, !p.is_release)
+    add_subset_of(Effects, own, deps, Infer.HandlerPart)
+  })
+  # What the inner handlers require is provided where the outer handler is.
+  item.inner.each(|inner| add_subset_of(Effects, handler_deps(g, inner), deps, Infer.HandlerPart))
+}

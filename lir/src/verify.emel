@@ -1,0 +1,320 @@
+## Checks a module of the low IR: a variable is defined once and before its use, a value has the type that it is
+## used as, control only goes where it can, and each stage has only what it allows (`Low.Stage`).
+import Std.Map
+import Std.Map.{Map}
+import Std.State
+import Std.State.{State}
+import Core.Mono.{MAny, MBOOL, MEvidence, MNever, MUNIT, Type, key}
+import Core.Typing
+import Core.Typing.{Shapes}
+import Explicit
+import Flow.{is_void}
+import Resume
+import Low.{
+  AVar,
+  Again,
+  Block,
+  Break,
+  Code,
+  Constant,
+  Counted,
+  Direct,
+  Fail,
+  Flow,
+  Function,
+  Handled,
+  Host,
+  If,
+  Let,
+  Lifted,
+  Module,
+  Never,
+  Operand,
+  Protect,
+  Repeat,
+  Resumable,
+  Return,
+  Seq,
+  Stmt,
+  Switch,
+  ToBlock,
+  ToCaller,
+  Unreachable,
+  Unwind,
+  VBox,
+  VCall,
+  VCaptured,
+  VClosure,
+  VFn,
+  VRecord,
+  VUnbox,
+  Value,
+  Var,
+  Yield,
+  end_reads,
+  operands,
+  reads,
+  type_of,
+}
+
+type St(problems: List[String], defined: Map[String, Bool], at: String)
+
+## What the code being checked can see.
+type Scope(
+  ## Whether the function may wait.
+  suspends: Bool,
+  vars: Map[String, Type],
+  ## Blocks → the variable for their value; loops → the types of their variables.
+  blocks: Map[String, Option[Var]],
+  loops: Map[String, List[Type]],
+  ret: Type,
+)
+
+type Cx(shapes: Shapes, module: Module, functions: Map[String, Function], flags: Map[String, Bool])
+
+pub fn verify(m: Module, shapes: Shapes) -> List[String] {
+  none: Map[String, Function] = Map.empty()
+  no_flags: Map[String, Bool] = Map.empty()
+  c = Cx(
+    shapes,
+    m,
+    m.functions.fold(none, |all, f| all.insert(f.name, f)),
+    m.functions.fold(no_flags, |all, f| if f.defects { all.insert(f.name, True) } else { all }),
+  )
+  ((), done) = State.run(St([], Map.empty(), ""), || m.functions.each(|f| function(c, f)))
+  done.problems.reverse()
+}
+
+fn problem(text: String) -> () uses { State[St] } {
+  state <- State[St]
+  s = state.get()
+  state.set(St(problems: ["#{s.at}: #{text}", ..s.problems], ..s))
+}
+
+fn function(c: Cx, f: Function) -> () uses { State[St] } {
+  state <- State[St]
+  state.set(St(defined: Map.empty(), at: f.name, ..state.get()))
+  start = Scope(f.suspends, Map.empty(), Map.empty(), Map.empty(), f.ret)
+  scope = f.params.fold(start, define)
+  f.body match {
+    Host(..)    -> ()
+    Code(s)     -> whole(c, scope, s)
+    Constant(s) -> whole(c, scope, s)
+  }
+}
+
+fn define(scope: Scope, v: Var) -> Scope uses { State[St] } {
+  state <- State[St]
+  s = state.get()
+  if s.defined.contains(v.name) { problem("`#{v.name}` is defined twice") }
+  if is_void(v.ty) { problem("`#{v.name}` has nothing to hold") }
+  s2 = state.get()
+  state.set(St(defined: s2.defined.insert(v.name, True), ..s2))
+  Scope(vars: scope.vars.insert(v.name, v.ty), ..scope)
+}
+
+fn whole(c: Cx, scope: Scope, s: Seq) -> () uses { State[St] } {
+  s.end match {
+    Yield(_) -> problem("the body ends without a way out")
+    _        -> ()
+  }
+  sequence(c, scope, s, None)
+}
+
+fn is_same(c: Cx, want: Type, got: Type) -> Bool {
+  Typing.same(c.shapes, want, got) || got == MEvidence && want == MEvidence
+}
+
+fn gives(c: Cx, want: Option[Type], got: Option[Operand], what: String) -> () uses { State[St] } {
+  (want, got) match {
+    (Some(t), Some(o)) -> if !is_same(c, t, type_of(o)) {
+      problem("#{what} is #{key(type_of(o), True)}, not #{key(t, True)}")
+    }
+    (Some(t), None) -> problem("#{what} is missing, a value of #{key(t, True)}")
+    _               -> ()
+  }
+}
+
+fn seen(scope: Scope, o: Operand) -> () uses { State[St] } {
+  o match {
+    AVar(v) -> scope.vars.get(v.name) match {
+      Some(t) -> if t != v.ty { problem("`#{v.name}` is used as #{key(v.ty, True)}") }
+      None    -> problem("`#{v.name}` is used before its definition")
+    }
+    _ -> ()
+  }
+}
+
+## `dst` is the variable for what a `Yield` gives.
+fn sequence(c: Cx, scope: Scope, s: Seq, dst: Option[Var]) -> () uses { State[St] } {
+  inside = s.stmts.fold(scope, |scope, x| statement(c, scope, x))
+  end_reads(s.end).each(|o| seen(inside, o))
+  s.end match {
+    Yield(v)    -> gives(c, dst.map(|d| d.ty), v, "the value of a sequence")
+    Return(v) -> {
+      want = if is_void(inside.ret) { None } else { Some(inside.ret) }
+      gives(c, want, v, "what is returned")
+    }
+    Fail(e)     -> gives(c, Some(MAny), Some(e), "an error")
+    Break(label, v) -> inside.blocks.get(label) match {
+      Some(to) -> gives(c, to.map(|d| d.ty), v, "the value of the block #{label}")
+      None     -> problem("the block #{label} is not around")
+    }
+    Again(label, args) -> inside.loops.get(label) match {
+      Some(types) -> agree(c, types, args, "the loop #{label}")
+      None        -> problem("the loop #{label} is not around")
+    }
+    Unwind -> if c.module.stage == Flow || c.module.stage == Lifted {
+      problem("unwinds before the ways out are explicit")
+    }
+    Unreachable -> ()
+  }
+}
+
+fn agree(c: Cx, wants: List[Type], args: List[Operand], what: String) -> () uses { State[St] } {
+  if wants.length() != args.length() {
+    problem("#{what} gets #{args.length()} arguments, not #{wants.length()}")
+  }
+  wants.zip(args).enumerate().each(
+    |(i, (t, a))| gives(c, Some(t), Some(a), "argument #{i} of #{what}"),
+  )
+}
+
+fn is_before_explicit(c: Cx) -> Bool {
+  c.module.stage == Flow || c.module.stage == Lifted
+}
+
+fn never_yields(s: Seq, what: String) -> () uses { State[St] } {
+  s.end match {
+    Yield(_) -> problem("#{what} goes on")
+    _        -> ()
+  }
+}
+
+fn statement(c: Cx, scope: Scope, x: Stmt) -> Scope uses { State[St] } {
+  reads(x).each(|o| seen(scope, o))
+  add = |dst: Option[Var]| dst.map(|d| define(scope, d)).or(scope)
+  block = |scope: Scope, label: String, dst: Option[Var]| {
+    Scope(blocks: scope.blocks.insert(label, dst), ..scope)
+  }
+  x match {
+    Let(dst, v, lands) -> {
+      value(c, scope, dst, v)
+      waits = Resume.may_suspend(v)
+      if waits && !scope.suspends { problem("waits in a function that does not suspend") }
+      if c.module.stage == Resumable && waits != lands.saved.is_some() {
+        problem("what is kept while a value waits is not known")
+      }
+      lands.saved.or([]).each(|k| seen(scope, AVar(k)))
+      # After it, only what was kept is there.
+      scope = lands.saved match {
+        Some(kept) -> {
+          none: Map[String, Type] = Map.empty()
+          Scope(vars: kept.fold(none, |m, k| m.insert(k.name, k.ty)), ..scope)
+        }
+        None -> scope
+      }
+      add = |dst: Option[Var]| dst.map(|d| define(scope, d)).or(scope)
+      is_early = c.module.stage == Flow || c.module.stage == Lifted
+      lands.failure match {
+        Never    -> ()
+        ToCaller -> if !is_early { problem("a failure without a landing") }
+        ToBlock(label) -> {
+          if !is_early { problem("a failure without a landing") }
+          if !scope.blocks.contains(label) { problem("the block #{label} is not around") }
+        }
+        Handled(e, body) -> {
+          never_yields(body, "the landing of a failure")
+          sequence(c, define(scope, e), body, None)
+        }
+      }
+      lands.defect match {
+        Some(body) -> {
+          never_yields(body, "the landing of a defect")
+          sequence(c, scope, body, None)
+        }
+        None -> if !is_early && Explicit.raises(c.flags, v) {
+          problem("a defect without a landing")
+        }
+      }
+      add(dst)
+    }
+    If(dst, cond, t, f) -> {
+      gives(c, Some(MBOOL), Some(cond), "a condition")
+      sequence(c, scope, t, dst)
+      sequence(c, scope, f, dst)
+      add(dst)
+    }
+    Switch(dst, _, cases, other) -> {
+      cases.each(|k| sequence(c, scope, k.body, dst))
+      other match {
+        Some(s) -> sequence(c, scope, s, dst)
+        None    -> if cases.is_empty() { problem("a switch without cases") }
+      }
+      add(dst)
+    }
+    Repeat(dst, label, vars, inits, body) -> {
+      types = vars.map(|v| v.ty)
+      agree(c, types, inits, "the loop #{label}")
+      own = vars.fold(scope, define)
+      sequence(c, Scope(loops: own.loops.insert(label, types), ..own), body, dst)
+      add(dst)
+    }
+    Block(dst, label, body) -> {
+      sequence(c, block(scope, label, dst), body, dst)
+      add(dst)
+    }
+    Protect(dst, body, cleanup, _) -> {
+      if !is_before_explicit(c) {
+        problem("a cleanup that was not copied")
+      }
+      sequence(c, scope, body, dst)
+      sequence(c, scope, cleanup, None)
+      add(dst)
+    }
+    _ -> {
+      if c.module.stage != Counted && c.module.stage != Resumable {
+        problem("a reference is counted before its stage")
+      }
+      scope
+    }
+  }
+}
+
+fn value(c: Cx, scope: Scope, dst: Option[Var], v: Value) -> () uses { State[St] } {
+  is_flow = c.module.stage == Flow
+  v match {
+    VCall(Direct(name), args, _) -> c.functions.get(name) match {
+      Some(f) -> {
+        agree(c, f.params.map(|p| p.ty), args, "`#{name}`")
+        dst match {
+          Some(d) -> if !is_same(c, d.ty, f.ret) {
+            problem("the result of `#{name}` is #{key(f.ret, True)}, not #{key(d.ty, True)}")
+          }
+          None -> ()
+        }
+      }
+      None -> problem("the function `#{name}` is not there")
+    }
+    VCall(_, args, _) -> if args.last().map(type_of) != Some(MEvidence) {
+      problem("a function value is called without a table")
+    }
+    VFn(name) -> {
+      if !is_flow { problem("a function as a value after lifting") }
+      if !c.functions.contains(name) { problem("the function `#{name}` is not there") }
+    }
+    VClosure(params, ret, body, suspends) -> {
+      if !is_flow { problem("a closure after lifting") }
+      inside = params.fold(scope, define)
+      whole(c, Scope(suspends:, ret:, blocks: Map.empty(), loops: Map.empty(), ..inside), body)
+    }
+    VRecord(name, _) -> {
+      if is_flow { problem("a record before lifting") }
+      if !c.functions.contains(name) { problem("the function `#{name}` is not there") }
+    }
+    VCaptured(..) -> if is_flow { problem("a captured value before lifting") }
+    VBox(o)   -> if type_of(o) == MAny { problem("a box in a box") }
+    VUnbox(o) -> if type_of(o) != MAny { problem("something without a box is taken out of one") }
+    _         -> ()
+  }
+}

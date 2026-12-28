@@ -1,0 +1,247 @@
+## Assembles a program: a component for `wasi:cli/run@0.3.0` as WAT, with the parts of the runtime that
+## the program reaches.
+##
+## The memory is in a core module of its own (`$memory`), which is instantiated first. So the host
+## functions that write to it can be made before the module of the program (`$program`), which
+## imports both.
+import Std.Array
+import Std.Array.{Array}
+import Std.Bytes
+import Std.Map
+import Std.Map.{Map}
+import Std.Set
+import Std.Set.{Set}
+import Arrays
+import Clock
+import Defect
+import Entry
+import Entry.{Address, Code, Data, Entry, Import, Outer, Piece, Text, Word}
+import Env
+import Evidence
+import FileSystem
+import Floats
+import Graphemes
+import Host
+import Kernel
+import Launch
+import Layout.{PAGE, STATIC, align8}
+import Memory
+import Numbers
+import Objects
+import Random
+import Strings
+
+pub type Program(
+  ## The WAT of its functions, globals and tables. The function `$main`, without parameters and
+  ## results, is what `run` calls. A name with a `.` is one of the runtime only if it starts with `host.` or `wasi.`.
+  code: String,
+  ## Its static data, which is all in the component, in this order after that of the runtime. An entry with the name
+  ## of one of the runtime is used in place of that, also by the runtime.
+  data: List[Entry],
+  ## The names of the runtime that `code` uses.
+  needs: List[String],
+)
+
+## The runtime: every function, global and piece of static data that a program can use.
+pub fn runtime() -> List[Entry] {
+  List.flatten(
+    [
+      Host.entries(),
+      Memory.entries(),
+      Defect.entries(),
+      Objects.entries(),
+      Evidence.entries(),
+      Kernel.entries(),
+      Launch.entries(),
+      Strings.entries(),
+      Numbers.entries(),
+      Arrays.entries(),
+      Env.entries(),
+      Random.entries(),
+      Clock.entries(),
+      FileSystem.entries(),
+      Floats.entries(),
+      Graphemes.entries(),
+    ],
+  )
+}
+
+## The WAT of the component.
+pub fn assemble(program: Program) -> String {
+  own = Set.from_list(program.data.map(|e| e.name))
+  all = runtime().filter(|e| !own.contains(e.name)).append(program.data)
+  entries = reached(all, List.flatten([["run"], program.needs, program.data.map(|e| e.name)]))
+  statics = place(entries)
+  pick = |f: fn(Entry) -> List[String]| entries.flat_map(f)
+  parts = List.flatten(
+    [
+      ["(component", memory(statics.end)],
+      pick(before),
+      ["(core instance $host", "(export \"memory\" (memory $memory))"],
+      pick(exported),
+      [")", "(core module $program", "(import \"host\" \"memory\" (memory 0))"],
+      pick(imported),
+      [CALLBACK, "(global $heap (mut i32) (i32.const #{statics.end}))"],
+      statics.lines,
+      pick(code),
+      [
+        program.code,
+        ")",
+        "(core instance $program (instantiate $program (with \"host\" (instance $host))))",
+      ],
+      pick(after),
+      [EXPORT, ""],
+    ],
+  )
+  String.join(parts, "\n")
+}
+
+## The WAT of an entry in the component before the module of the program.
+fn before(entry: Entry) -> List[String] {
+  entry.part match {
+    Import(_, canon) -> ["(core func $#{entry.name} #{canon})"]
+    Outer(wat, _)    -> [wat]
+    _                -> []
+  }
+}
+
+## The export of a function of the host to the module of the program.
+fn exported(entry: Entry) -> List[String] {
+  entry.part match {
+    Import(..) -> ["(export \"#{entry.name}\" (func $#{entry.name}))"]
+    _          -> []
+  }
+}
+
+## The import of a function of the host in the module of the program.
+fn imported(entry: Entry) -> List[String] {
+  name = entry.name
+  entry.part match {
+    Import(signature, _) -> ["(import \"host\" \"#{name}\" (func $#{name} #{signature}))"]
+    _                    -> []
+  }
+}
+
+fn code(entry: Entry) -> List[String] {
+  entry.part match {
+    Code(wat) -> [wat]
+    _         -> []
+  }
+}
+
+## The WAT of an entry after the instance of the program.
+fn after(entry: Entry) -> List[String] {
+  entry.part match {
+    Outer(_, wat) where wat != "" -> [wat]
+    _                             -> []
+  }
+}
+
+## The entries that the roots need, themselves or through others, in the order of `all`.
+pub fn reached(all: List[Entry], roots: List[String]) -> List[Entry] {
+  by_name = Map.from_list(all.map(|e| (e.name, e)))
+  found = reach(by_name, roots, Set.empty())
+  all.filter(|e| found.contains(e.name))
+}
+
+fn reach(all: Map[String, Entry], names: List[String], found: Set[String]) -> Set[String] {
+  names match {
+    []                                        -> found
+    [name, ..rest] where found.contains(name) -> reach(all, rest, found)
+    [name, ..rest] -> all.get(name) match {
+      Some(entry) -> reach(all, List.append(entry.needs, rest), found.insert(name))
+      None        -> panic("the runtime has no `#{name}`")
+    }
+  }
+}
+
+## Static data with its place in the memory.
+pub type Statics(
+  ## The WAT of the data and of a global for each address.
+  lines: List[String],
+  ## The end of the data, a multiple of 8.
+  end: Int,
+)
+
+## Gives the static data its addresses, from STATIC on.
+pub fn place(entries: List[Entry]) -> Statics {
+  (placed, end) = entries.fold(([], STATIC), |(placed, at), e| {
+    e.part match {
+      Data(pieces) -> {
+        size = pieces.fold(0, |n, p| n + Entry.piece_size(p))
+        ([(e.name, at, pieces), ..placed], align8(at + size))
+      }
+      _ -> (placed, at)
+    }
+  })
+  in_order = placed.reverse()
+  addresses = Map.from_list(in_order.map(|(name, at, _)| (name, at)))
+  address = |name| addresses.get(name) match {
+    Some(at) -> at
+    None     -> panic("no static data `#{name}`")
+  }
+  lines = in_order.flat_map(|(name, at, pieces)| {
+    bytes = String.concat(
+      pieces.map(|p| {
+        p match {
+          Word(n)       -> word(n)
+          Address(name) -> word(address(name))
+          Text(text)    -> escape_text(text)
+        }
+      }),
+    )
+    ["(global $#{name} i32 (i32.const #{at}))", "(data (i32.const #{at}) \"#{bytes}\")"]
+  })
+  Statics(lines, end)
+}
+
+## The bytes of a word in a WAT string.
+fn word(n: Int) -> String {
+  String.concat([0, 8, 16, 24].map(|by| escape_byte(Int.shift_right_unsigned(n, by))))
+}
+
+fn escape_text(text: String) -> String {
+  String.concat(Bytes.to_list(Bytes.encode_utf8(text)).map(escape_byte))
+}
+
+## The low 8 bits of `n` in a WAT string.
+fn escape_byte(n: Int) -> String {
+  ESCAPED.get(Int.bit_and(n, 255)).or("")
+}
+
+const ESCAPED = Array.from_list(
+  List.range(0, 256).map(|n| {
+    if n >= 0x20 && n < 0x7F && n != 0x22 && n != 0x5C {
+      String.from_code_point(n).or("")
+    } else {
+      "\\#{hex_digit(n / 16)}#{hex_digit(n % 16)}"
+    }
+  }),
+)
+
+fn hex_digit(n: Int) -> String {
+  String.from_code_point(if n < 10 { 0x30 + n } else { 0x57 + n }).or("")
+}
+
+fn memory(statics_end: Int) -> String {
+  """
+  (core module $memory
+    (memory (export "memory") #{(statics_end + PAGE - 1) / PAGE}))
+  (core instance $memory (instantiate $memory))
+  (alias core export $memory "memory" (core memory $memory))
+  """
+}
+
+## The callback of `run`, which is never called because `run` waits for the host inside its call.
+const CALLBACK = """
+  (func (export "callback") (param i32 i32 i32) (result i32) (unreachable))
+  """
+
+## The end of the component: `run` as `wasi:cli/run@0.3.0`.
+const EXPORT = """
+  (alias core export $program "run" (core func $run))
+  (alias core export $program "callback" (core func $callback))
+  (func $run async (result (result)) (canon lift (core func $run) async (callback $callback)))
+  (instance $command (export "run" (func $run)))
+  (export "wasi:cli/run@0.3.0" (instance $command)))
+  """

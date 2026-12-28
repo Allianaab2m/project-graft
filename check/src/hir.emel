@@ -7,7 +7,13 @@
 ##
 ## The variants of expressions, patterns and types start with E, P and T, so that they do not
 ## clash with the syntax kinds of the same name.
-import Std.Map.{Map}
+import IntMap
+import IntMap.{IntMap}
+import Table
+import Table.{Table}
+
+## The effects of the Prelude that the host provides (`[effect.host]`).
+pub const HOST_EFFECTS = ["Async", "Io", "ProcessHost", "PageHost"]
 
 ## A range of a module's source. A module is one file.
 pub type Span(module: Int, start: Int, end: Int) derive Eq
@@ -89,6 +95,12 @@ pub enum LocalKind {
   BindingLocal
   LocalFnLocal
   ArmBindingLocal
+  ## The parameter `out` of the generator a `for` makes of its sequence (`[fn.for]`).
+  ForSourceLocal
+  ## The name of a loop expression (`[fn.loop]`), and of the loop a `for` becomes.
+  LoopLocal
+  ## The name of an effect alias (`x <- E`).
+  EffectAliasLocal
 } derive Eq
 
 pub type LocalData(name: String, kind: LocalKind, span: Span)
@@ -208,6 +220,10 @@ pub enum ExprKind {
   EEscape(expr: Int, arms: List[Arm])
   EFail(expr: Int)
   EAssert(expr: Int)
+  ## Postfix `!` (Experimental `option-error-operators`).
+  EDivert(expr: Int)
+  ## Postfix `?`, or `?T?` with the error `T` (Experimental `option-error-operators`).
+  ERejoin(expr: Int, tag: Option[(Res, Span)])
   ## A record update `C(f: e, ..base)`; `fields` holds only named arguments.
   EUpdate(ctor: Int, fields: List[Arg], base: Int)
   ## `use X`, with the effect's type arguments.
@@ -228,10 +244,40 @@ pub type WithItem(
   ## For a handler member of a capability (`fs.Open(path)`), the capability and the member.
   cap: Option[(Int, Label)],
   args: Option[SupplyArgs],
+  ty_args: List[Int],
   by: Option[(Res, Span)],
   by_args: List[Int],
   by_init_args: Option[SupplyArgs],
+  ## `label` and `cap` of what is on the right of `by`.
+  by_label: Option[Int],
+  by_cap: Option[(Int, Label)],
+  ## Whether a `for` made it (`[fn.for]`).
+  of_for: Bool,
 )
+
+## What provides the effect of an item: the right of `by`, or the item itself.
+pub type Supplier(
+  res: Res,
+  span: Span,
+  args: Option[SupplyArgs],
+  ty_args: List[Int],
+  label: Option[Int],
+  cap: Option[(Int, Label)],
+)
+
+pub fn supplier(item: WithItem) -> Supplier {
+  item.by match {
+    Some((res, span)) -> Supplier(
+      res,
+      span,
+      item.by_init_args,
+      item.by_args,
+      item.by_label,
+      item.by_cap,
+    )
+    None -> Supplier(item.res, item.span, item.args, item.ty_args, item.label, item.cap)
+  }
+}
 
 ## The arguments of a handler's init written on an item of `with` or `layer`.
 pub type SupplyArgs(args: List[Arg], span: Span)
@@ -253,7 +299,8 @@ pub type LocalFn(local: Int, sig: FnSig, body: Int, span: Span)
 
 pub type Arm(pat: Int, guard: Option[Int], body: Int)
 
-pub type Param(local: Int, ty: Option[Int])
+## `borrowed` is the `@borrowed` written on it.
+pub type Param(local: Int, ty: Option[Int], borrowed: Option[Span])
 
 pub type FnSig(
   type_params: List[TypeParam],
@@ -280,6 +327,8 @@ pub type FnItem(
   sig: FnSig,
   body: Option[Int],
   is_external: Bool,
+  ## Written `pure fn`.
+  is_pure: Bool,
   externals: List[ExternalAttr],
   is_intrinsic: Bool,
   exports: List[ExternalAttr],
@@ -299,6 +348,8 @@ pub type TypeItem(
   ctor: Option[Int],
   fields: Fields,
   derives: List[(Res, Span)],
+  ## The effect of `uses { E }` on the declaration.
+  bound: Option[EffectRef],
   is_intrinsic: Bool,
 )
 
@@ -306,6 +357,7 @@ pub type EnumItem(
   type_params: List[TypeParam],
   variants: List[Int],
   derives: List[(Res, Span)],
+  bound: Option[EffectRef],
   tags: List[Option[String]],
 )
 
@@ -331,6 +383,7 @@ pub type OpItem(sig: FnSig)
 pub type MemberItem(sig: FnSig, effects: List[EffectRef])
 
 pub type HandlerItem(
+  type_params: List[TypeParam],
   effects: List[EffectRef],
   fields: List[FieldDef],
   ctor: Option[Int],
@@ -342,20 +395,30 @@ pub type HandlerItem(
   inner: List[Int],
   ## For an inner handler, the handler member it implements.
   member: Option[Res],
+  ## A handler of the bundled sources that the runtime implements (`Queue`).
+  is_intrinsic: Bool,
 )
 
 pub type HandlerOp(
   name: Label,
   op: Res,
   is_suspend: Bool,
+  ## `fn op by x`.
+  is_delegated: Bool,
   self_local: Int,
   params: List[Param],
   body: Option[Int],
 )
 
-pub type LayerItem(members: List[LayerMember])
+pub type LayerItem(params: List[Param], members: List[LayerMember])
 
-pub type LayerMember(res: Res, span: Span, args: Option[SupplyArgs])
+pub type LayerMember(
+  res: Res,
+  span: Span,
+  cap: Option[(Int, Label)],
+  args: Option[SupplyArgs],
+  ty_args: List[Int],
+)
 
 pub type TraitItem(supertraits: List[(Res, Span)], fns: List[Int])
 
@@ -367,7 +430,14 @@ pub type ImplItem(
   fns: List[ImplFn],
 )
 
-pub type ImplFn(def: Int, name: Label, trait_fn: Res, params: List[Param], body: Option[Int])
+pub type ImplFn(
+  def: Int,
+  name: Label,
+  trait_fn: Res,
+  is_delegated: Bool,
+  params: List[Param],
+  body: Option[Int],
+)
 
 pub enum Item {
   IFn(item: FnItem)
@@ -387,34 +457,69 @@ pub enum Item {
   IImpl(item: ImplItem)
 }
 
-## A module's definitions in source order, whether it is a bundled core module, and the traits
-## that can be written unqualified in it.
-pub type ModuleItems(name: List[String], items: List[Int], is_core: Bool, traits: List[Int])
+## A module's definitions in source order, whether it is a bundled core module, the traits that can
+## be written unqualified in it, and the experimental features enabled for it.
+pub type ModuleItems(
+  name: List[String],
+  items: List[Int],
+  is_core: Bool,
+  traits: List[Int],
+  features: List[String],
+)
 
 pub type Program(
-  defs: Map[Int, DefData],
-  items: Map[Int, Item],
-  locals: Map[Int, LocalData],
-  exprs: Map[Int, Expr],
-  pats: Map[Int, Pat],
-  types: Map[Int, TypeRef],
-  modules: Map[Int, ModuleItems],
+  defs: Table[DefData],
+  items: IntMap[Item],
+  locals: Table[LocalData],
+  exprs: Table[Expr],
+  pats: Table[Pat],
+  types: Table[TypeRef],
+  modules: IntMap[ModuleItems],
   ## The Prelude's definitions.
   prelude: List[Int],
   ## Paths to a handler member named through a label (`Audit.Open`) → the label.
-  member_labels: Map[Int, Int],
+  member_labels: IntMap[Int],
+  ## The `EUse` that are not written `use E`: made for an effect alias, whose local is the value,
+  ## or `(use E).op` (None).
+  alias_uses: IntMap[Option[Int]],
+  ## The effects of the effect aliases, whose type arguments type checking looks at.
+  effect_aliases: List[EffectRef],
+  ## The `_` that stand for the `instead` of an `ensure`.
+  instead_pats: IntMap[Bool],
+  ## Effect → the built-in handler with its name (`Queue`).
+  twin_handlers: IntMap[Int],
+  ## Module → its External (`[effect.external]`).
+  externals: IntMap[Int],
+  ## The definitions that only a module with the feature `option-error-operators` sees.
+  experimental: List[Int],
 )
 
 pub fn empty_program() -> Program {
   Program(
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
-    Map.empty(),
+    Table.empty(),
+    IntMap.empty(),
+    Table.empty(),
+    Table.empty(),
+    Table.empty(),
+    Table.empty(),
+    IntMap.empty(),
     [],
-    Map.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    [],
+    IntMap.empty(),
+    IntMap.empty(),
+    IntMap.empty(),
+    [],
   )
+}
+
+pub const OPTION_ERROR_OPERATORS = "option-error-operators"
+
+## Whether `def` belongs to an experimental feature that `module` does not enable.
+pub fn hides_experimental(p: Program, module: Int, def: Int) -> Bool {
+  p.experimental.any(|d| d == def)
+    && p.modules.get(module).map(
+      |m| !m.is_core && !m.features.any(|f| f == OPTION_ERROR_OPERATORS),
+    ).or(False)
 }

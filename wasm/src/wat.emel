@@ -1,0 +1,1343 @@
+## Writes a component as WAT from the low IR in its last stage (`Resumable`), on the runtime of `WasmRuntime`.
+##
+## Control is written flat (`block` ... `end`), as a program nests it deeper than WAT allows parentheses to nest;
+## what has no control in it is written folded. Every variable is a local of its function. A sequence that ends
+## with `Yield` runs off its end, where the code after the statement is.
+##
+## The functions that are called by value give a word, whatever their type: so a call needs only the types of the
+## arguments, and the runtime can call any of them. `$w.` is such a function around one that gives something else.
+##
+## A function that suspends (`Lir.Resume`) is written as three: `_sm` has the code, the function itself enters it
+## without a frame, and `_resume`, which the runtime calls, with one. The places where it goes on are numbered from 1
+## in the order of the code, and `$pc` has the number that it is on its way to, or 0. As WASM has no jump into a block,
+## each sequence with such a place in it begins with a jump over the statements before the one that has it, and
+## that statement goes the same way inside. The places in a statement have numbers that follow each other, so a
+## comparison with two of them finds the way.
+import Std.Map
+import Std.Map.{Map}
+import Std.State
+import Std.State.{State}
+import Core.Ir.{
+  BAdd,
+  BAnd,
+  BDiv,
+  BEq,
+  BGe,
+  BGt,
+  BLe,
+  BLt,
+  BMul,
+  BNe,
+  BOr,
+  BRem,
+  BSub,
+  BinOp,
+  Ctor,
+  HostRef,
+  OpFloat,
+  OpInt64,
+  OpString,
+  OpTy,
+  OpUInt,
+  OpUInt64,
+  OpUInt8,
+  UNeg,
+  UNot,
+  VString,
+}
+import Core.Mono.{MArray, MEvidence, MFn, MPrim, MUNIT, Type}
+import Check.Ty.{PFloat, PUInt, PUInt64}
+import Lir.Low.{
+  ALit,
+  ANone,
+  AVar,
+  Again,
+  Block,
+  Break,
+  Callee,
+  Case,
+  Code,
+  Constant,
+  Direct,
+  Drop,
+  Dup,
+  Fail,
+  Function,
+  Handled,
+  Host,
+  If,
+  Indirect,
+  Lands,
+  Let,
+  Module,
+  Operand,
+  Operation,
+  Protect,
+  Repeat,
+  Return,
+  Seq,
+  Stmt,
+  Switch,
+  Term,
+  Unreachable,
+  Unwind,
+  VBox,
+  VCall,
+  VCaptured,
+  VClosure,
+  VElement,
+  VField,
+  VFn,
+  VHandler,
+  VHead,
+  VIsEmpty,
+  VIsError,
+  VList,
+  VMake,
+  VPrim,
+  VProvide,
+  VRecord,
+  VRuntime,
+  VTag,
+  VTail,
+  VTuple,
+  VUnary,
+  VUnbox,
+  VUse,
+  Value,
+  Var,
+  Yield,
+  inner,
+  type_of,
+}
+import WasmRuntime.Component
+import WasmRuntime.Entry
+import WasmRuntime.Entry.{Address, Entry, Word}
+import WasmRuntime.Evidence
+import WasmRuntime.Evidence.{VALUE}
+import WasmRuntime.Launch
+import WasmRuntime.Launch.{TABLE}
+import WasmRuntime.Layout
+import WasmRuntime.Layout.{DESC, DESC_TAG}
+import WasmRuntime.Memory
+import Runtime
+import Text.{
+  Double,
+  Ref,
+  Repr,
+  Void,
+  Word32,
+  Word64,
+  from_word,
+  int,
+  load,
+  number,
+  repr,
+  result,
+  store,
+  to_word,
+  wat_type,
+  zero,
+}
+
+## The component, and what the target cannot run.
+pub type Emitted(text: String, problems: List[String])
+
+## A function with its name in the WAT.
+type Named(name: String, function: Function)
+
+## What does not change while the code is written.
+type Cx(
+  functions: Map[String, Named],
+  ## Constructors of errors → their numbers.
+  errors: Map[String, Int],
+  shows: Map[String, String],
+  ## Effects → their operations, in the order of their slots.
+  ops: Map[Int, List[String]],
+)
+
+type Label(name: String, dst: Option[Var], vars: List[Var])
+
+## A place where a function goes on: its number, what the frame keeps, and the variable for the value.
+type Place(number: Int, kept: List[Var], dst: Option[Var])
+
+type St(
+  ## Newest first, as all lists here.
+  lines: List[String],
+  data: List[Entry],
+  needs: Map[String, Bool],
+  ## What is written once: strings, descriptions and the like → their numbers.
+  once: Map[String, Int],
+  ## The functions that are called by value.
+  table: List[String],
+  problems: List[String],
+  consts: List[String],
+  ## The most parts of a string that are joined at once.
+  parts: Int,
+  # Of the function that is written.
+  locals: Map[String, String],
+  declared: List[String],
+  labels: Map[String, Label],
+  ## How the function is left without a value.
+  leave: String,
+  ## The function, if it is one that suspends.
+  machine: Option[String],
+  places: List[Place],
+  ## The number of the next place.
+  next: Int,
+)
+
+fn st() -> St uses { State[St] } {
+  state <- State[St]
+  state.get()
+}
+
+fn upd(f: fn(St) -> St) -> () uses { State[St] } {
+  state <- State[St]
+  state.set(f(state.get()))
+}
+
+fn problem(text: String) -> () uses { State[St] } {
+  upd(|s| if s.problems.any(|p| p == text) { s } else { St(problems: [text, ..s.problems], ..s) })
+}
+
+fn line(text: String) -> () uses { State[St] } {
+  upd(|s| St(lines: [text, ..s.lines], ..s))
+}
+
+fn need(name: String) -> () uses { State[St] } {
+  upd(|s| St(needs: s.needs.insert(name, True), ..s))
+}
+
+## What `f` writes, newest first, without writing it.
+fn captured(f: fn() -> () fails {} uses { State[St] }) -> List[String] uses { State[St] } {
+  outer = st().lines
+  upd(|s| St(lines: [], ..s))
+  f()
+  own = st().lines
+  upd(|s| St(lines: outer, ..s))
+  own
+}
+
+fn write(own: List[String]) -> () uses { State[St] } {
+  upd(|s| St(lines: own.append(s.lines), ..s))
+}
+
+## `if cond ... end`
+fn when(cond: String, f: fn() -> () fails {} uses { State[St] }) -> () uses { State[St] } {
+  line(cond)
+  line("if")
+  f()
+  line("end")
+}
+
+## A call of a function of the runtime.
+fn rt(name: String, args: List[String]) -> String uses { State[St] } {
+  need(name)
+  "(call $#{String.join([name, ..args], " ")})"
+}
+
+## The address of static data, or another global of the runtime.
+fn global(name: String) -> String uses { State[St] } {
+  need(name)
+  "(global.get $#{name})"
+}
+
+## The number of what `key` says, written by `f` the first time.
+fn once(key: String, f: fn(Int) -> () fails {} uses { State[St] }) -> Int uses { State[St] } {
+  st().once.get(key) match {
+    Some(n) -> n
+    None -> {
+      n = st().once.size()
+      upd(|s| St(once: s.once.insert(key, n), ..s))
+      f(n)
+      n
+    }
+  }
+}
+
+fn datum(e: Entry) -> () uses { State[St] } {
+  upd(|s| St(data: [e, ..s.data], ..s))
+}
+
+## `is_checked`: the program ends with a trap if it uses memory that it freed, and tells if some is never freed.
+pub fn emit(m: Module, is_checked: Bool) -> Emitted {
+  named: Map[String, Named] = Map.empty()
+  numbers: Map[String, Int] = Map.empty()
+  empty: Map[String, String] = Map.empty()
+  functions = m.functions.enumerate().fold(
+    named,
+    |all, (i, f)| all.insert(f.name, Named("e#{i}", f)),
+  )
+  errors = m.ctors.filter(|k| k.is_error).enumerate().fold(
+    numbers,
+    |all, (i, k)| all.insert(k.name, i),
+  )
+  c = Cx(functions, errors, Map.from_list(m.error_shows), operations(m))
+  start = St([], [], Map.empty(), numbers, [], [], [], 1, empty, [], Map.empty(), "", None, [], 1)
+  (sleeps, s) = State.run(start, || {
+    if m.is_service { problem("HTTP services are not supported on target `wasm` yet") }
+    if !m.exports.is_empty() {
+      problem("exported functions are not supported on target `wasm` yet")
+    }
+    m.functions.each(|f| function(c, f))
+    scheduler(c, m)
+    entry(c, m)
+    table()
+    datum(Entry.data("concat_area", List.range(0, st().parts).map(|_| Word(0))))
+    st().needs.contains("sleep_start")
+  })
+  problems = s.problems.reverse()
+  if problems.is_empty() {
+    more = List.append(
+      if sleeps { Launch.sleeping() } else { [] },
+      if is_checked { Memory.checking() } else { [] },
+    )
+    data = s.data.reverse().append(more)
+    code = String.join(s.lines.reverse(), "\n")
+    program = Component.Program(code:, data:, needs: s.needs.keys())
+    Emitted(Component.assemble(program), [])
+  } else {
+    Emitted("", problems)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Functions
+
+fn wat_name(c: Cx, f: String) -> String uses { State[St] } {
+  c.functions.get(f) match {
+    Some(n) -> n.name
+    None -> {
+      problem("the function #{f} is not there")
+      "e"
+    }
+  }
+}
+
+## `(param $p0 i32) ... (result i32)`
+fn signature(f: Function) -> String {
+  "#{parameters(f)}#{result(repr(f.ret))}"
+}
+
+fn parameters(f: Function) -> String {
+  String.concat(f.params.enumerate().map(|(i, p)| " (param $p#{i} #{wat_type(repr(p.ty))})"))
+}
+
+fn arguments(f: Function) -> List[String] {
+  f.params.enumerate().map(|(i, _)| "(local.get $p#{i})")
+}
+
+## `call $name args`, folded.
+fn call_of(name: String, args: List[String]) -> String {
+  "(call $#{String.join([name, ..args], " ")})"
+}
+
+fn function(c: Cx, f: Function) -> () uses { State[St] } {
+  name = wat_name(c, f.name)
+  start: Map[String, String] = Map.empty()
+  locals = f.params.enumerate().fold(start, |all, (i, p)| all.insert(p.name, "$p#{i}"))
+  r = repr(f.ret)
+  leave = if r == Void { "(return)" } else { "(return #{zero(r)})" }
+  upd(
+    |s| St(
+      locals:,
+      declared: [],
+      labels: Map.empty(),
+      leave:,
+      machine: None,
+      places: [],
+      next: 1,
+      ..s,
+    ),
+  )
+  line(";; #{comment(f.name)}")
+  f.body match {
+    Host(target, ..) -> {
+      line("(func $#{name}#{signature(f)}")
+      host(f, target)
+      line(")")
+    }
+    Code(s) where f.suspends -> {
+      upd(|t| St(machine: Some(name), ..t))
+      body(c, f, "(func $#{name}_sm (param $fr i32) (param $in i64)#{signature(f)}", s)
+      machine(name, f)
+    }
+    Code(s) -> body(c, f, "(func $#{name}#{signature(f)}", s)
+    Constant(s) -> {
+      body(c, f, "(func $#{name}_init#{signature(f)}", s)
+      constant(name, f)
+    }
+  }
+}
+
+## A name in a line of its own.
+fn comment(text: String) -> String {
+  String.join(text.split("\n"), " ")
+}
+
+## Writes a function with the variables that its code uses declared first.
+fn body(c: Cx, f: Function, head: String, s: Seq) -> () uses { State[St] } {
+  code = captured(|| sequence(c, s, None))
+  begin = captured(|| if st().machine.is_some() { resume() })
+  line(head)
+  write(st().declared)
+  if st().machine.is_some() { line("(local $pc i32) (local $sel i32)") }
+  write(begin)
+  write(code)
+  # Every way ends with a return, which is not seen by the validation.
+  if repr(f.ret) != Void { line("(unreachable)") }
+  line(")")
+}
+
+## What the frame kept moves back to the variables.
+fn resume() -> () uses { State[St] } {
+  all = st().places.reverse()
+  if !all.is_empty() {
+    when("(local.get $fr)", || {
+      line("(local.set $pc #{load(Word32, "(local.get $fr)", 1)})")
+      line("block $restored")
+      all.reverse().each(|p| line("block $h#{p.number}"))
+      targets = String.join(all.map(|p| "$h#{p.number}"), " ")
+      line("(br_table #{targets} $h1 (i32.sub (local.get $pc) (i32.const 1)))")
+      all.each(|p| {
+        line("end")
+        p.kept.enumerate().each(|(i, v)| {
+          line("(local.set #{variable(v)} #{load(repr(v.ty), "(local.get $fr)", i + 3)})")
+        })
+        p.dst match {
+          Some(d) -> {
+            line("(local.set #{variable(d)} #{from_word(repr(d.ty), "(local.get $in)")})")
+          }
+          None -> ()
+        }
+        line("br $restored")
+      })
+      line("end")
+      line(rt("frame_free", ["(local.get $fr)"]))
+    })
+  }
+}
+
+## After a value that may have come back suspended: makes the frame, and leaves.
+fn suspended(p: Place) -> () uses { State[St] } {
+  name = st().machine.or("")
+  when(global("suspending"), || {
+    desc = described([0], [Void, Void, Ref, ..p.kept.map(|v| repr(v.ty))])
+    line("(local.set $fr #{rt("frame_new", [desc, int(index("#{name}_resume")), int(p.number)])})")
+    p.kept.enumerate().each(|(i, v)| {
+      line(store(repr(v.ty), "(local.get $fr)", i + 3, "(local.get #{variable(v)})"))
+    })
+    line(rt("frame_push", ["(local.get $fr)"]))
+    line(st().leave)
+  })
+}
+
+## The ways into a function that suspends.
+fn machine(name: String, f: Function) -> () uses { State[St] } {
+  r = repr(f.ret)
+  line("(func $#{name}#{signature(f)}")
+  line(call_of("#{name}_sm", ["(i32.const 0)", "(i64.const 0)", ..arguments(f)]))
+  line(")")
+  line("(func $#{name}_resume (param $fr i32) (param $in i64) (result i64)")
+  zeros = f.params.map(|p| zero(repr(p.ty)))
+  as_word(call_of("#{name}_sm", ["(local.get $fr)", "(local.get $in)", ..zeros]), r)
+  line(")")
+}
+
+## Leaves the value of the call as a word.
+fn as_word(call: String, r: Repr) -> () uses { State[St] } {
+  if r == Void {
+    line(call)
+    line("(i64.const 0)")
+  } else {
+    line(to_word(r, call))
+  }
+}
+
+## The place in the table of a function. Those before are of the runtime.
+fn index(name: String) -> Int uses { State[St] } {
+  key = "index #{name}"
+  st().once.get(key) match {
+    Some(n) -> n
+    None -> {
+      n = TABLE + st().table.length()
+      upd(|s| St(once: s.once.insert(key, n), table: [name, ..s.table], ..s))
+      n
+    }
+  }
+}
+
+## The place in the table of the function `f` as it is called by value.
+fn value_index(c: Cx, f: String) -> Int uses { State[St] } {
+  c.functions.get(f) match {
+    Some(Named(name, function)) -> {
+      r = repr(function.ret)
+      if r == Word64 {
+        index(name)
+      } else {
+        once("value #{name}", |_| {
+          text = captured(|| {
+            line("(func $w.#{name}#{parameters(function)} (result i64)")
+            as_word(call_of(name, arguments(function)), r)
+            line(")")
+          })
+          datum(Entry.code("w.#{name}", [], String.join(text.reverse(), "\n")))
+          need("w.#{name}")
+        })
+        index("w.#{name}")
+      }
+    }
+    None -> {
+      problem("the function #{f} is not there")
+      0
+    }
+  }
+}
+
+fn table() -> () uses { State[St] } {
+  all = st().table.reverse()
+  size = TABLE + all.length()
+  datum(Entry.code("table", [], "(table $table #{size} funcref)"))
+  need("table")
+  if !all.is_empty() {
+    names = String.join(all.map(|n| "$#{n}"), " ")
+    line("(elem (i32.const #{TABLE}) func #{names})")
+  }
+}
+
+## The value of a const, kept by the runtime.
+fn constant(name: String, f: Function) -> () uses { State[St] } {
+  r = repr(f.ret)
+  cell = "c.#{name}"
+  Evidence.constant(cell, f.shown, r == Ref).each(datum)
+  upd(|s| St(consts: [cell, ..s.consts], ..s))
+  at = global(cell)
+  line("(func $#{name}#{signature(f)}")
+  if r != Void { line("(local $v #{wat_type(r)})") }
+  line(rt("const_enter", [at]))
+  line("if")
+  init = call_of("#{name}_init", [])
+  line(if r == Void { init } else { "(local.set $v #{init})" })
+  line(rt("const_leave", [at, to_word(r, "(local.get $v)")]))
+  if r != Void {
+    line("else")
+    # 0 if the const has a defect.
+    line("(local.set $v (#{wat_type(r)}.load offset=#{VALUE} #{at}))")
+  }
+  line("end")
+  if r != Void { line("(local.get $v)") }
+  line(")")
+}
+
+fn host(f: Function, target: Option[HostRef]) -> () uses { State[St] } {
+  (target, Runtime.host(f.name)) match {
+    (None, _) -> {
+      text = string("external function `#{f.shown}` is not available on this target")
+      line(rt("raise", [text]))
+      line(st().leave)
+    }
+    (Some(_), Some(name)) -> line(rt(name, arguments(f)))
+    (Some(_), None) -> {
+      problem("external function `#{f.shown}` is not supported on target `wasm` yet")
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# The program
+
+## The functions of the scheduler that the runtime calls, without an evidence table.
+fn scheduler(c: Cx, m: Module) -> () uses { State[St] } {
+  if !m.scheduler.is_empty() {
+    datum(Entry.code("has_scheduler", [], "(global $has_scheduler i32 (i32.const 1))"))
+  }
+  m.scheduler.each(|(name, to)| {
+    c.functions.get(to) match {
+      Some(Named(own, f)) -> {
+        given = f.params.enumerate()
+        params = String.concat(
+          given.filter(|(_, p)| p.ty != MEvidence).map(
+            |(i, p)| " (param $p#{i} #{wat_type(repr(p.ty))})",
+          ),
+        )
+        args = given.map(
+          |(i, p)| if p.ty == MEvidence { "(i32.const 0)" } else { "(local.get $p#{i})" },
+        )
+        call = call_of(own, args)
+        text = "(func $sched.#{name}#{params}#{result(repr(f.ret))} #{call})"
+        datum(Entry.code("sched.#{name}", [], text))
+      }
+      None -> ()
+    }
+  })
+}
+
+fn entry(c: Cx, m: Module) -> () uses { State[St] } {
+  releases = st().consts.reverse().map(|k| rt("const_release", [global(k)]))
+  datum(Entry.code("main.cleanup", [], "(func $main.cleanup #{String.join(releases, "\n")})"))
+  flag = |name: String, b: Bool| {
+    datum(Entry.code(name, [], "(global $#{name} i32 #{int(if b { 1 } else { 0 })})"))
+  }
+  m.main.and_then(|name| c.functions.get(name)) match {
+    Some(Named(name, f)) -> {
+      r = repr(f.ret)
+      if f.params.any(|p| p.ty != MEvidence) { problem("`main` takes parameters") }
+      text = captured(|| as_word(call_of(name, f.params.map(|_| "(i32.const 0)")), r))
+      code = String.join(text.reverse(), "\n")
+      datum(Entry.code("main.entry", [], "(func $main.entry (result i64) #{code})"))
+      flag("main.counted", r == Ref)
+      if f.suspends { Launch.suspending().each(datum) }
+    }
+    None -> datum(Entry.code("main.entry", [], "(func $main.entry (result i64) (i64.const 0))"))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Handlers
+
+## The operations of each effect. A handler has a slot for each, in the order of their names.
+fn operations(m: Module) -> Map[Int, List[String]] {
+  start: Map[Int, Map[String, Bool]] = Map.empty()
+  found = m.functions.fold(start, |all, f| {
+    f.body match {
+      Code(s)     -> handlers(all, s)
+      Constant(s) -> handlers(all, s)
+      Host(..)    -> all
+    }
+  })
+  found.map_values(|names| names.keys())
+}
+
+fn handlers(all: Map[Int, Map[String, Bool]], s: Seq) -> Map[Int, Map[String, Bool]] {
+  none: Map[String, Bool] = Map.empty()
+  s.stmts.fold(all, |all, x| {
+    own = x match {
+      Let(_, VHandler(e, ops), _) -> {
+        names = ops.fold(all.get(e).or(none), |names, (name, _)| names.insert(name, True))
+        all.insert(e, names)
+      }
+      _ -> all
+    }
+    inner(x).fold(own, handlers)
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Values
+
+fn variable(v: Var) -> String uses { State[St] } {
+  s = st()
+  s.locals.get(v.name) match {
+    Some(name) -> name
+    None -> {
+      name = "$v#{s.locals.size()}"
+      upd(
+        |s| St(
+          locals: s.locals.insert(v.name, name),
+          declared: ["(local #{name} #{wat_type(repr(v.ty))})", ..s.declared],
+          ..s,
+        ),
+      )
+      name
+    }
+  }
+}
+
+fn operand(o: Operand) -> String uses { State[St] } {
+  o match {
+    AVar(v)                -> "(local.get #{variable(v)})"
+    ALit(VString(text), _) -> string(text)
+    ALit(l, _)             -> number(l)
+    ANone(ty)              -> zero(repr(ty))
+  }
+}
+
+fn operand_word(o: Operand) -> String uses { State[St] } {
+  r = repr(type_of(o))
+  if r == Void { to_word(Void, "") } else { to_word(r, operand(o)) }
+}
+
+fn string(text: String) -> String uses { State[St] } {
+  n = once("string #{text}", |n| datum(Entry.string("s.#{n}", text)))
+  global("s.#{n}")
+}
+
+## The description of the objects that a constructor makes.
+fn constructor(c: Cx, k: Ctor, slots: List[Repr]) -> String uses { State[St] } {
+  c.errors.get(k.name) match {
+    Some(n) -> described([k.tag, n, shown(c, k)], slots)
+    None    -> described([k.tag], slots)
+  }
+}
+
+## The description of an object with the slots `slots`: `[tag]`, and for an error its number and the place of the
+## function that shows it.
+fn described(what: List[Int], slots: List[Repr]) -> String uses { State[St] } {
+  refs = slots.enumerate().filter(|(_, r)| r == Ref).map(|(i, _)| i)
+  key = commas([what, [slots.length()], refs].map(|l| commas(l.map(|i| "#{i}"))))
+  n = once("description #{key}", |n| {
+    head = [Layout.size(slots.length()), what.head().or(0), refs.length()]
+    words = List.flatten([head, refs.map(Layout.slot), what.drop(1)])
+    datum(Entry.data("d.#{n}", words.map(|w| Word(w))))
+  })
+  global("d.#{n}")
+}
+
+fn commas(all: List[String]) -> String {
+  String.join(all, ",")
+}
+
+## The place in the table of the function that shows an error which ends the program.
+fn shown(c: Cx, k: Ctor) -> Int uses { State[St] } {
+  name = "show.#{c.errors.get(k.name).or(0)}"
+  once("show #{k.name}", |_| {
+    code = c.shows.get(k.name) match {
+      Some(f) -> call_of(wat_name(c, f), ["(local.get $e)"])
+      None    -> "#{rt("drop", ["(local.get $e)"])} #{string(k.shown)}"
+    }
+    datum(Entry.code(name, [], "(func $#{name} (param $e i32) (result i32) #{code})"))
+    need(name)
+  })
+  index(name)
+}
+
+## Puts the value, held as `r`, in the variable, or gives it up.
+fn assign(dst: Option[Var], r: Repr, value: String) -> () uses { State[St] } {
+  dst match {
+    Some(v) where r != Void -> line("(local.set #{variable(v)} #{value})")
+    _                       -> line(if r == Void { value } else { "(drop #{value})" })
+  }
+}
+
+## An object with a value in each slot.
+fn object(dst: Option[Var], desc: String, fields: List[Operand]) -> () uses { State[St] } {
+  if fields.is_empty() {
+    assign(dst, Ref, static_object(desc))
+  } else {
+    filled(dst, desc, fields.map(|o| (repr(type_of(o)), operand(o))))
+  }
+}
+
+## An object with the values in its slots. One with several is made by a function: here the values would be kept
+## on the stack during `alloc`, and a function that calls itself would run out of it soon.
+fn filled(dst: Option[Var], desc: String, fields: List[(Repr, String)]) -> () uses { State[St] } {
+  given = fields.filter(|(r, _)| r != Void)
+  if fields.length() > 2 {
+    types = fields.map(|(r, _)| wat_type(r))
+    n = once("make #{desc} #{commas(types)}", |n| {
+      params = given.enumerate().map(|(i, (r, _))| " (param $p#{i} #{wat_type(r)})")
+      # The places of the parameters among the slots.
+      (stores, _) = fields.enumerate().fold(([], 0), |(done, at), (i, (r, _))| {
+        (own, next) = if r == Void { ("", at) } else { ("(local.get $p#{at})", at + 1) }
+        ([stored(r, "(local.get $o)", i, own), ..done], next)
+      })
+      make = rt("alloc", [int(Layout.size(fields.length())), desc])
+      text = [
+        "(func $make.#{n}#{String.concat(params)} (result i32)",
+        "(local $o i32)",
+        "(local.set $o #{make})",
+        ..stores.reverse().append(["(local.get $o))"]),
+      ]
+      datum(Entry.code("make.#{n}", [], String.join(text, "\n")))
+    })
+    assign(dst, Ref, call_of("make.#{n}", given.map(|(_, v)| v)))
+  } else {
+    dst match {
+      Some(v) -> {
+        assign(dst, Ref, rt("alloc", [int(Layout.size(fields.length())), desc]))
+        base = "(local.get #{variable(v)})"
+        fields.enumerate().each(|(i, (r, x))| line(stored(r, base, i, x)))
+      }
+      None -> problem("an object without a variable")
+    }
+  }
+}
+
+fn stored(r: Repr, base: String, slot: Int, value: String) -> String {
+  if r == Void { store(Word64, base, slot, "(i64.const 0)") } else { store(r, base, slot, value) }
+}
+
+## The one object without slots that has the description.
+fn static_object(desc: String) -> String uses { State[St] } {
+  own = desc.split("$").get(1).or("").split(")").head().or("")
+  n = once("object #{own}", |n| datum(Entry.object("n.#{n}", own)))
+  global("n.#{n}")
+}
+
+fn reprs(os: List[Operand]) -> List[Repr] {
+  os.map(|o| repr(type_of(o)))
+}
+
+fn slot(dst: Option[Var], base: Operand, index: Int) -> () uses { State[St] } {
+  dst match {
+    Some(v) -> assign(dst, Ref, load(repr(v.ty), operand(base), index))
+    None    -> ()
+  }
+}
+
+fn tag(o: Operand) -> String uses { State[St] } {
+  "(i32.load offset=#{DESC_TAG} (i32.load offset=#{DESC} #{operand(o)}))"
+}
+
+fn value(c: Cx, dst: Option[Var], v: Value) -> () uses { State[St] } {
+  v match {
+    VPrim(op, ty, l, r) -> {
+      (kind, text) = binary(op, ty, operand(l), operand(r))
+      assign(dst, kind, text)
+    }
+    VUnary(op, ty, o) -> {
+      x = operand(o)
+      op match {
+        UNot -> assign(dst, Word32, "(i32.eqz #{x})")
+        UNeg -> if ty == OpFloat {
+          assign(dst, Double, "(f64.neg #{x})")
+        } else if ty == OpInt64 {
+          assign(dst, Word64, "(i64.sub (i64.const 0) #{x})")
+        } else {
+          assign(dst, Word32, "(i32.sub (i32.const 0) #{x})")
+        }
+      }
+    }
+    VCall(callee, args, _)  -> call(c, dst, callee, args)
+    VRuntime(name, args, _) -> runtime(dst, name, args)
+    VMake(k, args)          -> object(dst, constructor(c, k, reprs(args)), args)
+    VField(base, _, i)      -> slot(dst, base, i)
+    VTag(base)              -> assign(dst, Word32, tag(base))
+    VTuple(es)              -> object(dst, described([0], reprs(es)), es)
+    VElement(base, i)       -> slot(dst, base, i)
+    VList(es, tail) -> {
+      last = tail.map(operand).or("(i32.const 0)")
+      dst match {
+        Some(d) -> {
+          assign(dst, Ref, last)
+          es.reverse().each(|e| {
+            desc = global(if repr(type_of(e)) == Ref { "cons_ref" } else { "cons_val" })
+            args = [operand_word(e), "(local.get #{variable(d)})", desc]
+            assign(dst, Ref, rt("cons", args))
+          })
+        }
+        None -> if !es.is_empty() { problem("a list without a variable") }
+      }
+    }
+    VIsEmpty(l)             -> assign(dst, Word32, "(i32.eqz #{operand(l)})")
+    VHead(l)                -> slot(dst, l, 0)
+    VTail(l)                -> slot(dst, l, 1)
+    VRecord(f, captures)    -> record(c, dst, f, captures)
+    VCaptured(env, i)       -> slot(dst, env, i + 1)
+    VUse(ev, key) -> {
+      assign(dst, Ref, rt("ev_lookup", [operand(ev), int(effect_id(key))]))
+    }
+    VProvide(base, bindings) -> {
+      all = bindings.fold(
+        operand(base),
+        |on, (key, h)| rt("ev_new", [on, int(effect_id(key)), operand(h)]),
+      )
+      assign(dst, Ref, all)
+    }
+    VHandler(e, given) -> {
+      names = c.ops.get(e).or([])
+      desc = described([0], [Word32, ..names.map(|_| Ref)])
+      own = names.map(|name| {
+        (Ref, given.find(|(k, _)| k == name).map(|(_, o)| operand(o)).or("(i32.const 0)"))
+      })
+      filled(dst, desc, [(Word32, "(i32.const 0)"), ..own])
+    }
+    # A reference is a box already.
+    VBox(o) -> assign(
+      dst,
+      Ref,
+      if repr(type_of(o)) == Ref {
+        operand(o)
+      } else {
+        rt("wrap", [operand_word(o), global("box")])
+      },
+    )
+    VUnbox(o) -> dst match {
+      Some(d) where repr(d.ty) != Ref -> slot(dst, o, 0)
+      _                               -> assign(dst, Ref, operand(o))
+    }
+    VIsError(e, k) -> {
+      n = c.errors.get(k.name).or(-2)
+      assign(dst, Word32, "(i32.eq #{rt("error_number", [operand(e)])} #{int(n)})")
+    }
+    VFn(_)                  -> problem("a function as a value was left")
+    VClosure(..)            -> problem("a closure was left")
+  }
+}
+
+fn effect_id(key: String) -> Int uses { State[St] } {
+  once("effect #{key}", |_| ())
+}
+
+fn record(c: Cx, dst: Option[Var], f: String, captures: List[Operand]) -> () uses { State[St] } {
+  at = value_index(c, f)
+  desc = described([0], [Word32, ..reprs(captures)])
+  if captures.is_empty() {
+    n = once("closure #{f}", |n| {
+      own = desc.split("$").get(1).or("").split(")").head().or("")
+      datum(Entry.data("f.#{n}", [Word(0), Address(own), Word(at), Word(0)]))
+    })
+    assign(dst, Ref, global("f.#{n}"))
+  } else {
+    filled(dst, desc, [(Word32, int(at)), ..captures.map(|o| (repr(type_of(o)), operand(o)))])
+  }
+}
+
+fn call(c: Cx, dst: Option[Var], callee: Callee, args: List[Operand]) -> ()
+  uses { State[St] } {
+  by_value = |f: String| {
+    types = String.join(["i32", ..args.map(|a| wat_type(repr(type_of(a))))], " ")
+    given = String.join([f, ..args.map(operand)], " ")
+    need("table")
+    word = "(call_indirect $table (param #{types}) (result i64) #{given} #{load(Word32, f, 0)})"
+    dst match {
+      Some(d) -> assign(dst, Ref, from_word(repr(d.ty), word))
+      None    -> line("(drop #{word})")
+    }
+  }
+  callee match {
+    Direct(f) -> {
+      r = c.functions.get(f).map(|n| repr(n.function.ret)).or(Void)
+      assign(dst, r, call_of(wat_name(c, f), args.map(operand)))
+    }
+    Indirect(f) -> by_value(operand(f))
+    Operation(h, e, name) -> {
+      names = c.ops.get(e).or([])
+      # An effect without a handler is never used.
+      i = names.find_index(|n| n == name).or(0)
+      by_value(load(Ref, operand(h), i + 1))
+    }
+  }
+}
+
+## The value of an operator, and how it is held.
+fn binary(op: BinOp, ty: OpTy, a: String, b: String) -> (Repr, String) uses { State[St] } {
+  (kind, is_unsigned) = ty match {
+    OpInt64  -> (Word64, False)
+    OpUInt64 -> (Word64, True)
+    OpUInt   -> (Word32, True)
+    OpUInt8  -> (Word32, True)
+    OpFloat  -> (Double, True)
+    _        -> (Word32, False)
+  }
+  # Comparisons and divisions say whether the number has a sign.
+  sign = if kind == Double {
+    ""
+  } else if is_unsigned {
+    "_u"
+  } else {
+    "_s"
+  }
+  plain = |name: String| "(#{wat_type(kind)}.#{name} #{a} #{b})"
+  number = |name: String| {
+    (kind, if ty == OpUInt8 { "(i32.and #{plain(name)} (i32.const 255))" } else { plain(name) })
+  }
+  divided = |name: String| if is_unsigned {
+    number("#{name}#{sign}")
+  } else {
+    (kind, rt("#{if kind == Word64 { "l" } else { "i" }}#{name}", [a, b]))
+  }
+  compared = |name: String, full: String| if ty == OpString {
+    (Word32, "(i32.#{name}_s #{rt("str_cmp", [a, b])} (i32.const 0))")
+  } else {
+    (Word32, plain(full))
+  }
+  op match {
+    BAdd -> number("add")
+    BSub -> number("sub")
+    BMul -> number("mul")
+    BDiv -> divided("div")
+    BRem -> if ty == OpFloat { (Double, rt("fmod", [a, b])) } else { divided("rem") }
+    BEq  -> (Word32, if ty == OpString { rt("str_eq", [a, b]) } else { plain("eq") })
+    BNe -> {
+      (Word32, if ty == OpString { "(i32.eqz #{rt("str_eq", [a, b])})" } else { plain("ne") })
+    }
+    BLt  -> compared("lt", "lt#{sign}")
+    BLe  -> compared("le", "le#{sign}")
+    BGt  -> compared("gt", "gt#{sign}")
+    BGe  -> compared("ge", "ge#{sign}")
+    BAnd -> (Word32, plain("and"))
+    BOr  -> (Word32, plain("or"))
+  }
+}
+
+fn runtime(dst: Option[Var], name: String, args: List[Operand]) -> () uses { State[St] } {
+  all = args.map(operand)
+  x = all.head().or("(i32.const 0)")
+  y = all.get(1).or("(i32.const 0)")
+  is_first = |p: Type| args.head().map(|o| type_of(o) == p).or(False)
+  word_at = |i: Int| args.get(i).map(operand_word).or("(i64.const 0)")
+  held = |i: Int| args.get(i).map(|o| repr(type_of(o))).or(Void)
+  # The description of the array that is made.
+  array = || dst.map(|d| d.ty) match {
+    Some(MArray(t)) where repr(t) == Ref -> global("array_ref")
+    _                                    -> global("array_val")
+  }
+  name match {
+    "$concat"        -> joined(dst, all)
+    "$showInt" -> {
+      own = if is_first(MPrim(PUInt)) { "uint_to_string" } else { "int_to_string" }
+      assign(dst, Ref, rt(own, [x]))
+    }
+    "$showInt64" -> {
+      own = if is_first(MPrim(PUInt64)) { "uint64_to_string" } else { "int64_to_string" }
+      assign(dst, Ref, rt(own, [x]))
+    }
+    "$showBool"      -> assign(dst, Ref, "(select #{string("True")} #{string("False")} #{x})")
+    "$showUnit"      -> assign(dst, Ref, string("()"))
+    "$showFn"        -> assign(dst, Ref, string("<fn>"))
+    # Also of a UInt8 as an Int.
+    "$itof" -> if dst.map(|d| d.ty == MPrim(PFloat)).or(False) {
+      assign(dst, Double, "(f64.convert_i32_s #{x})")
+    } else {
+      assign(dst, Word32, x)
+    }
+    "$itol" -> {
+      sign = if is_first(MPrim(PUInt)) { "u" } else { "s" }
+      assign(dst, Word64, "(i64.extend_i32_#{sign} #{x})")
+    }
+    "$causeKind" -> {
+      (failed, died) = (static_object(described([0], [])), static_object(described([1], [])))
+      assign(dst, Ref, "(select #{died} #{failed} #{rt("cause_kind", [x])})")
+    }
+    "$arrayFromList" -> assign(dst, Ref, rt("array_from_list", [x, array()]))
+    "$arrayConcat"   -> assign(dst, Ref, rt("array_concat", [x, array()]))
+    "$arrayFill"     -> assign(dst, Ref, rt("array_fill", [word_at(0), y, array()]))
+    "$arraySet"      -> assign(dst, Ref, rt("array_set", [x, y, word_at(2)]))
+    "$cellNew" -> {
+      desc = global(if held(0) == Ref { "cell_ref" } else { "cell_val" })
+      assign(dst, Ref, rt("wrap", [word_at(0), desc]))
+    }
+    "$cellGet" -> {
+      slot(dst, args.head().or(ANone(MEvidence)), 0)
+      dst match {
+        Some(d) where repr(d.ty) == Ref -> line(rt("dup", ["(local.get #{variable(d)})"]))
+        _                               -> ()
+      }
+    }
+    "$cellSet" -> held(1) match {
+      Ref  -> line(rt("cell_put", [x, y]))
+      Void -> ()
+      r    -> line(store(r, x, 0, y))
+    }
+    "$capture" -> {
+      counted = args.head().map(type_of) match {
+        Some(MFn(f)) -> repr(f.ret) == Ref
+        _            -> False
+      }
+      assign(dst, Ref, rt("kernel_capture", [x, int(if counted { 1 } else { 0 })]))
+    }
+    "$panic"         -> raised(x)
+    "$raise"         -> raised(x)
+    "$todo"          -> line(rt("raise", [string("not yet implemented")]))
+    "$assertFail" -> {
+      text = if is_empty(args.head()) { [] } else { [string(": "), x] }
+      line(rt("raise", [concat([string("assertion failed"), ..text])]))
+    }
+    "$assertCmp" -> {
+      get = |i: Int| all.get(i).or("(i32.const 0)")
+      head = if is_empty(args.head()) {
+        [string("left "), y, string(" right")]
+      } else {
+        [x]
+      }
+      sides = [string("\n  left: "), get(2), string("\n right: "), get(3)]
+      line(rt("raise", [concat([string("assertion failed: "), ..head.append(sides)])]))
+    }
+    _ -> Runtime.call(name) match {
+      Some((f, r)) -> assign(dst, r, rt(f, all))
+      None -> Runtime.expression(name, x, y) match {
+        Some(e) -> {
+          e.needs.each(need)
+          assign(dst, e.gives, e.text)
+        }
+        None -> problem("the runtime function #{name} is not written for wasm yet")
+      }
+    }
+  }
+}
+
+fn is_empty(o: Option[Operand]) -> Bool {
+  o match {
+    Some(ALit(VString(""), _)) -> True
+    _                          -> False
+  }
+}
+
+## The runtime takes the message.
+fn raised(message: String) -> () uses { State[St] } {
+  line(rt("dup", [message]))
+  line(rt("raise", [message]))
+}
+
+## The strings joined. They are put next to each other in static memory, which is only used until they are read.
+fn concat(parts: List[String]) -> String uses { State[St] } {
+  n = parts.length()
+  upd(|s| if n > s.parts { St(parts: n, ..s) } else { s })
+  area = global("concat_area")
+  parts.enumerate().each(|(i, p)| line("(i32.store offset=#{4 * i} #{area} #{p})"))
+  rt("string_concat", [area, int(n)])
+}
+
+fn joined(dst: Option[Var], parts: List[String]) -> () uses { State[St] } {
+  parts match {
+    []  -> assign(dst, Ref, string(""))
+    [x] -> assign(dst, Ref, rt("bytes_same", [x]))
+    _   -> assign(dst, Ref, concat(parts))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Statements
+
+## Whether `$pc` is one of the places from `from` up to `to`.
+fn among(from: Int, to: Int) -> String {
+  "(i32.lt_u (i32.sub (local.get $pc) #{int(from)}) #{int(to - from)})"
+}
+
+const ON_THE_WAY = "(local.get $pc)"
+
+fn sequence(c: Cx, s: Seq, dst: Option[Var]) -> () uses { State[St] } {
+  if st().machine.is_none() {
+    s.stmts.each(|x| statement(c, x))
+    ending(s.end, dst)
+  } else {
+    # The statements with a place in them, each after what comes before it.
+    no_ways: List[(List[String], List[String], Int)] = []
+    none: List[String] = []
+    (ways, rest) = s.stmts.fold((no_ways, none), |(ways, before), x| {
+      from = st().next
+      own = captured(|| statement(c, x))
+      to = st().next
+      if to == from { (ways, own.append(before)) } else { ([(before, own, to), ..ways], none) }
+    })
+    if !ways.is_empty() {
+      ways.each(|(_, _, to)| line("block $g#{to}"))
+      when(ON_THE_WAY, || {
+        ways.reverse().each(|(_, _, to)| {
+          line("(br_if $g#{to} (i32.lt_u (local.get $pc) #{int(to)}))")
+        })
+      })
+      ways.reverse().each(|(before, own, _)| {
+        write(before)
+        line("end")
+        write(own)
+      })
+    }
+    write(rest)
+    ending(s.end, dst)
+  }
+}
+
+fn give(dst: Option[Var], v: Option[Operand]) -> () uses { State[St] } {
+  (dst, v) match {
+    (Some(d), Some(o)) -> assign(Some(d), repr(d.ty), operand(o))
+    _                  -> ()
+  }
+}
+
+fn ending(t: Term, dst: Option[Var]) -> () uses { State[St] } {
+  t match {
+    Yield(v)        -> give(dst, v)
+    Return(Some(o)) -> line("(return #{operand(o)})")
+    Return(None)    -> line(st().leave)
+    Fail(e) -> {
+      line("(global.set $failure #{operand(e)})")
+      need("failure")
+      line(st().leave)
+    }
+    Break(label, v) -> st().labels.get(label) match {
+      Some(to) -> {
+        give(to.dst, v)
+        line("br $#{to.name}")
+      }
+      None -> problem("the block #{label} is not around")
+    }
+    Again(label, args) -> st().labels.get(label) match {
+      Some(to) -> {
+        # All on the stack first, as the new values may read the old ones.
+        pairs = to.vars.zip(args).filter(|(v, _)| repr(v.ty) != Void)
+        pairs.each(|(_, a)| line(operand(a)))
+        pairs.reverse().each(|(v, _)| line("local.set #{variable(v)}"))
+        line("br $#{to.name}")
+      }
+      None -> problem("the loop #{label} is not around")
+    }
+    Unwind          -> line(st().leave)
+    Unreachable     -> line("(unreachable)")
+  }
+}
+
+fn label(name: String, dst: Option[Var], vars: List[Var]) -> String uses { State[St] } {
+  own = "l#{st().labels.size()}"
+  upd(|s| St(labels: s.labels.insert(name, Label(own, dst, vars)), ..s))
+  own
+}
+
+fn statement(c: Cx, x: Stmt) -> () uses { State[St] } {
+  x match {
+    Let(dst, v, lands)            -> computed(c, dst, v, lands)
+    If(dst, cond, t, f) -> {
+      from = st().next
+      yes = captured(|| sequence(c, t, dst))
+      between = st().next
+      no = captured(|| sequence(c, f, dst))
+      own = operand(cond)
+      line(
+        if st().next == from {
+          own
+        } else {
+          on_the_way = "(then #{among(from, between)})"
+          "(if (result i32) #{ON_THE_WAY} #{on_the_way} (else #{own}))"
+        },
+      )
+      line("if")
+      write(yes)
+      if !no.is_empty() {
+        line("else")
+        write(no)
+      }
+      line("end")
+    }
+    Switch(dst, on, cases, other) -> switch(c, dst, on, cases, other)
+    Repeat(dst, name, vars, inits, body) -> {
+      from = st().next
+      # The variables get their first values as in a turn: an inner loop is entered more than once.
+      start = captured(|| vars.zip(inits).each(|(v, o)| give(Some(v), Some(o))))
+      own = label(name, dst, vars)
+      turn = captured(|| sequence(c, body, dst))
+      if st().next == from || start.is_empty() {
+        write(start)
+      } else {
+        when("(i32.eqz #{ON_THE_WAY})", || write(start))
+      }
+      line("loop $#{own}")
+      write(turn)
+      line("end")
+    }
+    Block(dst, name, body) -> {
+      line("block $#{label(name, dst, [])}")
+      sequence(c, body, dst)
+      line("end")
+    }
+    Dup(v)                        -> line(rt("dup", ["(local.get #{variable(v)})"]))
+    Drop(v)                       -> line(rt("drop", ["(local.get #{variable(v)})"]))
+    Protect(..)                   -> problem("a cleanup was left")
+  }
+}
+
+## A value, and where control goes when it does not come back as usual.
+fn computed(c: Cx, dst: Option[Var], v: Value, lands: Lands) -> () uses { State[St] } {
+  from = st().next
+  place = lands.saved.map(|kept| {
+    if st().machine.is_none() { problem("a wait in a function that does not suspend") }
+    p = Place(from, kept, dst)
+    upd(|s| St(places: [p, ..s.places], next: from + 1, ..s))
+    p
+  })
+  own = captured(|| {
+    value(c, dst, v)
+    place match {
+      Some(p) -> suspended(p)
+      None    -> ()
+    }
+  })
+  from_defect = st().next
+  on_defect = lands.defect.map(|s| captured(|| sequence(c, s, None)))
+  from_failure = st().next
+  on_failure = lands.failure match {
+    Handled(e, s) -> Some((e, captured(|| sequence(c, s, None))))
+    _             -> None
+  }
+  end = st().next
+  # On the way to a place inside one of the two, what is pending says nothing.
+  pending = |name: String, first: Int, after: Int| {
+    now = global(name)
+    if end == from || end == from + 1 && place.is_some() {
+      now
+    } else {
+      "(if (result i32) #{ON_THE_WAY} (then #{among(first, after)}) (else #{now}))"
+    }
+  }
+  if end == from {
+    write(own)
+  } else {
+    line("(i32.eqz #{ON_THE_WAY})")
+    line("if")
+    write(own)
+    if place.is_some() {
+      line("else")
+      when("(i32.eq #{ON_THE_WAY} #{int(from)})", || line("(local.set $pc (i32.const 0))"))
+    }
+    line("end")
+  }
+  on_defect match {
+    Some(code) -> when(pending("defect", from_defect, from_failure), || write(code))
+    None       -> ()
+  }
+  on_failure match {
+    Some((e, code)) -> when(pending("failure", from_failure, end), || {
+      take = || {
+        line("(local.set #{variable(e)} (global.get $failure))")
+        line("(global.set $failure (i32.const 0))")
+      }
+      if end == from_failure { take() } else { when("(i32.eqz #{ON_THE_WAY})", take) }
+      write(code)
+    })
+    None -> ()
+  }
+}
+
+fn switch(c: Cx, dst: Option[Var], on: Operand, cases: List[Case], other: Option[Seq]) -> ()
+  uses { State[St] } {
+  from = st().next
+  # The way for each constructor, and the last for the others.
+  no_ways: List[(List[String], Int, Int)] = []
+  ways = cases.fold(no_ways, |all, k| {
+    start = st().next
+    code = captured(|| sequence(c, k.body, dst))
+    [(code, start, st().next), ..all]
+  }).reverse()
+  start = st().next
+  last = captured(
+    || other match {
+      Some(s) -> sequence(c, s, dst)
+      None    -> line("(unreachable)")
+    },
+  )
+  all = ways.append([(last, start, st().next)])
+  own = "s#{once("switch #{st().once.size()}", |_| ())}"
+  line("block $#{own}")
+  List.range(0, all.length()).reverse().each(|i| line("block $#{own}_#{i}"))
+  rest = cases.length()
+  on_tag = tag(on)
+  selected = if st().next == from {
+    on_tag
+  } else {
+    # On the way, the case with the place in it.
+    line("(i32.eqz #{ON_THE_WAY})")
+    line("if")
+    line("(local.set $sel #{on_tag})")
+    line("else")
+    all.enumerate().each(|(i, (_, a, b))| {
+      if b > a {
+        to = cases.get(i).map(|k| k.ctor.tag).or(-1)
+        when(among(a, b), || line("(local.set $sel #{int(to)})"))
+      }
+    })
+    line("end")
+    "(local.get $sel)"
+  }
+  most = cases.fold(-1, |n, k| if k.ctor.tag > n { k.ctor.tag } else { n })
+  targets = List.range(0, most + 1).map(|t| {
+    "$#{own}_#{cases.find_index(|k| k.ctor.tag == t).or(rest)}"
+  })
+  line("(br_table #{String.join(targets.append(["$#{own}_#{rest}"]), " ")} #{selected})")
+  all.each(|(code, _, _)| {
+    line("end")
+    write(code)
+    line("br $#{own}")
+  })
+  line("end")
+}

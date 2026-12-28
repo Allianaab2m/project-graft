@@ -1,24 +1,51 @@
-## Converts HIR type expressions into types (`Ty`). Follows `lower.rs` of the reference type
+## Converts HIR type expressions into types (`Ty`). Follows `decl/lower.rs` of the reference type
 ## checker: registers type, enum, error and handler definitions in the table of named types, then
 ## looks type expressions up in it.
-import Std.Map.{Map}
+import IntMap
+import IntMap.{IntMap}
+import Std.State
 import Std.State.{State}
+import Table
+import Table.{Table}
+import Facts.{
+  Facts,
+  DeclCaps,
+  Findings,
+  NO_FINDINGS,
+  TyTable,
+  con_data,
+  con_id,
+  decl_caps,
+  effect_params,
+  external_module,
+  handler_type_params,
+  is_inner_handler,
+  is_prelude,
+  is_provided_by_host,
+  item_of,
+  kind_of,
+  name_of,
+  prelude_def,
+  problem,
+  qualified_name,
+  report,
+  res_def,
+  show,
+  type_ref,
+  unsupported,
+  with_help,
+  with_note,
+}
 import Hir.{
-  Program,
-  DefData,
-  DefKind,
-  FnKind,
   TypeKind,
   EnumKind,
-  CtorKind,
   ErrorKind,
   EffectKind,
-  OpKind,
-  MemberKind,
   HandlerKind,
+  TraitKind,
   TypeParamKind,
   BuiltinTypeKind,
-  BuiltinPrelude,
+  OPTION_ERROR_OPERATORS,
   Res,
   ResDef,
   Span,
@@ -36,23 +63,16 @@ import Hir.{
   EffectSet,
   EffectRef,
   TypeParam,
-  Fields,
-  NoFields,
-  NamedFields,
-  PositionalFields,
-  Item,
   IType,
   IEnum,
-  ICtor,
-  IEffect,
-  IOp,
-  IMember,
 }
-import Infer.{Infer, new_row_var}
+import Infer.{Infer, new_infer, new_row_var}
+import Kinds.{decl_fields, decl_sets, param_kind, type_param_defs}
 import Ty.{
   Ty,
   TyPrim,
   TyNever,
+  TyVar,
   TyBound,
   TyFn,
   TyTuple,
@@ -66,13 +86,17 @@ import Ty.{
   RTag,
   RBound,
   ROf,
+  RCap,
+  CapElem,
+  QuantCap,
   Tag,
   SetKind,
   Errors,
   Effects,
+  Caps,
   TyParam,
   TyCon,
-  TyConKind,
+  TyCons,
   ConType,
   ConEnum,
   ConError,
@@ -80,122 +104,799 @@ import Ty.{
   ParamKind,
   SetParamKind,
   EMPTY_ROW,
+  IMMEDIATE,
+  PURE,
   BOOL,
   FLOAT,
   INT,
   INT64,
   STRING,
+  UINT,
+  UINT64,
+  UINT8,
   UNIT,
   cap,
+  child_types,
   func,
   insert,
-  row_of,
   set_param,
   tag_row,
+  tuple,
   ty_param,
   union,
   var_row,
 }
 
-## A diagnostic of type checking. `code` is `-` for the reference's diagnostics without a code
-## (`Unsupported`).
-pub type TyDiag(span: Option[Span], code: String, message: String, warning: Bool)
+## The note of the diagnostics of the experimental feature.
+pub const OPERATORS_NOTE = "experimental feature `#{OPTION_ERROR_OPERATORS}`"
 
-const NO_DEF = DefData("", FnKind, BuiltinPrelude, None, None, False, False)
+# ---------------------------------------------------------------------------------------------
+# The context of reading a type expression
 
-pub fn def_of(program: Program, id: Int) -> DefData {
-  program.defs.get(id).or(NO_DEF)
+## What omitted `fails` and `uses` clauses on a function type, and the capability set of a capability
+## type, mean (spec 9.2).
+pub enum Omitted {
+  ## Inside a declaration (consts, type arguments of effects): empty.
+  OmitEmpty
+  ## The field types of a declaration: clauses are empty, and each capability set is a hidden set
+  ## type parameter of the declaration (`FieldCaps`).
+  OmitFields
+  ## Inside a top-level fn's parameter types: an invisible set type parameter.
+  OmitHidden
+  ## Return types, binding annotations, lambda parameters: a fresh set variable.
+  OmitFresh
+  ## A local fn's parameter types: a fresh set variable, also added to the declared E and R when in a
+  ## positive position.
+  OmitLocal
+} derive Eq
+
+## Invisible set type parameters inside parameter types, placed after the written ones.
+pub type Hidden(
+  base: Int,
+  ## Newest first.
+  params: List[TyParam],
+  ## The current parameter's name, to name them (`E(f)`, `R(f)`).
+  param: String,
+  ## How many error sets, effect sets and capability sets were added for the current parameter.
+  counts: (Int, Int, Int),
+  ## In positive positions (functions the body can call); included in the declared E and R.
+  positive: Row,
+  positive_uses: Row,
+  ## The bound of invisible effect sets: the callbacks of an external function are Immediate, and
+  ## those of a pure fn Pure.
+  bound: Option[String],
+  ## The capability sets of the capability types in the parameter types, with the effects of each.
+  ## The result type takes its sets from them.
+  caps: List[(List[Int], Row)],
+)
+
+pub fn new_hidden(base: Int, bound: Option[String]) -> Hidden {
+  Hidden(base, [], "", (0, 0, 0), EMPTY_ROW, EMPTY_ROW, bound, [])
 }
 
-## A definition of the Prelude by name (`Bool`, `Some`, `Immediate`).
-pub fn prelude_def(program: Program, name: String) -> Option[Int] {
-  program.prelude.find(|d| def_of(program, d).name == name)
+## Gives the capability sets in field types their hidden set type parameters. While the sets are
+## being found, `found` has the effects and the name of each, newest first. Otherwise they are known,
+## and `end` is past the last one.
+pub type FieldCaps(
+  ## The declaration whose fields are read; None for parameters.
+  owner: Option[Int],
+  next: Int,
+  finding: Bool,
+  found: List[(List[Tag], String)],
+  end: Int,
+  ## The field being read, to name its sets (`C(read)`), and how many it has.
+  field: String,
+  in_field: Int,
+)
+
+pub fn finding(owner: Option[Int], next: Int) -> FieldCaps {
+  FieldCaps(owner, next, True, [], 0, "", 0)
+}
+
+## For the constructors of `owner`, whose hidden sets are known.
+pub fn known_caps(x: Facts, owner: Int) -> FieldCaps {
+  (next, end) = decl_caps(x, owner) match {
+    Some(c) -> (c.visible + (if c.bound.is_some() { 1 } else { 0 }), c.visible + c.effects.length())
+    None    -> (0, 0)
+  }
+  FieldCaps(Some(owner), next, False, [], end, "", 0)
+}
+
+pub type Reading(
+  ## Type parameters; `params[i]` is `TyBound(i)`.
+  params: List[Int],
+  kinds: List[ParamKind],
+  omitted: Omitted,
+  ## Whether set type parameters may be written.
+  sets: Bool,
+  ## What `Self` stands for.
+  self_ty: Option[Ty],
+  ## In the result type of a function: the capability sets of its parameter types. A capability type
+  ## there records the union of the sets of the same effects, or the name of the effect when there is
+  ## none.
+  result_caps: Option[List[(List[Int], Row)]],
+  ## Inside the parameter types of a function type: how many capability sets that function type has
+  ## quantified so far. A capability type there is quantified at it.
+  quant: Option[Int],
+  hidden: Hidden,
+  fields: FieldCaps,
+  ## For `OmitLocal`, the sets in positive positions.
+  local_fails: Row,
+  local_uses: Row,
+)
+
+pub fn reading(params: List[Int], kinds: List[ParamKind], omitted: Omitted, sets: Bool) -> Reading {
+  Reading(
+    params,
+    kinds,
+    omitted,
+    sets,
+    None,
+    None,
+    None,
+    new_hidden(0, None),
+    finding(None, 0),
+    EMPTY_ROW,
+    EMPTY_ROW,
+  )
+}
+
+## Reads as inside a declaration: `params` are ordinary type parameters.
+pub fn plain(params: List[Int]) -> Reading {
+  reading(params, params.map(|_| Ty.TypeParamKind), OmitEmpty, False)
+}
+
+fn rd() -> Reading uses { State[Reading] } {
+  state <- State[Reading]
+  state.get()
+}
+
+pub fn update_reading(f: fn(Reading) -> Reading) -> () uses { State[Reading] } {
+  state <- State[Reading]
+  state.set(f(state.get()))
+}
+
+fn upd_hidden(f: fn(Hidden) -> Hidden) -> () uses { State[Reading] } {
+  update_reading(|r| Reading(hidden: f(r.hidden), ..r))
+}
+
+## Reads the type expression `ty` in the context `r`.
+pub fn read_in(x: Facts, r: Reading, ty: Int) -> (Ty, Reading)
+  uses { State[Infer], State[Findings] } {
+  State.run(r, || lower_in(x, ty, True))
+}
+
+pub fn read(x: Facts, r: Reading, ty: Int) -> Ty uses { State[Infer], State[Findings] } {
+  (out, _) = read_in(x, r, ty)
+  out
+}
+
+## Reads a type of a declaration, where nothing is inferred.
+pub fn read_decl(x: Facts, r: Reading, ty: Int) -> (Ty, Reading) uses { State[Findings] } {
+  (out, _) = State.run(new_infer(IntMap.empty()), || read_in(x, r, ty))
+  out
+}
+
+## Starts a parameter (or a field), for naming the sets in its type.
+pub fn start_param(r: Reading, name: String) -> Reading {
+  Reading(
+    hidden: Hidden(param: name, counts: (0, 0, 0), ..r.hidden),
+    fields: FieldCaps(field: name, in_field: 0, ..r.fields),
+    ..r,
+  )
+}
+
+fn nth_name(prefix: String, of: String, count: Int) -> String {
+  if count == 1 { "#{prefix}(#{of})" } else { "#{prefix}(#{of}, #{count})" }
+}
+
+## Adds the invisible set type parameter of a capability type written in a parameter type (`C(db)`).
+## The function's R includes it.
+fn hidden_caps(effects: List[Tag]) -> Row uses { State[Reading] } {
+  h = rd().hidden
+  (e, r, c) = h.counts
+  param = TyParam(caps: Some(effects), ..set_param(nth_name("C", h.param, c + 1)))
+  row = Row([RBound(h.base + h.params.length())])
+  upd_hidden(
+    |_| Hidden(
+      params: [param, ..h.params],
+      counts: (e, r, c + 1),
+      positive_uses: union(h.positive_uses, row),
+      caps: h.caps.append([(effects.map(|t| t.def), row)]),
+      ..h,
+    ),
+  )
+  row
+}
+
+## Adds an invisible set type parameter: an effect set (`R(f)`) if `effects`, otherwise an error set
+## (`E(f)`).
+fn hidden_set(positive: Bool, effects: Bool) -> Row uses { State[Reading] } {
+  h = rd().hidden
+  (e, r, c) = h.counts
+  row = Row([RBound(h.base + h.params.length())])
+  next = if effects {
+    bounds = h.bound.map(|b| [b]).or([])
+    Hidden(
+      params: [TyParam(bounds:, ..set_param(nth_name("R", h.param, r + 1))), ..h.params],
+      counts: (e, r + 1, c),
+      positive_uses: if positive { union(h.positive_uses, row) } else { h.positive_uses },
+      ..h,
+    )
+  } else {
+    Hidden(
+      params: [set_param(nth_name("E", h.param, e + 1)), ..h.params],
+      counts: (e + 1, r, c),
+      positive: if positive { union(h.positive, row) } else { h.positive },
+      ..h,
+    )
+  }
+  upd_hidden(|_| next)
+  row
+}
+
+fn next_field_caps(effects: List[Tag]) -> Row uses { State[Reading] } {
+  f = rd().fields
+  if !f.finding && f.next >= f.end {
+    EMPTY_ROW
+  } else {
+    count = f.in_field + 1
+    found = if f.finding { [(effects, nth_name("C", f.field, count)), ..f.found] } else { f.found }
+    update_reading(
+      |r| Reading(fields: FieldCaps(next: f.next + 1, in_field: count, found:, ..f), ..r),
+    )
+    Row([RBound(f.next)])
+  }
+}
+
+## The capability set of a capability type of `effects` written here (`[type.rules]`).
+fn caps_row(effects: List[Tag]) -> Row uses { State[Reading], State[Infer] } {
+  r = rd()
+  (r.quant, r.result_caps) match {
+    (Some(i), _) -> {
+      update_reading(|s| Reading(quant: Some(i + 1), ..s))
+      quant_row(i, effects)
+    }
+    (None, Some(params)) -> {
+      row = params.fold(EMPTY_ROW, |acc, (defs, set)| {
+        if effects.any(|t| defs.any(|d| d == t.def)) { union(acc, set) } else { acc }
+      })
+      if row.elems.is_empty() {
+        effects.fold(EMPTY_ROW, |acc, t| insert(acc, RTag(t)))
+      } else {
+        row
+      }
+    }
+    _ -> r.omitted match {
+      OmitEmpty  -> EMPTY_ROW
+      OmitFields -> next_field_caps(effects)
+      OmitHidden -> hidden_caps(effects)
+      OmitFresh  -> var_row(new_row_var())
+      OmitLocal -> {
+        row = var_row(new_row_var())
+        update_reading(|s| Reading(local_uses: union(s.local_uses, row), ..s))
+        row
+      }
+    }
+  }
+}
+
+## The `i`-th capability set quantified at a function type, for a capability type of `effects`.
+pub fn quant_row(i: Int, effects: List[Tag]) -> Row {
+  effects match {
+    [tag, ..] -> Row([RCap(CapElem(QuantCap(i), "any", tag))])
+    []        -> EMPTY_ROW
+  }
+}
+
+## The set for an omitted `fails` clause (`uses` if `effects`).
+fn omitted_row(positive: Bool, effects: Bool) -> Row uses { State[Reading], State[Infer] } {
+  rd().omitted match {
+    OmitEmpty  -> EMPTY_ROW
+    OmitFields -> EMPTY_ROW
+    OmitHidden -> hidden_set(positive, effects)
+    OmitFresh  -> var_row(new_row_var())
+    OmitLocal -> {
+      row = var_row(new_row_var())
+      if positive {
+        update_reading(
+          |r| if effects {
+            Reading(local_uses: union(r.local_uses, row), ..r)
+          } else {
+            Reading(local_fails: union(r.local_fails, row), ..r)
+          },
+        )
+      }
+      row
+    }
+  }
+}
+
+fn position(id: Int) -> Option[Int] uses { State[Reading] } {
+  rd().params.find_index(|p| p == id)
+}
+
+fn is_set_param(i: Int) -> Bool uses { State[Reading] } {
+  rd().kinds.get(i) == Some(SetParamKind)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Lowering
+
+## Converts in the current context. `positive` tells whether the position receives values as seen from
+## the body (it flips inside parameter types); it decides whether invisible set type parameters join
+## the declared E and R.
+pub fn lower_in(x: Facts, ty: Int, positive: Bool) -> Ty
+  uses { State[Reading], State[Infer], State[Findings] } {
+  r = type_ref(x, ty)
+  r.kind match {
+    TMissing      -> TyError
+    # Sets may only be written as set type arguments of named types.
+    TErrorSet(_)  -> set_as_type(r.span)
+    TEffectSet(_) -> set_as_type(r.span)
+    TUnit         -> UNIT
+    TSelf         -> rd().self_ty.or(TyError)
+    TTuple(elems) -> tuple(elems.map(|e| lower_in(x, e, positive)))
+    TPath(res, args) -> res match {
+      ResDef(def) -> lower_path(x, r, def, args, positive)
+      _           -> TyError
+    }
+    TFn(params, ret, fails, uses) -> {
+      # Invisible set type parameters are numbered from the outer function type.
+      e = fails match {
+        Some(set) -> lower_error_set(x, set)
+        None      -> omitted_row(positive, False)
+      }
+      written = uses match {
+        Some(set) -> lower_effect_set(x, set)
+        None      -> omitted_row(positive, True)
+      }
+      outer = rd().quant
+      update_reading(|s| Reading(quant: None, ..s))
+      ret_ty = ret.map(|t| lower_in(x, t, positive)).or(TyError)
+      # A capability type in the parameter types is quantified at this function type; its R has the
+      # quantified sets (`[type.rules]`).
+      update_reading(|s| Reading(quant: Some(0), ..s))
+      param_tys = params.map(|p| lower_in(x, p, !positive))
+      update_reading(|s| Reading(quant: outer, ..s))
+      func(param_tys, ret_ty, e, param_tys.fold(written, add_quantified))
+    }
+    # The type of the capability values of those effects. Name resolution has reported a name that is
+    # not an effect, and an effect that only the host provides is E4402.
+    TCap(effects) -> {
+      tags = effects.fold(Some([]), |acc: Option[List[Tag]], e| {
+        acc.and_then(|found| {
+          res_def(e.res) match {
+            Some(d) where kind_of(x, d) == EffectKind && !is_provided_by_host(x, d) -> Some(
+              found.append([effect_tag(x, d, e.args, Some(e.span), None)]),
+            )
+            _ -> None
+          }
+        })
+      })
+      tags match {
+        Some(ts) -> cap(ts, caps_row(ts))
+        None     -> TyError
+      }
+    }
+  }
+}
+
+## Adds the quantified sets in `ty` to `row`, outside the function types inside it, which bind their
+## own.
+fn add_quantified(row: Row, ty: Ty) -> Row {
+  own = |caps: Row| caps.elems.fold(row, |acc, e| {
+    e match {
+      RCap(CapElem(QuantCap(_), _, _)) -> insert(acc, e)
+      _                                -> acc
+    }
+  })
+  ty match {
+    TyFn(_)           -> row
+    TyPrim(_)         -> row
+    TyCap(_, caps)    -> child_types(ty).fold(own(caps), add_quantified)
+    TySet(Caps, caps) -> child_types(ty).fold(own(caps), add_quantified)
+    _                 -> child_types(ty).fold(row, add_quantified)
+  }
+}
+
+fn set_as_type(span: Option[Span]) -> Ty uses { State[Findings] } {
+  report(
+    problem(
+      span,
+      "E3008",
+      "expected a type, found a set: sets can only be passed to set type parameters",
+    ),
+  )
+  TyError
+}
+
+## The set of a `fails` clause: errors become tags, set type parameters `RBound`, and type parameters
+## also used as values the error type (`ROf`).
+pub fn lower_error_set(x: Facts, set: ErrorSet) -> Row
+  uses { State[Reading], State[Findings] } {
+  set.items.fold(EMPTY_ROW, |row, (res, at)| {
+    res_def(res) match {
+      Some(d) where kind_of(x, d) == ErrorKind -> insert(row, RTag(Tag(d, [])))
+      Some(d) -> position(d) match {
+        None                           -> row
+        Some(i) where !is_set_param(i) -> insert(row, ROf(TyBound(i)))
+        Some(i) where rd().sets        -> insert(row, RBound(i))
+        Some(_) -> {
+          report(unsupported(Some(at), "error set type parameters on type declarations"))
+          row
+        }
+      }
+      None                                     -> row
+    }
+  })
+}
+
+## The set of a `uses` clause: effects become tags, set type parameters `RBound`.
+pub fn lower_effect_set(x: Facts, set: EffectSet) -> Row
+  uses { State[Reading], State[Infer], State[Findings] } {
+  set.items.fold(EMPTY_ROW, |row, item| {
+    res_def(item.res) match {
+      Some(d) where kind_of(x, d) == EffectKind -> with_implied_io(
+        x,
+        d,
+        insert(row, RTag(effect_tag(x, d, item.args, Some(item.span), None))),
+      )
+      Some(d) -> position(d) match {
+        None                                       -> row
+        Some(i) where is_set_param(i) && rd().sets -> insert(row, RBound(i))
+        Some(i) -> {
+          what = if is_set_param(i) {
+            "effect set type parameters on type declarations"
+          } else {
+            "type parameters used both as a type and in `use`"
+          }
+          report(unsupported(Some(item.span), what))
+          row
+        }
+      }
+      None -> row
+    }
+  })
+}
+
+## Adds Io when `eff`, just added, is Async: every wait that Async stands for reaches the host.
+fn with_implied_io(x: Facts, eff: Int, row: Row) -> Row {
+  x.table.cons.async_io match {
+    Some((waits, io)) where waits == eff -> insert(row, RTag(Tag(io, [])))
+    _                                    -> row
+  }
+}
+
+## The tag of an effect with its type arguments (spec 8.1), read as ordinary types of a declaration.
+##
+## Missing type arguments are E4008 (`owner` names the handler when written in a handler head), a
+## wrong count E3101; both give a tag with error types as arguments.
+pub fn effect_tag(
+  x: Facts,
+  eff: Int,
+  args: List[Int],
+  span: Option[Span],
+  owner: Option[String],
+) -> Tag
+  uses { State[Reading], State[Infer], State[Findings] } {
+  params = effect_params(x, eff)
+  name = name_of(x, eff)
+  if params.is_empty() && args.is_empty() {
+    Tag(eff, [])
+  } else if args.is_empty() {
+    report(missing_args(name, params.map(|tp| name_of(x, tp.def)), span, owner))
+    Tag(eff, params.map(|_| TyError))
+  } else if !check_arity(name, params.length(), args, span) {
+    Tag(eff, params.map(|_| TyError))
+  } else {
+    saved = rd()
+    update_reading(|r| Reading(omitted: OmitEmpty, self_ty: None, quant: None, ..r))
+    lowered = args.enumerate().map(|(i, a)| {
+      set_kind(x, eff, i) match {
+        Some(kind) -> lower_set_arg(x, eff, i, kind, a)
+        None       -> lower_in(x, a, True)
+      }
+    })
+    update_reading(
+      |r| Reading(omitted: saved.omitted, self_ty: saved.self_ty, quant: saved.quant, ..r),
+    )
+    Tag(eff, lowered)
+  }
+}
+
+fn missing_args(
+  eff: String,
+  params: List[String],
+  span: Option[Span],
+  owner: Option[String],
+) -> Facts.TyDiag {
+  holes = String.join(params.map(|_| "..."), ", ")
+  names = String.join(params, ", ")
+  (message, help) = owner match {
+    Some(h) -> (
+      "handler `#{h}` must implement `#{eff}[#{names}]` with concrete types",
+      "write the types, like `handler #{h}: #{eff}[#{holes}]`, or give the handler type parameters, like `handler #{h}[#{names}]: #{eff}[#{names}]`",
+    )
+    None -> (
+      "missing type arguments for effect `#{eff}[#{names}]`",
+      "write the types, like `#{eff}[#{holes}]`",
+    )
+  }
+  with_help(problem(span, "E4008", message), help)
+}
+
+## Whether the type argument count is `expected`; otherwise reports E3101.
+fn check_arity(name: String, expected: Int, args: List[Int], span: Option[Span]) -> Bool
+  uses { State[Findings] } {
+  found = args.length()
+  if found != expected {
+    report(
+      problem(
+        span,
+        "E3101",
+        "wrong number of type arguments: `#{name}` takes #{expected}, found #{found}",
+      ),
+    )
+  }
+  found == expected
+}
+
+## Named types (`Int`, `List[A]`, `Option[Int]`, `A`).
+fn lower_path(x: Facts, r: TypeRef, def: Int, args: List[Int], positive: Bool) -> Ty
+  uses { State[Reading], State[Infer], State[Findings] } {
+  kind = kind_of(x, def)
+  name = name_of(x, def)
+  is_named = [TypeKind, EnumKind, ErrorKind].any(|k| k == kind)
+  if kind == EffectKind {
+    report(
+      with_help(
+        problem(r.span, "E2110", "effect `#{name}` cannot be used as a type"),
+        "write `use #{name}` for the type of a capability of `#{name}`",
+      ),
+    )
+    TyError
+  } else {
+    expected = if kind == BuiltinTypeKind && name == "List" {
+      1
+    } else if is_named {
+      visible_count(x, def)
+    } else {
+      0
+    }
+    if !check_arity(name, expected, args, r.span) {
+      TyError
+    } else if x.table.bool_def == Some(def) {
+      BOOL
+    } else if kind == TypeParamKind {
+      position(def).map(TyBound).or(TyError)
+    } else if kind == BuiltinTypeKind {
+      name match {
+        "Int"    -> INT
+        "Int64"  -> INT64
+        "UInt8"  -> UINT8
+        "UInt"   -> UINT
+        "UInt64" -> UINT64
+        "Float"  -> FLOAT
+        "String" -> STRING
+        "Never"  -> TyNever
+        "List"   -> TyList(args.head().map(|a| lower_in(x, a, positive)).or(TyError))
+        _ -> {
+          report(unsupported(r.span, "builtin type"))
+          TyError
+        }
+      }
+    } else if is_named {
+      con_id(x, def) match {
+        Some(id) -> {
+          written = args.enumerate().map(|(i, a)| {
+            set_kind(x, def, i) match {
+              Some(k) -> lower_set_arg(x, def, i, k, a)
+              None    -> lower_in(x, a, positive)
+            }
+          })
+          checked = if is_prelude(x, def, "Result") {
+            check_result(x, written, args)
+          } else {
+            written
+          }
+          TyNamed(id, checked.append(hidden_args(x, def)))
+        }
+        None -> TyError
+      }
+    } else {
+      TyError
+    }
+  }
+}
+
+## The number of written type parameters of a type, enum or error.
+fn visible_count(x: Facts, def: Int) -> Int {
+  decl_caps(x, def) match {
+    Some(c) -> c.visible
+    None    -> con_id(x, def).map(|id| con_data(x, id).params.length()).or(0)
+  }
+}
+
+## The second type argument of `Result` is a single error type (E3202, `[api.result]`). A type
+## parameter written there stands for one.
+fn check_result(x: Facts, args: List[Ty], written: List[Int]) -> List[Ty]
+  uses { State[Findings] } {
+  (args, written) match {
+    ([a, e], [_, at]) -> {
+      is_error = e match {
+        TyNamed(con, _) -> con_data(x, con).kind == ConError
+        TyPrim(_)       -> False
+        TyTuple(_)      -> False
+        TyList(_)       -> False
+        TyFn(_)         -> False
+        TyCap(_, _)     -> False
+        _               -> True
+      }
+      if is_error {
+        args
+      } else {
+        report(
+          with_note(
+            problem(
+              type_ref(x, at).span,
+              "E3202",
+              "expected an error type as the second type argument of `Result`, found `#{show(x, [], e)}`",
+            ),
+            OPERATORS_NOTE,
+          ),
+        )
+        # Reported once, here: what is made against this type is not again.
+        [a, TyError]
+      }
+    }
+    _ -> args
+  }
+}
+
+## The hidden capability sets of `def`, each as a capability type of its effects written at the same
+## place would have (`[type.rules]`). In the fields of `def` itself they are its own sets; in the
+## fields of a declaration whose sets were found before those of `def`, they are empty.
+fn hidden_args(x: Facts, def: Int) -> List[Ty] uses { State[Reading], State[Infer] } {
+  decl_caps(x, def) match {
+    None -> []
+    Some(caps) -> {
+      r = rd()
+      owner = if r.omitted == OmitFields { r.fields.owner } else { None }
+      found_at = |d: Int| x.table.caps_order.get(d).or(-1)
+      caps.effects.enumerate().map(|(j, effects)| {
+        row = owner match {
+          Some(o) where o == def                     -> Row([RBound(caps.visible + j)])
+          Some(o) where found_at(def) >= found_at(o) -> EMPTY_ROW
+          _                                          -> caps_row(effects)
+        }
+        TySet(Caps, row)
+      })
+    }
+  }
+}
+
+## Converts what is written as a set type argument of a named type into a set. Elements may be tags of
+## the right kind and set type parameters; anything else is E3007 and is skipped.
+fn lower_set_arg(x: Facts, decl: Int, index: Int, kind: SetKind, arg: Int) -> Ty
+  uses { State[Reading], State[Infer], State[Findings] } {
+  r = type_ref(x, arg)
+  mismatch = |at: Option[Span], found: String| {
+    report(set_arg_mismatch(x, decl, index, kind, at, found))
+    EMPTY_ROW
+  }
+  elem = |res: Res, args: List[Int], at: Option[Span]| {
+    set_elem(x, kind, res, args, at) escape {
+      NotThatSet(found) -> mismatch(at, found)
+    }
+  }
+  row = (r.kind, kind) match {
+    (TErrorSet(set), Errors) -> set.items.fold(
+      EMPTY_ROW,
+      |acc, (res, at)| union(acc, elem(res, [], Some(at))),
+    )
+    (TEffectSet(set), Effects) -> set.items.fold(
+      EMPTY_ROW,
+      |acc, e| union(acc, elem(e.res, e.args, Some(e.span))),
+    )
+    (TEffectSet(EffectSet([], _)), _) -> EMPTY_ROW
+    (TErrorSet(_), _)  -> mismatch(r.span, "an error set")
+    (TEffectSet(_), _) -> mismatch(r.span, "an effect set")
+    (TMissing, _)      -> EMPTY_ROW
+    (TPath(res, args), _) where args.is_empty() || (kind == Effects && names_effect(x, res)) -> {
+      elem(res, args, r.span)
+    }
+    (TPath(ResDef(d), _), _) -> mismatch(r.span, "type `#{name_of(x, d)}`")
+    _                  -> mismatch(r.span, "a type")
+  }
+  TySet(kind, row)
+}
+
+fn names_effect(x: Facts, res: Res) -> Bool {
+  res_def(res).map(|d| kind_of(x, d) == EffectKind).or(False)
+}
+
+fn set_arg_mismatch(
+  x: Facts,
+  decl: Int,
+  index: Int,
+  kind: SetKind,
+  span: Option[Span],
+  found: String,
+) -> Facts.TyDiag {
+  param = type_param_defs(x, decl).get(index).map(|p| name_of(x, p)).or("")
+  (set, help) = if kind == Effects {
+    ("an effect set", "write an effect or an effect set type parameter")
+  } else {
+    ("an error set", "write an error or an error set type parameter")
+  }
+  with_help(
+    problem(span, "E3007", "`#{param}` of `#{name_of(x, decl)}` is #{set}, found #{found}"),
+    help,
+  )
+}
+
+## What is written where an element of a set is expected.
+error NotThatSet(found: String)
+
+## One set element: a tag of the right kind or a set type parameter.
+fn set_elem(x: Facts, kind: SetKind, res: Res, args: List[Int], span: Option[Span]) -> Row
+  fails NotThatSet
+  uses { State[Reading], State[Infer], State[Findings] } {
+  res_def(res) match {
+    # Name resolution has reported this.
+    None -> EMPTY_ROW
+    Some(d) -> {
+      name = name_of(x, d)
+      (kind_of(x, d), kind) match {
+        (ErrorKind, Errors) -> tag_row(d)
+        (EffectKind, Effects) -> with_implied_io(
+          x,
+          d,
+          Row([RTag(effect_tag(x, d, args, span, None))]),
+        )
+        (TypeParamKind, _) -> position(d) match {
+          Some(i) where is_set_param(i) -> if rd().sets {
+            Row([RBound(i)])
+          } else {
+            report(unsupported(span, "set type parameters here"))
+            EMPTY_ROW
+          }
+          _ -> fail NotThatSet("type parameter `#{name}`")
+        }
+        (EffectKind, _)     -> fail NotThatSet("effect `#{name}`")
+        (ErrorKind, _)      -> fail NotThatSet("error `#{name}`")
+        _                   -> fail NotThatSet("type `#{name}`")
+      }
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------------------------
 # The table of named types
 
-## Built from type, enum, error and handler definitions. `cons` is indexed by the named type's id.
-pub type TyTable(
-  cons: Map[Int, TyCon],
-  by_def: Map[Int, Int],
-  def_of_con: Map[Int, Int],
-  ## The Prelude's Bool enum. Not registered; it is the primitive Bool.
-  bool_def: Option[Int],
-  ## The set kinds of the type parameters of types, enums and built-in effects.
-  sets: Map[Int, List[Option[SetKind]]],
-  ## The names of errors and effects, for display.
-  tag_names: Map[Int, String],
-)
-
-pub fn new_table(program: Program) -> TyTable {
-  bool_def = prelude_def(program, "Bool")
-  sets = decl_sets(program)
-  start = TyTable(Map.empty(), Map.empty(), Map.empty(), bool_def, sets, Map.empty())
-  program.defs.fold(start, |t, def, data| {
-    kind = data.kind match {
-      TypeKind    -> Some(ConType)
-      EnumKind    -> Some(ConEnum)
-      ErrorKind   -> Some(ConError)
-      HandlerKind -> Some(ConHandler)
-      _           -> None
-    }
-    named = if data.kind == ErrorKind || data.kind == EffectKind {
-      TyTable(tag_names: t.tag_names.insert(def, data.name), ..t)
-    } else {
-      t
-    }
-    (kind, bool_def == Some(def)) match {
-      (Some(k), False) -> {
-        id = named.cons.size()
-        params = decl_params(program, def, sets.get(def).or([]))
-        TyTable(
-          cons: named.cons.insert(id, TyCon(data.name, k, params)),
-          by_def: named.by_def.insert(def, id),
-          def_of_con: named.def_of_con.insert(id, def),
-          ..named,
-        )
-      }
-      _ -> named
-    }
-  })
+## The set kind of the `i`-th type parameter of a declaration, if it is a set.
+pub fn set_kind(x: Facts, def: Int, i: Int) -> Option[SetKind] {
+  x.table.sets.get(def).and_then(|s| s.get(i)).and_then(|k| k)
 }
 
-## The set kind of the `i`-th type parameter of a type, enum or built-in effect, if it is a set.
-pub fn set_kind(table: TyTable, def: Int, i: Int) -> Option[SetKind] {
-  table.sets.get(def).and_then(|s| s.get(i)).and_then(|k| k)
-}
-
-## None for Bool and for definitions other than type, enum, error and handler.
-pub fn con_of(table: TyTable, def: Int) -> Option[Int] {
-  table.by_def.get(def)
-}
-
-pub fn con_def(table: TyTable, con: Int) -> Int {
-  table.def_of_con.get(con).or(-1)
-}
-
-## Named error type → that error's definition.
-pub fn error_tags(table: TyTable) -> Map[Int, Int] {
-  table.cons.fold(
-    Map.empty(),
-    |m, id, c| if c.kind == ConError { m.insert(id, con_def(table, id)) } else { m },
-  )
+## The kinds of the `n` type parameters of `def`.
+pub fn param_kinds(x: Facts, def: Int, n: Int) -> List[ParamKind] {
+  List.range(0, n).map(|i| param_kind(set_kind(x, def, i)))
 }
 
 ## The type a type, enum, error or handler definition names, with type arguments `TyBound(0)`,
 ## `TyBound(1)`, .... Bool is the primitive Bool.
-pub fn self_ty(table: TyTable, def: Int) -> Option[Ty] {
-  if table.bool_def == Some(def) {
+pub fn self_ty(x: Facts, def: Int) -> Option[Ty] {
+  if x.table.bool_def == Some(def) {
     Some(BOOL)
   } else {
-    con_of(table, def).map(|id| {
-      n = table.cons.get(id).map(|c| c.params.length()).or(0)
+    con_id(x, def).map(|id| {
       TyNamed(
         id,
-        List.range(0, n).map(|i| {
-          set_kind(table, def, i) match {
-            Some(k) -> TySet(k, row_of([RBound(i)]))
+        con_data(x, id).params.enumerate().map(|(i, _)| {
+          set_kind(x, def, i) match {
+            Some(k) -> TySet(k, Row([RBound(i)]))
             None    -> TyBound(i)
           }
         }),
@@ -204,840 +905,248 @@ pub fn self_ty(table: TyTable, def: Int) -> Option[Ty] {
   }
 }
 
-# ---------------------------------------------------------------------------------------------
-# Lowering state
-
-## What omitted `fails` and `uses` clauses on a function type mean (spec 9.2).
-pub enum Omitted {
-  ## Inside a declaration (fields, consts, ...): empty.
-  OmitEmpty
-  ## Inside a top-level fn's parameter types: an invisible set type parameter.
-  OmitHidden
-  ## Return types, binding annotations, lambda parameters: a fresh set variable.
-  OmitFresh
-  ## A local fn's parameter types: a fresh set variable, also added to the declared E and R when
-  ## in a positive position.
-  OmitLocal
-}
-
-## Invisible set type parameters inside parameter types, placed after the written ones.
-pub type Hidden(
-  base: Int,
-  params: List[TyParam],
-  ## The current parameter's name, to name them (`E(f)`, `R(f)`).
-  param: String,
-  ## How many error sets and effect sets were added for the current parameter.
-  in_errors: Int,
-  in_effects: Int,
-  ## In positive positions (functions the body can call); included in the declared E and R.
-  positive: Row,
-  positive_uses: Row,
-  ## Whether invisible effect sets get an `Immediate` bound (callbacks of external functions).
-  immediate: Bool,
-)
-
-pub fn new_hidden(base: Int) -> Hidden {
-  Hidden(base, [], "", 0, 0, EMPTY_ROW, EMPTY_ROW, False)
-}
-
-## The context of reading type expressions: type parameters (`params[i]` is `TyBound(i)`), their
-## kinds, what an omitted clause means, whether set type parameters may be written, and what
-## `Self` stands for.
-pub type TyLower(
-  program: Program,
-  table: TyTable,
-  params: List[Int],
-  kinds: List[ParamKind],
-  omitted: Omitted,
-  sets: Bool,
-  self_ty: Option[Ty],
-  hidden: Hidden,
-  local_fails: Row,
-  local_uses: Row,
-  ## Newest first.
-  diags: List[TyDiag],
-)
-
-pub fn new_lower(program: Program, table: TyTable, params: List[Int]) -> TyLower {
-  TyLower(
-    program,
-    table,
-    params,
-    params.map(|_| Ty.TypeParamKind),
-    OmitEmpty,
-    False,
-    None,
-    new_hidden(0),
-    EMPTY_ROW,
-    EMPTY_ROW,
-    [],
-  )
-}
-
-pub fn lw() -> TyLower uses { State[TyLower] } {
-  (use State[TyLower]).get()
-}
-
-fn upd(f: fn(TyLower) -> TyLower) -> () uses { State[TyLower] } {
-  s = use State[TyLower]
-  s.set(f(s.get()))
-}
-
-pub fn report(span: Option[Span], code: String, message: String) -> () uses { State[TyLower] } {
-  upd(|l| TyLower(diags: [TyDiag(span, code, message, False), ..l.diags], ..l))
-}
-
-## Runs `f` with the given scope: type parameters (`params[i]` is `TyBound(i)`), their kinds,
-## what an omitted clause means, whether set type parameters may be written, and `Self`.
-pub fn scoped[A](
-  params: List[Int],
-  kinds: List[ParamKind],
-  omitted: Omitted,
-  sets: Bool,
-  self_ty: Option[Ty],
-  f: fn() -> A uses { State[TyLower], State[Infer] },
-) -> A uses { State[TyLower], State[Infer] } {
-  saved = lw()
-  upd(|l| TyLower(params:, kinds:, omitted:, sets:, self_ty:, ..l))
-  out = f()
-  upd(
-    |l| TyLower(
-      params: saved.params,
-      kinds: saved.kinds,
-      omitted: saved.omitted,
-      sets: saved.sets,
-      self_ty: saved.self_ty,
-      ..l,
-    ),
-  )
-  out
-}
-
-## Reads a type as inside a declaration: omitted clauses are empty and `params` are ordinary type
-## parameters.
-pub fn lower(params: List[Int], ty: Int) -> Ty uses { State[TyLower], State[Infer] } {
-  scoped(params, params.map(|_| Ty.TypeParamKind), OmitEmpty, False, None, || lower_in(ty, True))
-}
-
-## Starts collecting the invisible set type parameters of a fn, after `base` written ones.
-pub fn begin_hidden(base: Int, immediate: Bool) -> () uses { State[TyLower] } {
-  upd(|l| TyLower(hidden: Hidden(immediate:, ..new_hidden(base)), ..l))
-}
-
-## Starts a parameter for naming invisible set type parameters.
-pub fn start_param(name: String) -> () uses { State[TyLower] } {
-  upd(|l| TyLower(hidden: Hidden(param: name, in_errors: 0, in_effects: 0, ..l.hidden), ..l))
-}
-
-## The set for an omitted `fails` clause (`uses` if `effects`).
-fn omitted_row(positive: Bool, effects: Bool) -> Row uses { State[TyLower], State[Infer] } {
-  lw().omitted match {
-    OmitEmpty -> EMPTY_ROW
-    OmitHidden -> {
-      h = lw().hidden
-      count = if effects { h.in_effects + 1 } else { h.in_errors + 1 }
-      prefix = if effects { "R" } else { "E" }
-      name = if count == 1 { "#{prefix}(#{h.param})" } else { "#{prefix}(#{h.param}, #{count})" }
-      i = h.base + h.params.length()
-      p = set_param(name)
-      param = if effects && h.immediate {
-        TyParam(bounds: p.bounds.append(["Immediate"]), ..p)
-      } else {
-        p
+## The type parameters of a handler that an item of a `with`, of a layer or the right of `by` gives
+## type arguments to. Empty for an inner handler, whose instance the outer handler opens.
+pub fn handler_params(x: Facts, def: Int) -> List[TyParam] {
+  if is_inner_handler(x, def) {
+    []
+  } else {
+    con_id(x, def) match {
+      Some(id) -> {
+        params = con_data(x, id).params
+        # The hidden capability sets of its fields come after them: each item decides them as it
+        # decides those of the parameters of init.
+        decl_caps(x, def).map(|c| params.take(c.visible)).or(params)
       }
-      row = row_of([RBound(i)])
-      next = Hidden(
-        params: h.params.append([param]),
-        in_errors: if effects { h.in_errors } else { count },
-        in_effects: if effects { count } else { h.in_effects },
-        positive: if positive && !effects { union(h.positive, row) } else { h.positive },
-        positive_uses: if positive && effects {
-          union(h.positive_uses, row)
-        } else {
-          h.positive_uses
-        },
-        ..h,
-      )
-      upd(|l| TyLower(hidden: next, ..l))
-      row
-    }
-    OmitFresh -> var_row(new_row_var())
-    OmitLocal -> {
-      row = var_row(new_row_var())
-      if positive {
-        if effects {
-          upd(|l| TyLower(local_uses: union(l.local_uses, row), ..l))
-        } else {
-          upd(|l| TyLower(local_fails: union(l.local_fails, row), ..l))
-        }
-      }
-      row
+      None -> []
     }
   }
 }
 
-fn type_ref(id: Int) -> TypeRef uses { State[TyLower] } {
-  lw().program.types.get(id).or(TypeRef(TMissing, None))
-}
-
-fn pdef(id: Int) -> DefData uses { State[TyLower] } {
-  def_of(lw().program, id)
-}
-
-fn position(id: Int) -> Option[Int] uses { State[TyLower] } {
-  lw().params.enumerate().find(|(_, p)| p == id).map(|(i, _)| i)
-}
-
-# ---------------------------------------------------------------------------------------------
-# Lowering
-
-## Converts in the current context. `positive` tells whether the position receives values as
-## seen from the body (it flips inside parameter types); it decides whether invisible set type
-## parameters join the declared E and R.
-pub fn lower_in(ty: Int, positive: Bool) -> Ty uses { State[TyLower], State[Infer] } {
-  r = type_ref(ty)
-  r.kind match {
-    TMissing         -> TyError
-    # Sets may only be written as set type arguments of named types.
-    TErrorSet(_)     -> set_as_type(r.span)
-    TEffectSet(_)    -> set_as_type(r.span)
-    TUnit            -> UNIT
-    TSelf            -> lw().self_ty.or(TyError)
-    TTuple(elems)    -> TyTuple(elems.map(|e| lower_in(e, positive)))
-    TFn(params, ret, fails, uses) -> {
-      # Invisible set type parameters are numbered from the outer function type.
-      f = fails match {
-        Some(set) -> lower_error_set(set)
-        None      -> omitted_row(positive, False)
-      }
-      u = uses match {
-        Some(set) -> lower_effect_set(set)
-        None      -> omitted_row(positive, True)
-      }
-      ret_ty = ret.map(|t| lower_in(t, positive)).or(TyError)
-      param_tys = params.map(|p| lower_in(p, !positive))
-      func(param_tys, ret_ty, f, u)
-    }
-    TPath(res, args) -> lower_path(r, res, args, positive)
-    TCap(effects) -> {
-      found = effects.fold(Some([]), |acc, e| {
-        acc.and_then(|tags| {
-          e.res match {
-            ResDef(d) if pdef(d).kind == EffectKind -> effect_tag(
-              d,
-              e.args,
-              Some(e.span),
-              None,
-            ).map(|t| tags.append([t]))
-            _ -> None
-          }
-        })
-      })
-      found.map(cap).or(TyError)
-    }
-  }
-}
-
-fn set_as_type(span: Option[Span]) -> Ty uses { State[TyLower] } {
-  report(
-    span,
-    "E0324",
-    "expected a type, found a set: sets can only be passed to set type parameters",
-  )
-  TyError
-}
-
-## The set of a `fails` clause: errors become tags, set type parameters `RBound`, and type
-## parameters also used as values the error type (`ROf`).
-pub fn lower_error_set(set: ErrorSet) -> Row uses { State[TyLower] } {
-  set.items.fold(EMPTY_ROW, |row, (res, sp)| {
-    res match {
-      ResDef(d) -> {
-        k = pdef(d).kind
-        if k == ErrorKind {
-          insert(row, RTag(Tag(d, [])))
-        } else if k == TypeParamKind {
-          position(d) match {
-            None -> row
-            Some(i) -> lw().kinds.get(i) match {
-              Some(SetParamKind) -> if lw().sets {
-                insert(row, RBound(i))
-              } else {
-                report(
-                  Some(sp),
-                  "-",
-                  "not supported yet: error set type parameters on type declarations",
-                )
-                row
-              }
-              _ -> insert(row, ROf(TyBound(i)))
-            }
-          }
-        } else {
-          row
-        }
-      }
-      _ -> row
-    }
+## Named error type → that error's definition.
+pub fn error_tags(x: Facts) -> IntMap[Int] {
+  x.table.cons.cons.fold(IntMap.empty(), |m, id, c| {
+    if c.kind == ConError { m.insert(id, Facts.con_def(x, id)) } else { m }
   })
 }
 
-## The set of a `uses` clause: effects become tags, set type parameters `RBound`.
-pub fn lower_effect_set(set: EffectSet) -> Row uses { State[TyLower], State[Infer] } {
-  set.items.fold(EMPTY_ROW, |row, item| {
-    item.res match {
-      ResDef(d) -> {
-        k = pdef(d).kind
-        if k == EffectKind {
-          effect_tag(d, item.args, Some(item.span), None).map(|t| insert(row, RTag(t))).or(row)
-        } else if k == TypeParamKind {
-          position(d) match {
-            None -> row
-            Some(i) -> lw().kinds.get(i) match {
-              Some(SetParamKind) if lw().sets -> insert(row, RBound(i))
-              Some(SetParamKind) -> {
-                report(
-                  Some(item.span),
-                  "-",
-                  "not supported yet: effect set type parameters on type declarations",
-                )
-                row
-              }
-              _ -> {
-                report(
-                  Some(item.span),
-                  "-",
-                  "not supported yet: type parameters used both as a type and in `use`",
-                )
-                row
-              }
-            }
-          }
-        } else {
-          row
-        }
-      }
-      _ -> row
+## Adds the table of named types to the facts.
+pub fn with_table(start: Facts) -> Facts {
+  bool_def = prelude_def(start, "Bool")
+  async_io = (prelude_def(start, "Async"), prelude_def(start, "Io")) match {
+    (Some(a), Some(io)) -> Some((a, io))
+    _                   -> None
+  }
+  sets = decl_sets(start)
+  names = |def: Int, name: String| external_module(start, def).and_then(
+    |m| start.program.modules.get(m),
+  ).map(|items| "#{String.join(items.name, ".")}.#{name}").or(name)
+  empty = TyTable(
+    TyCons(Table.empty(), IntMap.empty(), async_io),
+    IntMap.empty(),
+    Table.empty(),
+    bool_def,
+    sets,
+    IntMap.empty(),
+    IntMap.empty(),
+  )
+  table = start.program.defs.fold(empty, |t, def, data| {
+    kind = data.kind match {
+      TypeKind    -> Some(ConType)
+      EnumKind    -> Some(ConEnum)
+      ErrorKind   -> Some(ConError)
+      HandlerKind -> Some(ConHandler)
+      _           -> None
     }
-  })
-}
-
-## The tag of an effect with its type arguments (spec 8.1). Missing type arguments are E0423, a
-## wrong count E0304; both give a tag with error types as arguments.
-pub fn effect_tag(
-  eff: Int,
-  args: List[Int],
-  span: Option[Span],
-  owner: Option[String],
-) -> Option[Tag]
-  uses { State[TyLower], State[Infer] } {
-  program = lw().program
-  params = effect_params(program, eff)
-  name = pdef(eff).name
-  if params.is_empty() && args.is_empty() {
-    Some(Tag(eff, []))
-  } else if args.is_empty() {
-    names = String.join(params.map(|tp| def_of(program, tp.def).name), ", ")
-    report(span, "E0423", "effect `#{name}` needs its type arguments `#{name}[#{names}]`")
-    Some(Tag(eff, params.map(|_| TyError)))
-  } else if !check_arity(name, params.length(), args, span) {
-    Some(Tag(eff, params.map(|_| TyError)))
-  } else {
-    # Type arguments are read as in a declaration; set type parameters of built-in effects take
-    # sets.
-    saved = lw()
-    upd(|l| TyLower(omitted: OmitEmpty, self_ty: None, ..l))
-    lowered = args.enumerate().map(|(i, a)| {
-      set_kind(saved.table, eff, i) match {
-        Some(kind) -> lower_set_arg(eff, i, kind, a)
-        None       -> lower_in(a, True)
-      }
-    })
-    upd(|l| TyLower(omitted: saved.omitted, self_ty: saved.self_ty, ..l))
-    Some(Tag(eff, lowered))
-  }
-}
-
-## Named types (`Int`, `List[A]`, `Option[Int]`, `A`).
-fn lower_path(r: TypeRef, res: Res, args: List[Int], positive: Bool) -> Ty
-  uses { State[TyLower], State[Infer] } {
-  res match {
-    ResDef(def) -> {
-      data = pdef(def)
-      table = lw().table
-      if data.kind == EffectKind {
-        report(r.span, "E0221", "effect `#{data.name}` cannot be used as a type")
-        TyError
-      } else {
-        expected = if data.kind == BuiltinTypeKind && data.name == "List" {
-          1
-        } else if data.kind == TypeKind || data.kind == EnumKind || data.kind == ErrorKind {
-          con_of(table, def).and_then(|id| table.cons.get(id)).map(|c| c.params.length()).or(0)
-        } else {
-          0
-        }
-        if !check_arity(data.name, expected, args, r.span) {
-          TyError
-        } else if table.bool_def == Some(def) {
-          BOOL
-        } else if data.kind == TypeParamKind {
-          position(def).map(TyBound).or(TyError)
-        } else if data.kind == BuiltinTypeKind {
-          data.name match {
-            "Int"    -> INT
-            "Int64"  -> INT64
-            "Float"  -> FLOAT
-            "String" -> STRING
-            "Never"  -> TyNever
-            "List"   -> TyList(args.head().map(|a| lower_in(a, positive)).or(TyError))
-            _ -> {
-              report(r.span, "-", "not supported yet: builtin type")
-              TyError
-            }
-          }
-        } else if data.kind == TypeKind || data.kind == EnumKind || data.kind == ErrorKind {
-          con_of(table, def) match {
-            None -> TyError
-            Some(id) -> TyNamed(
-              id,
-              args.enumerate().map(|(i, a)| {
-                set_kind(table, def, i) match {
-                  Some(kind) -> lower_set_arg(def, i, kind, a)
-                  None       -> lower_in(a, positive)
-                }
-              }),
-            )
-          }
-        } else {
-          TyError
-        }
-      }
+    # `Option.Missing` is written with its module, outside the Prelude, so it is shown with it. The
+    # External of a module is shown with its module.
+    name = if start.missing == Some(def) {
+      qualified_name(start, def)
+    } else if data.kind == EffectKind {
+      names(def, data.name)
+    } else {
+      data.name
     }
-    _ -> TyError
-  }
-}
-
-## Whether the type argument count is `expected`; otherwise reports E0304.
-fn check_arity(name: String, expected: Int, args: List[Int], span: Option[Span]) -> Bool
-  uses { State[TyLower] } {
-  if args.length() != expected {
-    report(
-      span,
-      "E0304",
-      "wrong number of type arguments: `#{name}` takes #{expected}, found #{args.length()}",
-    )
-    False
-  } else {
-    True
-  }
-}
-
-fn set_arg_mismatch(decl: Int, index: Int, kind: SetKind, span: Option[Span], found: String) -> ()
-  uses { State[TyLower] } {
-  program = lw().program
-  param = type_param_defs(program, decl).get(index).map(|p| def_of(program, p).name).or("")
-  what = if kind == Effects { "an effect set" } else { "an error set" }
-  report(span, "E0323", "`#{param}` of `#{pdef(decl).name}` takes #{what}, found #{found}")
-}
-
-## Converts what is written as a set type argument of a named type into a set. Elements may be
-## tags of the right kind and set type parameters; anything else is E0323 and is skipped.
-fn lower_set_arg(decl: Int, index: Int, kind: SetKind, arg: Int) -> Ty
-  uses { State[TyLower], State[Infer] } {
-  r = type_ref(arg)
-  mismatch = |found: String| {
-    set_arg_mismatch(decl, index, kind, r.span, found)
-    TySet(kind, EMPTY_ROW)
-  }
-  items = (r.kind, kind) match {
-    (TErrorSet(set), Errors)   -> Some(set.items.map(|(res, sp)| (res, [], sp)))
-    (TEffectSet(set), Effects) -> Some(set.items.map(|e| (e.res, e.args, e.span)))
-    (TEffectSet(set), Errors) if set.items.is_empty() -> Some([])
-    _                          -> None
-  }
-  items match {
-    Some(elems) -> TySet(
-      kind,
-      elems.fold(
-        EMPTY_ROW,
-        |row, (res, a, sp)| union(row, set_elem(decl, index, kind, res, a, Some(sp))),
-      ),
-    )
-    None -> (r.kind, kind) match {
-      (TErrorSet(_), Effects)  -> mismatch("an error set")
-      (TEffectSet(_), Errors)  -> mismatch("an effect set")
-      (TMissing, _)            -> TySet(kind, EMPTY_ROW)
-      (TPath(res, a), _) if a.is_empty() || (kind == Effects && is_effect(res)) -> {
-        TySet(kind, set_elem(decl, index, kind, res, a, r.span))
-      }
-      (TPath(ResDef(d), _), _) -> mismatch("type `#{pdef(d).name}`")
-      _                        -> mismatch("a type")
+    cons = if data.kind == ErrorKind || data.kind == EffectKind {
+      TyCons(tag_names: t.cons.tag_names.insert(def, name), ..t.cons)
+    } else {
+      t.cons
     }
-  }
-}
-
-fn is_effect(res: Res) -> Bool uses { State[TyLower] } {
-  res match {
-    ResDef(d) -> pdef(d).kind == EffectKind
-    _         -> False
-  }
-}
-
-## One set element: a tag of the right kind or a set type parameter.
-fn set_elem(
-  decl: Int,
-  index: Int,
-  kind: SetKind,
-  res: Res,
-  args: List[Int],
-  span: Option[Span],
-) -> Row
-  uses { State[TyLower], State[Infer] } {
-  res match {
-    ResDef(d) -> {
-      data = pdef(d)
-      mismatch = |found: String| {
-        set_arg_mismatch(decl, index, kind, span, found)
-        EMPTY_ROW
-      }
-      (data.kind, kind) match {
-        (ErrorKind, Errors) -> tag_row(d)
-        (EffectKind, Effects) -> effect_tag(d, args, span, None).map(|t| row_of([RTag(t)])).or(
-          EMPTY_ROW,
+    kind match {
+      Some(k) where bool_def != Some(def) -> {
+        params = decl_params(start, def, sets.get(def).or([]))
+        TyTable(
+          cons: TyCons(cons: cons.cons.push(TyCon(name, k, params)), ..cons),
+          by_def: t.by_def.insert(def, cons.cons.size()),
+          defs: t.defs.push(def),
+          ..t,
         )
-        (TypeParamKind, _) -> {
-          is_set = position(d).and_then(|i| lw().kinds.get(i)) == Some(SetParamKind)
-          (position(d), is_set, lw().sets) match {
-            (Some(i), True, True) -> row_of([RBound(i)])
-            (Some(_), True, False) -> {
-              report(span, "-", "not supported yet: set type parameters here")
-              EMPTY_ROW
-            }
-            _                     -> mismatch("type parameter `#{data.name}`")
-          }
-        }
-        (EffectKind, _)     -> mismatch("effect `#{data.name}`")
-        (ErrorKind, _)      -> mismatch("error `#{data.name}`")
-        _                   -> mismatch("type `#{data.name}`")
       }
+      _ -> TyTable(cons:, ..t)
     }
-    _ -> EMPTY_ROW
-  }
+  })
+  find_decl_caps(Facts(table:, ..start))
 }
 
-# ---------------------------------------------------------------------------------------------
-# Declarations
-
-## Type parameters of a type or enum declaration. Set type parameters become set parameters, with
-## an Immediate bound on effect sets if written.
-fn decl_params(program: Program, def: Int, sets: List[Option[SetKind]]) -> List[TyParam] {
-  tps = program.items.get(def) match {
-    Some(IType(t)) -> t.type_params
-    Some(IEnum(e)) -> e.type_params
-    _              -> []
+## The type parameters of a declaration. Set type parameters become set parameters, with the bounds on
+## effect sets if written. Those of a handler have the traits of their bounds, which are checked at
+## each item.
+fn decl_params(x: Facts, def: Int, sets: List[Option[SetKind]]) -> List[TyParam] {
+  (params, of_handler) = item_of(x, def) match {
+    Some(IType(t))        -> (t.type_params, False)
+    Some(IEnum(e))        -> (e.type_params, False)
+    Some(Hir.IHandler(_)) -> (handler_type_params(x, def), True)
+    _                     -> ([], False)
   }
-  tps.enumerate().map(|(i, tp)| {
-    name = def_of(program, tp.def).name
+  params.enumerate().map(|(i, tp)| {
+    name = name_of(x, tp.def)
     sets.get(i).and_then(|k| k) match {
-      Some(kind) -> {
-        p = set_param(name)
-        if kind == Effects && !immediate_bounds(program, tp).is_empty() {
-          TyParam(bounds: p.bounds.append(["Immediate"]), ..p)
-        } else {
-          p
-        }
-      }
-      None -> ty_param(name)
+      Some(Effects) where !of_handler -> TyParam(bounds: set_bounds(x, tp), ..set_param(name))
+      Some(_)                         -> set_param(name)
+      None where of_handler           -> with_traits(x, ty_param(name), tp)
+      None                            -> ty_param(name)
     }
   })
 }
 
-## Type parameter definitions of a type, enum or effect.
-pub fn type_param_defs(program: Program, def: Int) -> List[Int] {
-  tps = program.items.get(def) match {
-    Some(IType(t))   -> t.type_params
-    Some(IEnum(e))   -> e.type_params
-    Some(IEffect(e)) -> e.type_params
-    _                -> []
-  }
-  tps.map(|tp| tp.def)
-}
-
-## Effect type parameters (spec 8.1).
-pub fn effect_params(program: Program, eff: Int) -> List[TypeParam] {
-  program.items.get(eff) match {
-    Some(IEffect(e)) -> e.type_params
-    _                -> []
-  }
-}
-
-## The names given to schemes and type declarations, from type parameter definitions.
-pub fn ty_params(program: Program, defs: List[Int]) -> List[TyParam] {
-  defs.map(|d| ty_param(def_of(program, d).name))
-}
-
-## The spans of a type parameter's bounds that refer to the built-in Immediate.
-pub fn immediate_bounds(program: Program, tp: TypeParam) -> List[Span] {
-  immediate = prelude_def(program, "Immediate")
-  tp.bounds.filter_map(|(res, sp)| {
-    res match {
-      ResDef(d) if Some(d) == immediate -> Some(sp)
-      _                                 -> None
-    }
-  })
-}
-
-pub fn is_intrinsic_effect(program: Program, eff: Int) -> Bool {
-  program.items.get(eff) match {
-    Some(IEffect(e)) -> e.is_intrinsic
-    _                -> False
-  }
-}
-
-## The set kind of each type parameter of a named type declaration, decided from where it is used
-## (spec 9.2).
-pub fn classify_sets(
-  program: Program,
-  decls: Map[Int, List[Option[SetKind]]],
-  params: List[Int],
-  types: List[Int],
-) -> List[Option[SetKind]] {
-  classify_fn_sets(program, decls, params, types, None)
-}
-
-## A type parameter written only in `fails` or `uses` clauses, or as a set type argument, is a set;
-## one written as a value type too is an ordinary type. Also counts the set type arguments of
-## built-in effects in a fn's own `uses`.
-pub fn classify_fn_sets(
-  program: Program,
-  decls: Map[Int, List[Option[SetKind]]],
-  params: List[Int],
-  types: List[Int],
-  uses: Option[EffectSet],
-) -> List[Option[SetKind]] {
-  start = Marks(params.map(|_| False), params.map(|_| None))
-  typed = types.fold(start, |m, t| mark_params(program, decls, params, t, m))
-  marks = uses.map(|u| u.items).or([]).fold(typed, |m, item| {
-    item.res match {
-      ResDef(eff) -> decls.get(eff) match {
-        Some(sets) -> item.args.enumerate().fold(m, |acc, (j, a)| {
-          sets.get(j).and_then(|k| k) match {
-            Some(kind) -> mark_set_arg(program, params, kind, a, acc)
-            None       -> acc
-          }
-        })
-        None -> m
-      }
-      _ -> m
-    }
-  })
-  marks.in_type.zip(marks.in_set).map(|(t, s)| if t { None } else { s })
-}
-
-type Marks(in_type: List[Bool], in_set: List[Option[SetKind]])
-
-fn pos_in(params: List[Int], res: Res) -> Option[Int] {
-  res match {
-    ResDef(d) -> params.enumerate().find(|(_, p)| p == d).map(|(i, _)| i)
-    _         -> None
-  }
-}
-
-fn mark_type(m: Marks, i: Int) -> Marks {
-  Marks(m.in_type.enumerate().map(|(j, t)| t || j == i), m.in_set)
-}
-
-## Keeps the first kind found.
-fn mark_set(m: Marks, i: Int, kind: SetKind) -> Marks {
-  Marks(
-    m.in_type,
-    m.in_set.enumerate().map(|(j, s)| if j == i && s.is_none() { Some(kind) } else { s }),
-  )
-}
-
-fn mark_params(
-  program: Program,
-  decls: Map[Int, List[Option[SetKind]]],
-  params: List[Int],
-  ty: Int,
-  m: Marks,
-) -> Marks {
-  program.types.get(ty).map(|r| r.kind) match {
-    Some(TPath(res, args)) -> {
-      here = pos_in(params, res).map(|i| mark_type(m, i)).or(m)
-      sets = res match {
-        ResDef(d) -> decls.get(d)
-        _         -> None
-      }
-      args.enumerate().fold(here, |acc, (j, a)| {
-        kind = sets.and_then(|s| s.get(j)).and_then(|k| k)
-        as_set = (kind, program.types.get(a).map(|r| r.kind)) match {
-          (Some(k), Some(TPath(r2, []))) -> pos_in(params, r2).map(|i| mark_set(acc, i, k))
-          _                              -> None
-        }
-        as_set match {
-          Some(marked) -> marked
-          None         -> mark_params(program, decls, params, a, acc)
-        }
-      })
-    }
-    Some(TTuple(elems)) -> elems.fold(m, |acc, e| mark_params(program, decls, params, e, acc))
-    Some(TFn(ps, ret, fails, uses)) -> {
-      a1 = ps.fold(m, |acc, p| mark_params(program, decls, params, p, acc))
-      a2 = ret.map(|r| mark_params(program, decls, params, r, a1)).or(a1)
-      a3 = fails.map(|f| f.items).or([]).fold(
-        a2,
-        |acc, (res, _)| pos_in(params, res).map(|i| mark_set(acc, i, Errors)).or(acc),
+## Adds the trait constraints written on an ordinary type parameter (`A: Ord + Show`). Immediate and
+## Pure are not traits here.
+pub fn with_traits(x: Facts, param: TyParam, tp: TypeParam) -> TyParam {
+  tp.bounds.fold(param, |p, (res, _)| {
+    res_def(res) match {
+      Some(t) where (kind_of(x, t) == TraitKind
+        && !is_prelude(x, t, IMMEDIATE)
+        && !is_prelude(x, t, PURE)
+        && !p.traits.any(|u| u == t)) -> TyParam(
+        traits: p.traits.append([t]),
+        bounds: p.bounds.append([name_of(x, t)]),
+        ..p,
       )
-      uses.map(|u| u.items).or([]).fold(
-        a3,
-        |acc, item| mark_effect(program, decls, params, item, acc),
-      )
-    }
-    Some(TErrorSet(set)) -> set.items.fold(
-      m,
-      |acc, (res, _)| pos_in(params, res).map(|i| mark_set(acc, i, Errors)).or(acc),
-    )
-    Some(TEffectSet(set)) -> set.items.fold(
-      m,
-      |acc, item| mark_effect(program, decls, params, item, acc),
-    )
-    Some(TCap(effects)) -> effects.fold(m, |acc, e| mark_effect(program, decls, params, e, acc))
-    _                   -> m
-  }
-}
-
-## Elements of an effect set: a type parameter itself is a set; an effect's type arguments are
-## ordinary types, except at the set type parameters of a built-in effect.
-fn mark_effect(
-  program: Program,
-  decls: Map[Int, List[Option[SetKind]]],
-  params: List[Int],
-  item: EffectRef,
-  m: Marks,
-) -> Marks {
-  here = pos_in(params, item.res).map(|i| mark_set(m, i, Effects)).or(m)
-  sets = item.res match {
-    ResDef(d) -> decls.get(d)
-    _         -> None
-  }
-  item.args.enumerate().fold(here, |acc, (j, a)| {
-    sets.and_then(|s| s.get(j)).and_then(|k| k) match {
-      Some(kind) -> mark_set_arg(program, params, kind, a, acc)
-      None       -> mark_params(program, decls, params, a, acc)
+      _ -> p
     }
   })
 }
 
-## Type parameters written in a set type argument of a built-in effect are sets of that kind.
-fn mark_set_arg(program: Program, params: List[Int], kind: SetKind, arg: Int, m: Marks) -> Marks {
-  program.types.get(arg).map(|r| r.kind) match {
-    Some(TPath(res, [])) -> pos_in(params, res).map(|i| mark_set(m, i, kind)).or(m)
-    Some(TErrorSet(set)) -> set.items.fold(
-      m,
-      |acc, (res, _)| pos_in(params, res).map(|i| mark_set(acc, i, kind)).or(acc),
+## The constraints on effect sets written on a type parameter.
+pub fn set_bounds(x: Facts, tp: TypeParam) -> List[String] {
+  [IMMEDIATE, PURE].filter(|name| !prelude_bounds(x, tp, name).is_empty())
+}
+
+## Whether a set type parameter is known to be Immediate: a Pure set is.
+pub fn is_immediate_param(param: TyParam) -> Bool {
+  param.bounds.any(|b| b == IMMEDIATE || b == PURE)
+}
+
+## The spans of a type parameter's bounds that refer to the Prelude's definition `name`.
+pub fn prelude_bounds(x: Facts, tp: TypeParam, name: String) -> List[Span] {
+  def = prelude_def(x, name)
+  tp.bounds.filter_map(|(res, at)| {
+    if def.is_some() && res_def(res) == def { Some(at) } else { None }
+  })
+}
+
+## Finds the hidden capability sets of every type, enum, error and handler declaration. A declaration
+## whose fields have a type with hidden sets of its own gets a set for each of them, so the
+## declarations are read in the order of their references.
+fn find_decl_caps(x: Facts) -> Facts {
+  decls = x.table.defs.fold([], |acc: List[Int], _, def| [def, ..acc]).reverse()
+  start: (IntMap[Bool], List[Int]) = (IntMap.empty(), [])
+  (_, order) = decls.fold(start, |acc, def| visit(x, def, acc))
+  ranked = order.reverse()
+  caps_order = IntMap.from_list(ranked.enumerate().map(|(i, d)| (d, i)))
+  ranked.fold(Facts(table: TyTable(caps_order:, ..x.table), ..x), find_caps_of)
+}
+
+fn find_caps_of(x: Facts, def: Int) -> Facts {
+  id = con_id(x, def).or(-1)
+  con = con_data(x, id)
+  visible = con.params.length()
+  written_bound = item_of(x, def) match {
+    Some(IType(t)) -> t.bound
+    Some(IEnum(e)) -> e.bound
+    _              -> None
+  }
+  bound = written_bound.and_then(|b| res_def(b.res)) match {
+    Some(e) where kind_of(x, e) == EffectKind -> Some(e)
+    _                                         -> None
+  }
+  first = visible + (if bound.is_some() { 1 } else { 0 })
+  ((_, fields), _) = State.run(NO_FINDINGS, || {
+    lower_fields(x, def, None, finding(Some(def), first))
+  })
+  found = fields.found.reverse()
+  if bound.is_none() && found.is_empty() {
+    x
+  } else {
+    sets = bound.map(|e| [([Tag(e, [])], "C")]).or([]).append(found)
+    params = sets.map(|(tags, name)| TyParam(caps: Some(tags), ..set_param(name)))
+    old = x.table.sets.get(def).or([])
+    kinds = List.range(0, visible).map(|i| old.get(i).and_then(|k| k)).append(
+      params.map(|_| Some(Caps)),
     )
-    Some(TEffectSet(set)) -> set.items.fold(
-      m,
-      |acc, item| pos_in(params, item.res).map(|i| mark_set(acc, i, kind)).or(acc),
+    table = TyTable(
+      cons: TyCons(
+        cons: x.table.cons.cons.set(id, TyCon(params: con.params.append(params), ..con)),
+        ..x.table.cons,
+      ),
+      sets: x.table.sets.insert(def, kinds),
+      caps: x.table.caps.insert(def, DeclCaps(visible, bound, sets.map(|(tags, _)| tags))),
+      ..x.table,
     )
-    _                    -> m
+    Facts(table:, ..x)
   }
 }
 
-## The set kinds of the type parameters of types and enums, and of built-in effects. A parameter
-## passed as a set type argument of a named type is a set too, so this repeats until nothing
-## changes.
-fn decl_sets(program: Program) -> Map[Int, List[Option[SetKind]]] {
-  decls = program.defs.fold([], |acc, def, d| {
-    if d.kind == TypeKind || d.kind == EnumKind {
-      acc.append([(def, type_param_defs(program, def), field_types(program, def))])
+## Reads the field types of `owner` with `fields` giving its hidden sets, and returns those of the
+## constructor `ctor`. The fields of the other constructors are read too, for the numbering of the
+## sets, without their diagnostics.
+pub fn lower_fields(
+  x: Facts,
+  owner: Int,
+  ctor: Option[Int],
+  fields: FieldCaps,
+) -> (List[Ty], FieldCaps)
+  uses { State[Findings] } {
+  defs = type_param_defs(x, owner)
+  kinds = con_id(x, owner).map(|id| con_data(x, id).params.map(|p| p.kind)).or([])
+  start = Reading(fields:, ..reading(defs, kinds, OmitFields, True))
+  begin: (List[Ty], Reading) = ([], start)
+  (tys, last) = decl_fields(x, owner).fold(begin, |(acc, r), (of, name, ty)| {
+    named = start_param(r, name)
+    if ctor == Some(of) {
+      (t, after) = read_decl(x, named, ty)
+      ([t, ..acc], after)
     } else {
-      acc
+      ((_, after), _) = State.run(NO_FINDINGS, || read_decl(x, named, ty))
+      (acc, after)
     }
   })
-  effects = program.defs.fold(Map.empty(), |sets, def, _| {
-    if is_intrinsic_effect(program, def) {
-      sets.insert(
-        def,
-        classify_sets(program, sets, type_param_defs(program, def), effect_op_types(program, def)),
-      )
-    } else {
-      sets
-    }
-  })
-  settle(program, decls, effects)
+  (tys.reverse(), last.fields)
 }
 
-fn settle(
-  program: Program,
-  decls: List[(Int, List[Int], List[Int])],
-  sets: Map[Int, List[Option[SetKind]]],
-) -> Map[Int, List[Option[SetKind]]] {
-  (next, changed) = decls.fold((sets, False), |(s, changed), (def, params, types)| {
-    kinds = classify_sets(program, s, params, types)
-    if s.get(def) != Some(kinds) { (s.insert(def, kinds), True) } else { (s, changed) }
-  })
-  if changed { settle(program, decls, next) } else { next }
-}
-
-## The parameter and return type expressions of an effect's operations.
-pub fn effect_op_types(program: Program, eff: Int) -> List[Int] {
-  ops = program.items.get(eff) match {
-    Some(IEffect(e)) -> e.ops
-    _                -> []
-  }
-  ops.flat_map(|op| {
-    program.items.get(op) match {
-      Some(IOp(o)) -> o.sig.params.filter_map(|p| p.ty).append(o.sig.ret.map(|r| [r]).or([]))
-      _            -> []
-    }
-  })
-}
-
-## The field type expressions of a type or enum's constructors.
-fn field_types(program: Program, def: Int) -> List[Int] {
-  of_fields = |f: Fields| f match {
-    NoFields            -> []
-    PositionalFields(t) -> t
-    NamedFields(fs)     -> fs.map(|fd| fd.ty)
-  }
-  ctor_fields = |c: Int| program.items.get(c) match {
-    Some(ICtor(ci)) -> of_fields(ci.fields)
-    _               -> []
-  }
-  program.items.get(def) match {
-    Some(IType(t)) -> t.ctor.map(ctor_fields).or([])
-    Some(IEnum(e)) -> e.variants.flat_map(ctor_fields)
-    _              -> []
+## Visits the declarations that the fields of `def` refer to before `def`, then adds it to the order
+## (newest first).
+fn visit(x: Facts, def: Int, state: (IntMap[Bool], List[Int])) -> (IntMap[Bool], List[Int]) {
+  (seen, order) = state
+  if seen.contains(def) {
+    state
+  } else {
+    refs = decl_fields(x, def).flat_map(|(_, _, ty)| type_refs(x, ty)).filter(
+      |r| [TypeKind, EnumKind, ErrorKind].any(|k| k == kind_of(x, r)),
+    )
+    (after, earlier) = refs.fold((seen.insert(def, True), order), |acc, r| visit(x, r, acc))
+    (after, [def, ..earlier])
   }
 }
 
-## Whether the type expression contains a function type with `fails` omitted (`uses` with
-## `effects`). Then the return type's E (R) is inferred from the body (spec 9.2).
-pub fn has_omitted(program: Program, ty: Int, effects: Bool) -> Bool {
-  program.types.get(ty).map(|r| r.kind) match {
-    Some(TPath(_, args)) -> args.any(|a| has_omitted(program, a, effects))
-    Some(TTuple(elems))  -> elems.any(|e| has_omitted(program, e, effects))
-    Some(TCap(es))       -> es.flat_map(|e| e.args).any(|a| has_omitted(program, a, effects))
-    Some(TFn(ps, ret, fails, uses)) -> {
-      omitted = if effects { uses.is_none() } else { fails.is_none() }
-      (
-        omitted
-          || ps.any(|p| has_omitted(program, p, effects))
-          || ret.map(|r| has_omitted(program, r, effects)) == Some(True)
-      )
-    }
-    _                    -> False
+## The declarations named in a type expression.
+fn type_refs(x: Facts, ty: Int) -> List[Int] {
+  again = |t: Int| type_refs(x, t)
+  type_ref(x, ty).kind match {
+    TPath(ResDef(d), args) -> [d, ..args.flat_map(again)]
+    TPath(_, args)         -> args.flat_map(again)
+    TTuple(elems)          -> elems.flat_map(again)
+    TFn(params, ret, _, _) -> params.append(ret.map(|r| [r]).or([])).flat_map(again)
+    _                      -> []
   }
-}
-
-## Forgets the sets collected for the omitted clauses of a local fn's parameter types.
-pub fn reset_local_sets() -> () uses { State[TyLower] } {
-  upd(|l| TyLower(local_fails: EMPTY_ROW, local_uses: EMPTY_ROW, ..l))
-}
-
-pub fn report_warning(span: Option[Span], code: String, message: String) -> ()
-  uses { State[TyLower] } {
-  upd(|l| TyLower(diags: [TyDiag(span, code, message, True), ..l.diags], ..l))
 }

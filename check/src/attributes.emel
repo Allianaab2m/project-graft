@@ -1,0 +1,302 @@
+## What the driver checks beside type checking, in the syntax of the modules: `@test` (E2203, E2204), `@key`
+## and `@tag` (E3309, E3310), `@external` in a dependency (E2303), and impls without all their functions
+## (E3301). Follows `check/` of the reference driver.
+import IntMap
+import IntMap.{IntMap}
+import Std.Map
+import Std.Map.{Map}
+import Std.State.{State}
+import Syntax.Cst.{Node, child_kind, child_token, children, descendants, holds, parent, token_text}
+import Syntax.Rewrite.{is_named}
+import Syntax.Token.{Kind}
+import Syntax.Tree.{NodeKind}
+import Facts.{
+  Facts,
+  Findings,
+  def_of,
+  item_of,
+  name_of,
+  problem,
+  report,
+  res_def,
+  with_help,
+  with_note,
+}
+import Groups.{body_refs}
+import Hir.{FnKind, IImpl, ITrait, ITraitFn, Span}
+import Modules
+import Modules.{ModuleMap}
+import Strings.{annotations, string_attr, string_value}
+import Table
+
+fn at(module: Int, n: Node) -> Option[Span] {
+  Some(Span(module, n.start, n.end))
+}
+
+fn name_text(n: Node) -> Option[(String, Int, Int)] {
+  child_token(n, Kind.LowerName).map(|t| (token_text(n, t), t.start, t.end))
+}
+
+## Checks the attributes of every module that is not a core one, and returns the places of the names of the
+## test functions: module, start.
+pub fn check(map: ModuleMap, roots: IntMap[Node]) -> List[(Int, Int)] uses { State[Findings] } {
+  roots.to_list().flat_map(|(module, root)| {
+    if Modules.is_core(map, module) || !holds(root, NodeKind.Annotation) {
+      []
+    } else {
+      nodes = descendants(root)
+      found = nodes.filter(|n| n.kind == NodeKind.Annotation)
+      found.each(|a| check_key_or_tag(module, a))
+      nodes.each(|n| check_repeated(module, n))
+      check_dependency(map, module, found)
+      # The tests of dependencies are theirs to run.
+      if Modules.is_dependency(map, module) {
+        []
+      } else {
+        found.filter(|a| is_named(a, "test")).filter_map(|a| test_of(module, a))
+      }
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# @test
+
+## The place of the name of the function that this `@test` makes a test.
+fn test_of(module: Int, a: Node) -> Option[(Int, Int)] uses { State[Findings] } {
+  invalid = |span: Option[Span], message: String| report(problem(span, "E2203", message))
+  owner = parent(a)
+  is_top = owner.and_then(parent).map(|p| parent(p).is_none()).or(False)
+  if child_kind(a, NodeKind.AnnotArgList).is_some() {
+    # Even empty parentheses form an argument list.
+    invalid(at(module, a), "`@test` takes no arguments")
+    None
+  } else {
+    owner match {
+      # E1212 reports it.
+      Some(o) where o.kind == NodeKind.LocalFn -> None
+      Some(o) where o.kind == NodeKind.FnDecl && is_top -> {
+        is_first = annotations(o).find(|b| is_named(b, "test")).map(|b| b.index == a.index).or(True)
+        params = child_kind(o, NodeKind.ParamList)
+        name_text(o) match {
+          Some((name, start, end)) where is_first -> params match {
+            Some(list) where child_kind(list, NodeKind.Param).is_some() -> {
+              invalid(at(module, list), "test function `#{name}` cannot take parameters")
+              None
+            }
+            _ -> if child_kind(o, NodeKind.BlockExpr).is_none() {
+              invalid(Some(Span(module, start, end)), "test function `#{name}` needs a body")
+              None
+            } else {
+              Some((module, start))
+            }
+          }
+          _ -> None
+        }
+      }
+      _ -> {
+        report(
+          with_note(
+            problem(at(module, a), "E2203", "`@test` can only be used on top-level functions"),
+            "a test is a function without parameters (13.1)",
+          ),
+        )
+        None
+      }
+    }
+  }
+}
+
+## The definitions of the test functions named at `places`, in module order and then declaration order, and
+## E2204 for each use of one outside test functions: they are removed from normal builds.
+pub fn tests_of(x: Facts, places: List[(Int, Int)]) -> List[Int] uses { State[Findings] } {
+  if places.is_empty() {
+    []
+  } else {
+    wanted: Map[(Int, Int), Bool] = places.fold(Map.empty(), |m, p| m.insert(p, True))
+    none: List[Int] = []
+    tests = x.program.defs.fold(none, |out, def, data| {
+      data.span match {
+        Some(s) where data.kind == FnKind && wanted.contains((s.module, s.start)) -> [def, ..out]
+        _                                                                         -> out
+      }
+    }).reverse()
+    is_test = tests.fold(IntMap.empty(), |m, d| m.insert(d, True))
+    x.program.defs.each(|def, _| {
+      if !is_test.contains(def) {
+        body_refs(x, def).filter(|(target, _)| is_test.contains(target)).each(|(target, span)| {
+          report(
+            with_note(
+              problem(
+                Some(span),
+                "E2204",
+                "test function `#{name_of(x, target)}` can only be used from test functions",
+              ),
+              "test functions are removed from normal builds (13.1)",
+            ),
+          )
+        })
+      }
+    })
+    tests
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# @key and @tag
+
+fn has_fields(kind: NodeKind) -> Bool {
+  kind == NodeKind.TypeDecl || kind == NodeKind.ErrorDecl || kind == NodeKind.Variant
+}
+
+fn check_key_or_tag(module: Int, a: Node) -> () uses { State[Findings] } {
+  is_key = is_named(a, "key")
+  if is_key || is_named(a, "tag") {
+    name = if is_key { "key" } else { "tag" }
+    owner = parent(a)
+    is_placed = owner match {
+      Some(o) -> if is_key {
+        list = parent(o)
+        in_list = list.map(|l| l.kind == NodeKind.FieldList).or(False)
+        of_fields = list.and_then(parent).map(|d| has_fields(d.kind)).or(False)
+        o.kind == NodeKind.Field && in_list && of_fields
+      } else {
+        o.kind == NodeKind.Variant
+      }
+      None -> False
+    }
+    repeats = owner.map(|o| annotations(o).any(|b| b.start < a.start && is_named(b, name))).or(
+      False,
+    )
+    value = owner.and_then(|_| string_value(a))
+    message = if !is_placed {
+      target = if is_key { "a field" } else { "a variant" }
+      "`@#{name}` can only be placed on #{target}"
+    } else if repeats {
+      "`@#{name}` can only be placed once"
+    } else if value.is_none() {
+      "`@#{name}` takes one string literal"
+    } else {
+      ""
+    }
+    if message != "" { report(problem(at(module, a), "E3310", message)) }
+  }
+}
+
+fn check_repeated(module: Int, n: Node) -> () uses { State[Findings] } {
+  if n.kind == NodeKind.FieldList && parent(n).map(|p| has_fields(p.kind)).or(False) {
+    repeated(module, children(n).filter(|f| f.kind == NodeKind.Field), "key")
+  } else if n.kind == NodeKind.VariantList {
+    repeated(module, children(n).filter(|v| v.kind == NodeKind.Variant), "tag")
+  }
+}
+
+## E3309 for each element whose key or tag an earlier one has.
+fn repeated(module: Int, elements: List[Node], what: String) -> () uses { State[Findings] } {
+  begin: Map[String, String] = Map.empty()
+  _ = elements.fold(begin, |seen, e| {
+    kind = if what == "tag" { Kind.TypeName } else { Kind.LowerName }
+    child_token(e, kind).map(|t| token_text(e, t)) match {
+      Some(name) -> {
+        key = string_attr(e, what).or(name)
+        seen.get(key) match {
+          # The same name twice is E2103 of name resolution.
+          Some(first) -> {
+            if first != name {
+              report(
+                problem(
+                  at(module, e),
+                  "E3309",
+                  "#{what} `#{key}` is used by both `#{first}` and `#{name}`",
+                ),
+              )
+            }
+            seen
+          }
+          None -> seen.insert(key, name)
+        }
+      }
+      None -> seen
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Dependencies
+
+## E2303 for `@external` and `@export` in a dependency that the project does not allow them in, once per module.
+fn check_dependency(map: ModuleMap, module: Int, found: List[Node]) -> ()
+  uses { State[Findings] } {
+  Modules.package_with(map, module) match {
+    Some(package) where !package.external_allowed -> {
+      used = found.filter_map(|a| {
+        ["external", "export"].find(|n| is_named(a, n)).map(|n| (a, n))
+      })
+      used.head() match {
+        Some((a, name)) -> report(
+          with_help(
+            problem(
+              at(module, a),
+              "E2303",
+              "`#{package.name}` uses `@#{name}`, but it is not allowed",
+            ),
+            "add it to `[external] allow` in Pome.toml, or run `emela pome add --allow-external #{package.name}`",
+          ),
+        )
+        None -> ()
+      }
+    }
+    _ -> ()
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Incomplete impls
+
+## E3301 for an impl without a function that its trait declares without a body, at `impl T: Trait`.
+pub fn check_impls(x: Facts, roots: IntMap[Node]) -> () uses { State[Findings] } {
+  x.program.items.each(|def, item| {
+    item match {
+      IImpl(i) -> {
+        fns = res_def(i.trait_ref).and_then(|d| item_of(x, d)) match {
+          Some(ITrait(t)) -> t.fns
+          _               -> []
+        }
+        missing = fns.filter(|f| {
+          has_body = item_of(x, f) match {
+            Some(ITraitFn(d)) -> d.body.is_some()
+            _                 -> True
+          }
+          !has_body && !i.fns.any(|own| res_def(own.trait_fn) == Some(f))
+        })
+        def_of(x, def).span match {
+          Some(span) where !missing.is_empty() -> {
+            header = roots.get(span.module).and_then(|r| header_of(r, span))
+            names = String.join(missing.map(|f| "`#{name_of(x, f)}`"), ", ")
+            header match {
+              Some(place) -> report(
+                problem(Some(place), "E3301", "incomplete impl: missing methods #{names}"),
+              )
+              None -> ()
+            }
+          }
+          _ -> ()
+        }
+      }
+      _ -> ()
+    }
+  })
+}
+
+fn header_of(root: Node, impl_span: Span) -> Option[Span] {
+  node = children(root).find(
+    |n| n.kind == NodeKind.ImplDecl && n.start == impl_span.start && n.end == impl_span.end,
+  )
+  node.and_then(|n| {
+    types = children(n).filter(|c| c.kind == NodeKind.ImplType || c.kind == NodeKind.Path)
+    (child_token(n, Kind.ImplKw), types.last()) match {
+      (Some(keyword), Some(last)) -> Some(Span(impl_span.module, keyword.start, last.end))
+      _                           -> None
+    }
+  })
+}

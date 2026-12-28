@@ -1,0 +1,119 @@
+## The files that `@external(js, "./file.mjs", ...)` names, in the output (`[target.js]`): copied under the
+## output directory and imported by relative paths, so that the output works wherever it is moved.
+##
+## - `<out>/emela_project/<path under the source root>`: the project's files.
+## - `<out>/emela_tests/<path under the test root>`: the files of the test root.
+## - `<out>/emela_pomes/<source path>@<version>/<path under src>`: a dependency's files.
+import Std.FileSystem.{
+  FileAccessDenied,
+  FileNotFound,
+  FileSystem,
+  FileSystemFailure,
+  InvalidText,
+  IsADirectory,
+  NotADirectory,
+}
+import Std.Path
+import Check.Modules.{HostRoot}
+import Core.Ir.{Function, Host, HostImport, HostModule, ModFile, ModNamed, Module}
+import Core.Lower.{normalize}
+import Js.Emit.{url_path}
+
+## A file or a directory to copy to `target`, relative to the output directory.
+pub enum Copy {
+  File(source: String, target: String)
+  ## With everything under it but the sources and the hidden files.
+  Tree(source: String, target: String)
+} derive Eq
+
+pub type Placed(module: Module, copies: List[Copy])
+
+## `module` with the host files imported from where they are in the output, and what to copy there.
+## `here` is the current directory: a file outside the source roots is imported from where it is.
+pub fn place(module: Module, roots: List[HostRoot], here: String) -> Placed {
+  start: (List[Function], List[Copy]) = ([], [])
+  (functions, copies) = module.functions.fold(start, |(done, out), f| {
+    f.body match {
+      Host(Some(HostImport(ModFile(path), name)), params, ret) -> {
+        file = absolute(path, here)
+        (from, more) = placed(file, roots, here).or((ModFile(file), []))
+        body = Host(Some(HostImport(from, name)), params, ret)
+        ([Function(body:, ..f), ..done], more.filter(|c| !out.any(|o| o == c)).append(out))
+      }
+      _ -> ([f, ..done], out)
+    }
+  })
+  Placed(Module(functions: functions.reverse(), ..module), copies.reverse())
+}
+
+fn absolute(path: String, here: String) -> String {
+  normalize(Path.join(here, path))
+}
+
+fn placed(file: String, roots: List[HostRoot], here: String) -> Option[(HostModule, List[Copy])] {
+  # The deepest root with the file: `[replace]` can name a directory inside another root.
+  found = roots.fold(None, |best: Option[(String, HostRoot)], root| {
+    source = absolute(root.source, here)
+    is_deeper = best.map(|(b, _)| source.byte_size() > b.byte_size()).or(True)
+    if file.starts_with("#{source}/") && is_deeper { Some((source, root)) } else { best }
+  })
+  found.map(|(source, root)| {
+    relative = String.join(file.split("/").drop(source.split("/").length()), "/")
+    copy = if root.is_whole {
+      Tree(source, root.out)
+    } else {
+      File(file, "#{root.out}/#{relative}")
+    }
+    (ModNamed("./#{url_path("#{root.out}/#{relative}")}"), [copy])
+  })
+}
+
+## A host file that cannot be read, or is not text.
+pub error Unreadable(path: String)
+
+## Writes a copy under `out`. The files are text: `FileSystem` does not read others.
+pub fn copy(what: Copy, out: String) -> ()
+  fails Unreadable | FileNotFound | FileAccessDenied | IsADirectory | NotADirectory | InvalidText | FileSystemFailure
+  uses { FileSystem } {
+  what match {
+    File(source, target) -> copy_file(source, "#{out}/#{target}")
+    Tree(source, target) -> copy_tree(source, "#{out}/#{target}")
+  }
+}
+
+fn copy_file(source: String, target: String) -> ()
+  fails Unreadable | FileNotFound | FileAccessDenied | IsADirectory | NotADirectory | InvalidText | FileSystemFailure
+  uses { FileSystem } {
+  fs <- FileSystem
+  text = fs.read_text(source) escape { _ -> fail Unreadable(source) }
+  make_directory(Path.parent(target).or("."))
+  fs.write_text(target, text)
+}
+
+fn copy_tree(source: String, target: String) -> ()
+  fails Unreadable | FileNotFound | FileAccessDenied | IsADirectory | NotADirectory | InvalidText | FileSystemFailure
+  uses { FileSystem } {
+  fs <- FileSystem
+  fs.list_directory(source).filter(|n| !n.starts_with(".")).each(|name| {
+    path = Path.join(source, name)
+    if fs.is_directory(path) {
+      copy_tree(path, "#{target}/#{name}")
+    } else if Path.extension(name) != Some("emel") {
+      copy_file(path, "#{target}/#{name}")
+    }
+  })
+}
+
+## Makes the directory and the ones above it.
+fn make_directory(path: String) -> ()
+  fails FileNotFound | FileAccessDenied | IsADirectory | NotADirectory | InvalidText | FileSystemFailure
+  uses { FileSystem } {
+  fs <- FileSystem
+  if !fs.is_directory(path) {
+    Path.parent(path) match {
+      Some(above) -> make_directory(above)
+      None        -> ()
+    }
+    fs.create_directory(path)
+  }
+}

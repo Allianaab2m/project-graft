@@ -1,0 +1,79 @@
+import Core.Ir.{NoWait, VBool, Waits}
+import Core.Mono.{MBOOL, MINT, MSTRING, MUNIT}
+import Low.{
+  ALit,
+  AVar,
+  Again,
+  Code,
+  Drop,
+  Function,
+  If,
+  Let,
+  Module,
+  Repeat,
+  Return,
+  STRAIGHT,
+  Seq,
+  Stmt,
+  VRuntime,
+  Var,
+  Yield,
+}
+import Low
+import Resume
+
+const A = Var("a", MSTRING)
+const N = Var("n", MINT)
+const L = Var("l", MINT)
+const M = Var("m", MINT)
+
+const STOP = Let(None, VRuntime("$stop", [], Waits), STRAIGHT)
+
+fn look(x: Var) -> Stmt {
+  Let(None, VRuntime("$look", [AVar(x)], NoWait), STRAIGHT)
+}
+
+## What each wait of the body keeps, in the order of the code.
+fn kept(body: Seq) -> List[List[String]] {
+  f = Function("f", "f", [A, N], MUNIT, Code(body), True, True)
+  m = Module([f], Low.Counted, [], [], [], None, [], False)
+  Resume.resumable(m).functions.flat_map(|f| {
+    f.body match {
+      Code(s) -> saved(s)
+      _       -> []
+    }
+  })
+}
+
+fn saved(s: Seq) -> List[List[String]] {
+  s.stmts.flat_map(|x| {
+    own = x match {
+      Let(lands:, ..) -> lands.saved.map(|vs| [vs.map(|v| v.name).sort()]).or([])
+      _               -> []
+    }
+    own.append(Low.inner(x).flat_map(saved))
+  })
+}
+
+@test
+fn a_wait_keeps_what_is_used_after_it() {
+  end = Return(None)
+  assert kept(Seq([look(N), STOP], end)) == [[]]
+  assert kept(Seq([STOP, look(N)], end)) == [["n"]]
+  # A reference that is only given up is kept too.
+  assert kept(Seq([look(N), STOP, Drop(A)], end)) == [["a"]]
+}
+
+@test
+fn a_wait_does_not_keep_its_own_value() {
+  wait = Let(Some(M), VRuntime("$stop", [], Waits), STRAIGHT)
+  assert kept(Seq([wait, look(M), look(N)], Return(None))) == [["n"]]
+}
+
+@test
+fn a_wait_in_a_loop_keeps_what_the_next_turn_uses() {
+  go = If(None, ALit(VBool(True), MBOOL), Seq([], Again("loop", [AVar(L)])), Seq([], Yield(None)))
+  # `n` is used before the wait, but by the next turn after it.
+  turns = Repeat(None, "loop", [L], [AVar(N)], Seq([look(N), STOP, go], Yield(None)))
+  assert kept(Seq([turns], Return(None))) == [["l", "n"]]
+}

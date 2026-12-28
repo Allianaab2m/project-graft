@@ -1,0 +1,559 @@
+## Programs for Float as text and back, to Int, and the remainder, and for grapheme clusters. Each prints the cases
+## that are wrong, then how many those are, and `$live`. The expected values are what the reference implementation gives.
+import GraphemeCases.{CASES}
+import WasmRuntime.Component.{Program}
+import WasmRuntime.Defect.{MESSAGE}
+import WasmRuntime.Entry
+import WasmRuntime.Entry.{Address, Entry, Word}
+import WasmRuntime.Layout
+import WasmRuntime.Layout.{BYTES, LENGTH}
+
+pub fn programs() -> List[(String, Program)] {
+  [
+    ("float_to_string", float_to_string()),
+    ("float_parse", float_parse()),
+    ("float_to_int", float_to_int()),
+    ("float_defects", float_defects()),
+    ("fmod", fmod()),
+    ("float_random", float_random()),
+    ("graphemes", graphemes()),
+    ("long_text", long_text()),
+  ]
+}
+
+## Floats in WAT and their text.
+const TEXTS = [
+  ("nan", "NaN"),
+  ("inf", "Infinity"),
+  ("-inf", "-Infinity"),
+  ("0.0", "0.0"),
+  ("-0.0", "0.0"),
+  ("1.0", "1.0"),
+  ("-1.0", "-1.0"),
+  ("0.1", "0.1"),
+  ("-0.5", "-0.5"),
+  ("0.3", "0.3"),
+  ("100.0", "100.0"),
+  ("123.456", "123.456"),
+  ("1e20", "100000000000000000000.0"),
+  ("1e21", "1e+21"),
+  ("-1e21", "-1e+21"),
+  ("123456789012345680000.0", "123456789012345680000.0"),
+  ("1.5e300", "1.5e+300"),
+  ("0.000001", "0.000001"),
+  ("1e-7", "1e-7"),
+  ("-0.0000012345678901234567", "-0.0000012345678901234567"),
+  ("1.2345e-7", "1.2345e-7"),
+  ("5e-324", "5e-324"),
+  ("-5e-324", "-5e-324"),
+  ("1e-323", "1e-323"),
+  ("1.5e-323", "1.5e-323"),
+  ("2.2250738585072014e-308", "2.2250738585072014e-308"),
+  ("2.225073858507201e-308", "2.225073858507201e-308"),
+  ("1.7976931348623157e308", "1.7976931348623157e+308"),
+  ("-1.7976931348623157e308", "-1.7976931348623157e+308"),
+  ("1.7976931348623155e308", "1.7976931348623155e+308"),
+  ("9007199254740991.0", "9007199254740991.0"),
+  ("9007199254740992.0", "9007199254740992.0"),
+  ("9007199254740994.0", "9007199254740994.0"),
+  ("1125899906842624.25", "1125899906842624.2"),
+  ("1125899906842624.75", "1125899906842624.8"),
+  ("4503599627370496.5", "4503599627370496.0"),
+  ("9.5367431640625e-7", "9.5367431640625e-7"),
+  ("5.0e-324", "5e-324"),
+  ("9.5e-322", "9.5e-322"),
+  ("2e-308", "2e-308"),
+  ("4.35", "4.35"),
+  ("0.30000000000000004", "0.30000000000000004"),
+  ("1e23", "1e+23"),
+  ("9.999999999999999e22", "1e+23"),
+  ("1.0e22", "1e+22"),
+  ("2147483648.0", "2147483648.0"),
+  ("4294967296.5", "4294967296.5"),
+  ("1.1754943508222875e-38", "1.1754943508222875e-38"),
+  ("3.402823669209385e38", "3.402823669209385e+38"),
+  ("9.671406556917033e24", "9.671406556917033e+24"),
+  ("-1.2345678901234567e-300", "-1.2345678901234568e-300"),
+  ("6.02214076e23", "6.02214076e+23"),
+  ("4.450147717014403e-308", "4.450147717014403e-308"),
+  ("1.7800590868057611e-307", "1.7800590868057611e-307"),
+  ("7.120236347223045e-307", "7.120236347223045e-307"),
+  ("5.684341886080802e-14", "5.684341886080802e-14"),
+  ("5.960464477539063e-08", "5.960464477539063e-8"),
+  ("6.189700196426902e+26", "6.189700196426902e+26"),
+  ("1.8707220957835557e+50", "1.8707220957835557e+50"),
+  ("3.827252586451049e+199", "3.827252586451049e+199"),
+  ("8.98846567431158e+307", "8.98846567431158e+307"),
+]
+
+## Texts and the Float they are, if any. The numbers around the middle of two are followed by one a little
+## above or below.
+const NUMBERS = [
+  ("0", "0.0"),
+  ("-0", "-0.0"),
+  ("+0.0", "0.0"),
+  ("-0.0", "-0.0"),
+  ("00012.500", "12.5"),
+  ("1", "1.0"),
+  ("1.", "none"),
+  (".", "none"),
+  (".5", "none"),
+  ("-", "none"),
+  ("+", "none"),
+  ("", "none"),
+  ("e5", "none"),
+  ("1e", "none"),
+  ("1e+", "none"),
+  ("1e5", "100000.0"),
+  ("1E5", "100000.0"),
+  ("1e+05", "100000.0"),
+  ("-1.5e-3", "-0.0015"),
+  (" 1", "none"),
+  ("1 ", "none"),
+  ("1.5.2", "none"),
+  ("1_0", "none"),
+  ("0x10", "none"),
+  ("inf", "none"),
+  ("Infinity", "Infinity"),
+  ("+Infinity", "Infinity"),
+  ("-Infinity", "-Infinity"),
+  ("infinity", "none"),
+  ("NaN", "NaN"),
+  ("+NaN", "none"),
+  ("-NaN", "none"),
+  ("nan", "none"),
+  ("NaN ", "none"),
+  ("--1", "none"),
+  ("1e5.0", "none"),
+  ("١", "none"),
+  ("1e308", "1e+308"),
+  ("1.7976931348623157e308", "1.7976931348623157e+308"),
+  ("1.7976931348623158e308", "1.7976931348623157e+308"),
+  ("1.7976931348623159e308", "Infinity"),
+  ("1e309", "Infinity"),
+  ("-1e400", "-Infinity"),
+  ("1e99999999999999999999", "Infinity"),
+  ("-1e-99999999999999999999", "-0.0"),
+  ("0e99999999999999999999", "0.0"),
+  ("5e-324", "5e-324"),
+  ("2.4703282292062327e-324", "0.0"),
+  ("2.4703282292062328e-324", "5e-324"),
+  ("2.5e-324", "5e-324"),
+  ("7.4e-324", "5e-324"),
+  ("7.5e-324", "1e-323"),
+  ("1e-323", "1e-323"),
+  ("1e-400", "0.0"),
+  ("2.2250738585072011e-308", "2.225073858507201e-308"),
+  ("2.2250738585072012e-308", "2.2250738585072014e-308"),
+  ("2.2250738585072014e-308", "2.2250738585072014e-308"),
+  ("9007199254740993", "9007199254740992.0"),
+  ("9007199254740993.0", "9007199254740992.0"),
+  ("9007199254740993.00000000000000000000000000001", "9007199254740994.0"),
+  ("9007199254740992.99999999999999999999999999999", "9007199254740992.0"),
+  ("9007199254740995", "9007199254740996.0"),
+  ("9007199254740994.9999", "9007199254740994.0"),
+  ("1.00000000000000011102230246251565404", "1.0"),
+  ("1.00000000000000011102230246251565403", "1.0"),
+  ("1.000000000000000111022302462515654042363166809082031250", "1.0"),
+  ("1.000000000000000111022302462515654042363166809082031251", "1.0000000000000002"),
+  ("1.00000000000000033306690738754696212708950042724609375", "1.0000000000000004"),
+  ("1e23", "1e+23"),
+  ("8.5e22", "8.5e+22"),
+  ("6.02e23", "6.02e+23"),
+  ("123456789012345678901234567890", "1.2345678901234568e+29"),
+  ("0.000000000000000000000000000000000000000000000001", "1e-48"),
+  ("3.14159265358979323846264338327950288", "3.141592653589793"),
+]
+
+## Texts with more digits than decide the number, or than fit in a line.
+fn long_numbers() -> List[(String, String)] {
+  [
+    # The middle of the largest Float and the next power of 2.
+    ("#{MIDDLE_MAX}2", "Infinity"),
+    ("#{MIDDLE_MAX}1.#{times("9", 900)}", "1.7976931348623157e+308"),
+    ("9007199254740993.#{times("0", 900)}1", "9007199254740994.0"),
+    ("9007199254740993.#{times("0", 900)}0", "9007199254740992.0"),
+    ("#{times("0", 100000)}12.5#{times("0", 100000)}", "12.5"),
+    ("0.#{times("0", 100000)}25e100001", "2.5"),
+    ("25#{times("0", 100000)}e-100001", "2.5"),
+    ("#{times("1", 1000)}e-1000", "0.1111111111111111"),
+    ("#{times("9", 5000)}e-4691", "Infinity"),
+    ("#{times("7", 5000)}e-5323", "1e-323"),
+  ]
+}
+
+const MIDDLE_MAX = String.concat(
+  [
+    "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017",
+    "977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273",
+    "854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704",
+    "34271155969950809304288017790417449779",
+  ],
+)
+
+## Pairs of Floats in WAT and their remainder.
+const REMAINDERS = [
+  ("5.5", "2", "1.5"),
+  ("-5.5", "2", "-1.5"),
+  ("5.5", "-2", "1.5"),
+  ("0.3", "0.1", "0.09999999999999998"),
+  ("-1", "1", "-0.0"),
+  ("1", "0", "NaN"),
+  ("0", "0", "NaN"),
+  ("inf", "1", "NaN"),
+  ("1", "inf", "1.0"),
+  ("-3.5", "-inf", "-3.5"),
+  ("nan", "1", "NaN"),
+  ("1", "nan", "NaN"),
+  ("1e308", "3", "2.0"),
+  ("1.7976931348623157e308", "5e-324", "0.0"),
+  ("1.7976931348623157e308", "1.5e-323", "1e-323"),
+  ("1.7976931348623157e308", "2.2250738585072014e-308", "0.0"),
+  ("1e-310", "3e-320", "4.125e-321"),
+  ("5e-324", "5e-324", "0.0"),
+  ("1e-320", "2.2250738585072014e-308", "1e-320"),
+  ("9007199254740991", "2", "1.0"),
+  ("1e22", "7", "4.0"),
+  ("-1e300", "1.1", "-1.0766272561428014"),
+  ("3e-308", "2.3e-308", "7.000000000000003e-309"),
+  ("4.5e-308", "2.2250738585072014e-308", "4.98522829855973e-310"),
+]
+
+## Floats in WAT with their floor, ceiling, nearest and truncated Int.
+const INTS = [
+  ("0.0", "0", "0", "0", "0"),
+  ("-0.0", "0", "0", "0", "0"),
+  ("0.5", "0", "1", "1", "0"),
+  ("-0.5", "-1", "0", "-1", "0"),
+  ("1.5", "1", "2", "2", "1"),
+  ("2.5", "2", "3", "3", "2"),
+  ("-2.5", "-3", "-2", "-3", "-2"),
+  ("0.49999999999999994", "0", "1", "0", "0"),
+  ("-0.49999999999999994", "-1", "0", "0", "0"),
+  ("1.2", "1", "2", "1", "1"),
+  ("-1.2", "-2", "-1", "-1", "-1"),
+  ("1.7", "1", "2", "2", "1"),
+  ("-1.7", "-2", "-1", "-2", "-1"),
+  ("2147483646.5", "2147483646", "2147483647", "2147483647", "2147483646"),
+  ("-2147483647.5", "-2147483648", "-2147483647", "-2147483648", "-2147483647"),
+  ("2147483647.0", "2147483647", "2147483647", "2147483647", "2147483647"),
+  ("-2147483648.0", "-2147483648", "-2147483648", "-2147483648", "-2147483648"),
+  ("5e-324", "0", "1", "0", "0"),
+  ("-5e-324", "-1", "0", "0", "0"),
+]
+
+fn times(text: String, count: Int) -> String {
+  String.concat(List.range(0, count).map(|_| text))
+}
+
+fn float_to_string() -> Program {
+  cases = TEXTS.map(|(x, text)| ("(call $float_to_string (f64.const #{x}))", text))
+  checking(
+    expectations(cases),
+    "",
+    texts("expected", cases.map(|(_, text)| text)),
+    ["float_to_string"],
+  )
+}
+
+fn float_parse() -> Program {
+  numbers = List.append(NUMBERS, long_numbers())
+  cases = numbers.enumerate().map(
+    |(i, (_, text))| ("(call $t.parsed (global.get $t.number#{i}))", text),
+  )
+  checking(
+    expectations(cases),
+    """
+    (func $t.parsed (param $string i32) (result i32)
+      (local $option i32) (local $text i32)
+      (local.set $option (call $float_parse (local.get $string)))
+      (if (i32.eq (local.get $option) (global.get $none)) (then (return (global.get $t.none))))
+      (local.set $text (call $t.text (f64.load offset=#{Layout.slot(0)} (local.get $option))))
+      (call $drop (local.get $option))
+      (local.get $text))
+    """,
+    List.flatten(
+      [
+        texts("number", numbers.map(|(number, _)| number)),
+        texts("expected", cases.map(|(_, text)| text)),
+        [Entry.string("t.none", "none")],
+      ],
+    ),
+    ["float_parse", "none"],
+  )
+}
+
+fn fmod() -> Program {
+  cases = REMAINDERS.map(|(x, y, text)| {
+    ("(call $t.text (call $fmod (f64.const #{x}) (f64.const #{y})))", text)
+  })
+  checking(expectations(cases), "", texts("expected", cases.map(|(_, text)| text)), ["fmod"])
+}
+
+fn float_to_int() -> Program {
+  cases = INTS.flat_map(|(x, floor, ceil, round, truncate)| {
+    [("floor", floor), ("ceil", ceil), ("round", round), ("truncate", truncate)].map(|(name, n)| {
+      ("(call $int_to_string (call $float_#{name} (f64.const #{x})))", n)
+    })
+  })
+  checking(
+    expectations(cases),
+    "",
+    texts("expected", cases.map(|(_, text)| text)),
+    ["float_floor", "float_ceil", "float_round", "float_truncate"],
+  )
+}
+
+## The Floats that have no Int, on both sides of the range.
+fn float_defects() -> Program {
+  defects = [
+    ("floor", "2147483648", "2147483648.0"),
+    ("floor", "-2147483648.5", "-2147483648.5"),
+    ("floor", "nan", "NaN"),
+    ("ceil", "2147483647.5", "2147483647.5"),
+    ("ceil", "-2147483649", "-2147483649.0"),
+    ("ceil", "inf", "Infinity"),
+    ("round", "2147483647.5", "2147483647.5"),
+    ("round", "-2147483648.5", "-2147483648.5"),
+    ("round", "-inf", "-Infinity"),
+    ("truncate", "2147483648", "2147483648.0"),
+    ("truncate", "-1e21", "-1e+21"),
+    ("truncate", "nan", "NaN"),
+  ]
+  cases = defects.map(|(name, x, text)| {
+    ("(call $t.message (call $float_#{name} (f64.const #{x})))", "cannot convert #{text} to Int")
+  })
+  # The last is in the range: -2147483648.5 is above -2147483649.
+  checking(
+    """
+    #{expectations(cases)}
+    (call $t.expect (call $int_to_string (call $float_ceil (f64.const -2147483648.5)))
+      (global.get $t.least))
+    """,
+    """
+    (func $t.message (param $result i32) (result i32)
+      (local $defect i32) (local $message i32)
+      (if (local.get $result) (then (call $t.count)))
+      (local.set $defect (call $defect_take))
+      (local.set $message (i32.load offset=#{MESSAGE} (local.get $defect)))
+      (call $dup (local.get $message))
+      (call $drop (local.get $defect))
+      (local.get $message))
+    """,
+    [Entry.string("t.least", "-2147483648"), ..texts("expected", cases.map(|(_, text)| text))],
+    ["float_floor", "float_ceil", "float_round", "float_truncate", "defect_take", "dup"],
+  )
+}
+
+## 5,000 Floats of random bits, and as many of up to 10 digits: how many do not come back from their text;
+## and first a hash (FNV-1a) of the texts and of the remainders of each by the one before, which the runtime for C
+## gives too.
+fn float_random() -> Program {
+  checking(
+    """
+    (local.set $random (i64.const 88172645463325252))
+    (local.set $left (i32.const 5000))
+    (loop $more
+      ;; xorshift
+      (local.set $random
+        (i64.xor (local.get $random) (i64.shl (local.get $random) (i64.const 13))))
+      (local.set $random
+        (i64.xor (local.get $random) (i64.shr_u (local.get $random) (i64.const 7))))
+      (local.set $random
+        (i64.xor (local.get $random) (i64.shl (local.get $random) (i64.const 17))))
+      (call $t.random (f64.reinterpret_i64 (local.get $random)))
+      (call $t.random
+        (f64.div (f64.convert_i32_s (i32.wrap_i64 (local.get $random))) (f64.const 1000)))
+      (br_if $more (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+    (call $t.print (global.get $t.hash))
+    """,
+    """
+    (global $t.hash (mut i32) (i32.const 0x811c9dc5))
+    (global $t.before (mut f64) (f64.const 1))
+    (func $t.add (param $byte i32)
+      (global.set $t.hash (i32.mul (i32.const 16777619)
+        (i32.xor (global.get $t.hash) (local.get $byte)))))
+    (func $t.random (param $x f64)
+      (local $string i32) (local $option i32) (local $i i32) (local $bits i64)
+      (if (f64.ne (local.get $x) (local.get $x)) (then (return)))
+      (local.set $string (call $float_to_string (local.get $x)))
+      (loop $bytes
+        (call $t.add
+          (i32.load8_u offset=#{BYTES} (i32.add (local.get $string) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $bytes
+          (i32.lt_u (local.get $i) (i32.load offset=#{LENGTH} (local.get $string)))))
+      (local.set $option (call $float_parse (local.get $string)))
+      (if (i64.ne (i64.load offset=#{Layout.slot(0)} (local.get $option))
+            (i64.reinterpret_f64 (local.get $x)))
+        (then
+          (call $print_line (local.get $string))
+          (call $t.count)))
+      (call $drop (local.get $option))
+      (call $drop (local.get $string))
+      (local.set $bits
+        (i64.reinterpret_f64 (call $fmod (local.get $x) (global.get $t.before))))
+      (local.set $i (i32.const 8))
+      (loop $bytes
+        (call $t.add (i32.and (i32.wrap_i64 (local.get $bits)) (i32.const 255)))
+        (local.set $bits (i64.shr_u (local.get $bits) (i64.const 8)))
+        (br_if $bytes (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+      (global.set $t.before (local.get $x)))
+    """,
+    [],
+    ["float_to_string", "float_parse", "fmod"],
+  )
+}
+
+## The lines of GraphemeBreakTest.txt. `$t.table` has for each its text, the number of clusters, and their sizes
+## in bytes.
+fn graphemes() -> Program {
+  lines = CASES.split("\n").flat_map(|line| line.split(" ")).filter(|line| line != "")
+  cases = lines.map(
+    |line| line.split("/").map(|cluster| String.concat(cluster.split("_").map(character))),
+  )
+  table = cases.enumerate().flat_map(|(i, clusters)| {
+    sizes = clusters.map(|cluster| Word(cluster.byte_size()))
+    [Address("t.line#{i}"), Word(clusters.length()), ..sizes]
+  })
+  checking(
+    """
+    (local.set $at (global.get $t.table))
+    (local.set $left (i32.const #{cases.length()}))
+    (loop $more
+      (local.set $string (i32.load (local.get $at)))
+      (if (i32.ne (call $string_length (local.get $string)) (i32.load offset=4 (local.get $at)))
+        (then
+          (call $print_line (local.get $string))
+          (call $t.count)))
+      (call $t.clusters (local.get $at))
+      (local.set $at (i32.add (local.get $at)
+        (i32.shl (i32.add (i32.load offset=4 (local.get $at)) (i32.const 2)) (i32.const 2))))
+      (br_if $more (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+    (call $t.print (i32.const #{cases.length()}))
+    """,
+    """
+    ;; Counts each cluster of the line at `$at` in the table that `string_chars` gives wrong.
+    (func $t.clusters (param $at i32)
+      (local $list i32) (local $cell i32) (local $from i32) (local $left i32) (local $size i32)
+      (local $char i32)
+      (local.set $list (call $string_chars (i32.load (local.get $at))))
+      (local.set $cell (local.get $list))
+      (local.set $from (i32.add (i32.load (local.get $at)) (i32.const #{BYTES})))
+      (local.set $left (i32.load offset=4 (local.get $at)))
+      (loop $more
+        (if (i32.eqz (local.get $cell)) (then (call $t.count) (return)))
+        (local.set $size (i32.load offset=8 (local.get $at)))
+        (local.set $char (i32.load offset=#{Layout.slot(0)} (local.get $cell)))
+        (if (i32.or
+              (i32.ne (local.get $size) (i32.load offset=#{LENGTH} (local.get $char)))
+              (i32.ne (local.get $size) (call $mismatch (local.get $from)
+                (i32.add (local.get $char) (i32.const #{BYTES})) (local.get $size))))
+          (then (call $t.count)))
+        (local.set $from (i32.add (local.get $from) (local.get $size)))
+        (local.set $at (i32.add (local.get $at) (i32.const 4)))
+        (local.set $cell (i32.load offset=#{Layout.slot(1)} (local.get $cell)))
+        (br_if $more (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+      (if (local.get $cell) (then (call $t.count)))
+      (call $drop (local.get $list)))
+    """,
+    [Entry.data("t.table", table), ..texts("line", cases.map(String.concat))],
+    ["string_length", "string_chars", "mismatch"],
+  )
+}
+
+fn character(code: String) -> String {
+  Some(Int.parse(code)) escape { _ -> None } match {
+    Some(n) -> String.from_code_point(n).or("")
+    None    -> panic("no code point `#{code}`")
+  }
+}
+
+## Texts with their number of clusters.
+fn long_text() -> Program {
+  cases = [
+    ("", 0),
+    ("Grüße, 日本語 한국어 🇯🇵🇫🇷 👩‍👩‍👧‍👦👍🏽 क्षि e\u{301}.\r\n", 26),
+    (times("a", 100000), 100000),
+    (times("e\u{301}", 20000), 20000),
+    ("e#{times("\u{301}", 20000)}", 1),
+    (times("🇯", 4001), 2001),
+    (times("\r\n", 20000), 20000),
+  ]
+  strings = texts("text", cases.map(|(text, _)| text))
+  main = cases.enumerate().map(|(i, (_, count))| {
+    """
+    (if (i32.ne (call $string_length (global.get $t.text#{i})) (i32.const #{count}))
+      (then (call $t.count)))
+    (local.set $list (call $string_chars (global.get $t.text#{i})))
+    (if (i32.ne (call $t.length (local.get $list)) (i32.const #{count}))
+      (then (call $t.count)))
+    (call $drop (local.get $list))
+    """
+  })
+  checking(
+    String.join(main, "\n"),
+    """
+    (func $t.length (param $list i32) (result i32)
+      (local $count i32)
+      (block $done
+        (loop $more
+          (br_if $done (i32.eqz (local.get $list)))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (local.set $list (i32.load offset=#{Layout.slot(1)} (local.get $list)))
+          (br $more)))
+      (local.get $count))
+    """,
+    strings,
+    ["string_length", "string_chars"],
+  )
+}
+
+## The static Strings `$t.<name>0`, `$t.<name>1` and so on.
+fn texts(name: String, all: List[String]) -> List[Entry] {
+  all.enumerate().map(|(i, text)| Entry.string("t.#{name}#{i}", text))
+}
+
+## Compares what the WAT of each case makes with `$t.expected<i>`.
+fn expectations(cases: List[(String, String)]) -> String {
+  lines = cases.enumerate().map(
+    |(i, (wat, _))| "(call $t.expect #{wat} (global.get $t.expected#{i}))",
+  )
+  String.join(lines, "\n")
+}
+
+## A program with the instructions `main` in `$main`, `$t.expect`, which counts and prints a String that is not
+## as expected, `$t.count`, which counts something else that is wrong, `$t.text`, the text of a Float with the sign
+## of 0, and `$t.print`, which prints an Int.
+fn checking(main: String, code: String, data: List[Entry], needs: List[String]) -> Program {
+  Program(
+    """
+    (global $t.wrong (mut i32) (i32.const 0))
+    #{code}
+    (func $main
+      (local $random i64) (local $left i32) (local $at i32) (local $string i32) (local $list i32)
+      #{main}
+      (call $t.print (global.get $t.wrong))
+      (call $t.print (global.get $live)))
+    (func $t.count
+      (global.set $t.wrong (i32.add (global.get $t.wrong) (i32.const 1))))
+    (func $t.expect (param $actual i32) (param $expected i32)
+      (if (i32.eqz (call $str_eq (local.get $actual) (local.get $expected))) (then
+        (call $t.count)
+        (call $print_line (local.get $expected))
+        (call $print_line (local.get $actual))))
+      (call $drop (local.get $actual)))
+    (func $t.text (param $x f64) (result i32)
+      (if (i64.eq (i64.reinterpret_f64 (local.get $x)) (i64.const 0x8000000000000000))
+        (then (return (global.get $t.minus_zero))))
+      (call $float_to_string (local.get $x)))
+    (func $t.print (param $n i32)
+      (local $string i32)
+      (local.set $string (call $int_to_string (local.get $n)))
+      (call $print_line (local.get $string))
+      (call $drop (local.get $string)))
+    """,
+    [Entry.string("t.minus_zero", "-0.0"), ..data],
+    ["str_eq", "print_line", "drop", "live", "float_to_string", "int_to_string", ..needs],
+  )
+}

@@ -1,0 +1,118 @@
+## Types without type parameters: those of the values of a definition copied for its type arguments.
+##
+## Of an error or effect set only what decides how a function with it is called is kept. The hidden
+## capability sets of a type (`[type.rules]`) decide nothing and are left out.
+import Check.Ty.{
+  Prim,
+  PInt,
+  PInt64,
+  PUInt8,
+  PUInt,
+  PUInt64,
+  PFloat,
+  PBool,
+  PString,
+  PUnit,
+  prim_name,
+}
+
+pub enum Type {
+  MPrim(prim: Prim)
+  MNever
+  MBytes
+  MArray(elem: Type)
+  MTuple(elems: List[Type])
+  MList(elem: Type)
+  ## A type, enum, error or handler by its definition.
+  MNamed(def: Int, args: List[Type])
+  MFn(f: FnType)
+  ## A capability of one or more effects.
+  MCap(effects: List[Effect])
+  MSet(set: Sets)
+  ## A value of any type, held in a box. Never for JS, where a value needs none.
+  MAny
+  ## The evidence table.
+  MEvidence
+} derive Eq
+
+pub type FnType(params: List[Type], ret: Type, sets: Sets) derive Eq
+
+pub type Effect(def: Int, args: List[Type]) derive Eq
+
+## How a function with the sets E and R is called.
+pub type Sets(
+  ## E is not empty.
+  fails: Bool,
+  ## R is not Immediate.
+  suspends: Bool,
+  ## R has an effect that a handler of the program provides, which the callee looks up in the
+  ## evidence table.
+  ev: Bool,
+) derive Eq
+
+pub const NO_SETS = Sets(False, False, False)
+
+pub fn join(a: Sets, b: Sets) -> Sets {
+  Sets(a.fails || b.fails, a.suspends || b.suspends, a.ev || b.ev)
+}
+
+pub const MINT = MPrim(PInt)
+pub const MBOOL = MPrim(PBool)
+pub const MSTRING = MPrim(PString)
+pub const MUNIT = MPrim(PUnit)
+
+## A string that tells types apart. Without `sets`, function types that differ only in their sets
+## are the same, as for the key of an effect: two effects whose type arguments differ only so share
+## a handler.
+pub fn key(ty: Type, sets: Bool) -> String {
+  ty match {
+    MPrim(p)          -> prim_name(p)
+    MNever            -> "!"
+    MBytes            -> "Bytes"
+    MArray(e)         -> "Array[#{key(e, sets)}]"
+    MTuple(es)        -> "(#{keys(es, sets)})"
+    MList(e)          -> "[#{key(e, sets)}]"
+    MNamed(def, [])   -> "#{def}"
+    MNamed(def, args) -> "#{def}[#{keys(args, sets)}]"
+    MFn(f) -> {
+      flags = if sets { set_key(f.sets) } else { "" }
+      "fn#{flags}(#{keys(f.params, sets)})#{key(f.ret, sets)}"
+    }
+    MCap(effects)     -> "use #{String.join(effects.map(|e| effect_key(e, sets)), "+")}"
+    MSet(set)         -> if sets { set_key(set) } else { "_" }
+    MAny              -> "?"
+    MEvidence         -> "ev"
+  }
+}
+
+pub fn keys(tys: List[Type], sets: Bool) -> String {
+  tys match {
+    []   -> ""
+    [ty] -> key(ty, sets)
+    _    -> String.join(tys.map(|t| key(t, sets)), ",")
+  }
+}
+
+fn effect_key(e: Effect, sets: Bool) -> String {
+  "#{e.def}[#{keys(e.args, sets)}]"
+}
+
+fn set_key(s: Sets) -> String {
+  flag = |b: Bool, c: String| if b { c } else { "" }
+  "{#{flag(s.fails, "f")}#{flag(s.suspends, "s")}#{flag(s.ev, "e")}}"
+}
+
+pub fn is_fn(ty: Type) -> Bool {
+  ty match {
+    MFn(_) -> True
+    _      -> False
+  }
+}
+
+## The sets of a function type.
+pub fn sets_of(ty: Type) -> Sets {
+  ty match {
+    MFn(f) -> f.sets
+    _      -> NO_SETS
+  }
+}

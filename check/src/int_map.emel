@@ -1,0 +1,289 @@
+## A map whose keys are ids: `Int`s that are not negative. The functions have the names and the
+## meaning of those of `Std.Map`, and a lookup reads a few arrays instead of comparing keys.
+##
+## A trie: each level reads `BITS` bits of the key, the high ones first, so folding is in key order. A
+## key alone in its part of the trie is kept where the part starts (`One`), and the bits that all keys
+## have in common above the root are kept apart (`above`): the ids of one definition are next to each
+## other, so a map of them is as shallow as its size allows wherever they are.
+import Std.Array
+import Std.Array.{Array}
+
+enum Part[V] {
+  Nothing
+  One(key: Int, value: V)
+  Many(parts: Array[Part[V]])
+}
+
+pub opaque type IntMap[V](
+  root: Part[V],
+  ## The bits of a key below the ones the root reads.
+  shift: Int,
+  ## The bits of every key above the ones the root reads.
+  above: Int,
+)
+
+const BITS = 4
+const WIDTH = 16
+
+pub fn empty[V]() -> IntMap[V] {
+  IntMap(Nothing, 0, 0)
+}
+
+## Counts the entries.
+pub fn size[V](m: IntMap[V]) -> Int {
+  fold(m, 0, |n, _, _| n + 1)
+}
+
+pub fn is_empty[V](m: IntMap[V]) -> Bool {
+  first(m).is_none()
+}
+
+pub fn get[V](m: IntMap[V], key: Int) -> Option[V] {
+  if above(key, m.shift) == m.above { find(m.root, m.shift, key) } else { None }
+}
+
+## The bits of `key` above the ones a root at `shift` reads.
+fn above(key: Int, shift: Int) -> Int {
+  if shift >= 32 - BITS { 0 } else { Int.shift_right_unsigned(key, shift + BITS) }
+}
+
+## The place of `key` in a part at `shift`.
+fn place(key: Int, shift: Int) -> Int {
+  Int.bit_and(Int.shift_right_unsigned(key, shift), WIDTH - 1)
+}
+
+fn find[V](part: Part[V], shift: Int, key: Int) -> Option[V] {
+  part match {
+    Many(parts) -> Array.get(parts, place(key, shift)) match {
+      Some(inner) -> find(inner, shift - BITS, key)
+      None        -> None
+    }
+    One(k, v) -> if k == key { Some(v) } else { None }
+    Nothing   -> None
+  }
+}
+
+pub fn contains[V](m: IntMap[V], key: Int) -> Bool {
+  get(m, key).is_some()
+}
+
+pub fn insert[V](m: IntMap[V], key: Int, value: V) -> IntMap[V] {
+  if above(key, m.shift) == m.above {
+    # Taken apart, so that `m` does not hold the root and it is changed in place when nothing else does.
+    IntMap(root, shift, over) = m
+    IntMap(put(root, shift, key, value), shift, over)
+  } else {
+    m.root match {
+      Nothing -> IntMap(One(key, value), 0, above(key, 0))
+      _       -> insert(raise(m), key, value)
+    }
+  }
+}
+
+## The same map with a root that reads the bits above.
+fn raise[V](m: IntMap[V]) -> IntMap[V] {
+  root = m.root match {
+    Many(_) -> single(Int.bit_and(m.above, WIDTH - 1), m.root)
+    _       -> m.root
+  }
+  shift = m.shift + BITS
+  IntMap(root, shift, if shift >= 32 - BITS { 0 } else { Int.shift_right(m.above, BITS) })
+}
+
+fn single[V](i: Int, part: Part[V]) -> Part[V] {
+  Many(Array.set(Array.repeat(Nothing, WIDTH), i, part))
+}
+
+fn put[V](part: Part[V], shift: Int, key: Int, value: V) -> Part[V] {
+  part match {
+    Nothing -> One(key, value)
+    One(k, _) -> if k == key {
+      One(key, value)
+    } else {
+      put(single(place(k, shift), part), shift, key, value)
+    }
+    Many(parts) -> {
+      i = place(key, shift)
+      inner = Array.get(parts, i).or(Nothing)
+      # Taken out first, so that nothing else holds it and it is changed in place.
+      Many(Array.set(Array.set(parts, i, Nothing), i, put(inner, shift - BITS, key, value)))
+    }
+  }
+}
+
+## The entries of both, those of `more` where both have a key. Parts of the trie that only one of them has
+## are shared, so it costs little when the keys of each are next to each other.
+pub fn union[V](m: IntMap[V], more: IntMap[V]) -> IntMap[V] {
+  (m.root, more.root) match {
+    (_, Nothing)   -> m
+    (Nothing, _)   -> more
+    (_, One(k, v)) -> insert(m, k, v)
+    (_, Many(_)) -> if m.shift < more.shift || above(least(more), m.shift) != m.above {
+      union(raise(m), more)
+    } else {
+      IntMap(root, shift, over) = m
+      IntMap(merge(root, shift, more.root, more.shift, more), shift, over)
+    }
+  }
+}
+
+## A number whose bits above the ones the root reads are those of the keys.
+fn least[V](m: IntMap[V]) -> Int {
+  if m.shift >= 32 - BITS { 0 } else { Int.shift_left(m.above, m.shift + BITS) }
+}
+
+## `part` at `shift` with the entries of `more`, which is `root` at `below`, further down or as deep.
+fn merge[V](part: Part[V], shift: Int, root: Part[V], below: Int, more: IntMap[V]) -> Part[V] {
+  (part, root) match {
+    (_, Nothing)         -> part
+    (Nothing, One(_, _)) -> root
+    (_, One(k, v))       -> put(part, shift, k, v)
+    (Many(parts), Many(news)) where shift == below -> Many(
+      merge_from(parts, news, 0, shift - BITS, more),
+    )
+    (Many(parts), Many(_)) -> {
+      i = place(least(more), shift)
+      inner = Array.get(parts, i).or(Nothing)
+      Many(
+        Array.set(Array.set(parts, i, Nothing), i, merge(inner, shift - BITS, root, below, more)),
+      )
+    }
+    (Nothing, Many(_)) -> if shift == below {
+      root
+    } else {
+      single(place(least(more), shift), merge(Nothing, shift - BITS, root, below, more))
+    }
+    (One(k, v), Many(_)) -> {
+      # The entry of `more` with the key wins.
+      alone = merge(Nothing, shift, root, below, more)
+      if find(alone, shift, k).is_some() { alone } else { put(alone, shift, k, v) }
+    }
+  }
+}
+
+## `parts` with `news` merged into them, from the `i`th on.
+fn merge_from[V](
+  parts: Array[Part[V]],
+  news: Array[Part[V]],
+  i: Int,
+  shift: Int,
+  more: IntMap[V],
+) -> Array[Part[V]] {
+  Array.get(news, i) match {
+    None          -> parts
+    Some(Nothing) -> merge_from(parts, news, i + 1, shift, more)
+    Some(new) -> {
+      old = Array.get(parts, i).or(Nothing)
+      taken = Array.set(parts, i, Nothing)
+      merge_from(Array.set(taken, i, merge(old, shift, new, shift, more)), news, i + 1, shift, more)
+    }
+  }
+}
+
+pub fn remove[V](m: IntMap[V], key: Int) -> IntMap[V] {
+  if contains(m, key) {
+    IntMap(cut(m.root, m.shift, key), m.shift, m.above)
+  } else {
+    m
+  }
+}
+
+fn cut[V](part: Part[V], shift: Int, key: Int) -> Part[V] {
+  part match {
+    Many(parts) -> {
+      i = place(key, shift)
+      Many(Array.set(parts, i, cut(Array.get(parts, i).or(Nothing), shift - BITS, key)))
+    }
+    _ -> Nothing
+  }
+}
+
+## The map with the value of `key` replaced by what `f` makes of it, or without it.
+pub fn update[V](m: IntMap[V], key: Int, f: fn(Option[V]) -> Option[V]) -> IntMap[V] {
+  f(get(m, key)) match {
+    Some(v) -> insert(m, key, v)
+    None    -> remove(m, key)
+  }
+}
+
+## Folds over the keys and values, in key order.
+pub fn fold[V, B](m: IntMap[V], from: B, f: fn(B, Int, V) -> B) -> B {
+  fold_part(m.root, from, f)
+}
+
+fn fold_part[V, B](part: Part[V], from: B, f: fn(B, Int, V) -> B) -> B {
+  part match {
+    Nothing     -> from
+    One(k, v)   -> f(from, k, v)
+    Many(parts) -> Array.fold(parts, from, |acc, inner| fold_part(inner, acc, f))
+  }
+}
+
+pub fn each[V](m: IntMap[V], f: fn(Int, V) -> ()) -> () {
+  fold(m, (), |_, k, v| f(k, v))
+}
+
+## The entry with the least key.
+pub fn first[V](m: IntMap[V]) -> Option[(Int, V)] {
+  first_of(m.root)
+}
+
+fn first_of[V](part: Part[V]) -> Option[(Int, V)] {
+  part match {
+    Nothing     -> None
+    One(k, v)   -> Some((k, v))
+    Many(parts) -> first_from(parts, 0)
+  }
+}
+
+fn first_from[V](parts: Array[Part[V]], i: Int) -> Option[(Int, V)] {
+  Array.get(parts, i) match {
+    None -> None
+    Some(part) -> first_of(part) match {
+      None  -> first_from(parts, i + 1)
+      found -> found
+    }
+  }
+}
+
+pub fn to_list[V](m: IntMap[V]) -> List[(Int, V)] {
+  fold(m, [], |acc, k, v| [(k, v), ..acc]).reverse()
+}
+
+pub fn keys[V](m: IntMap[V]) -> List[Int] {
+  fold(m, [], |acc, k, _| [k, ..acc]).reverse()
+}
+
+pub fn values[V](m: IntMap[V]) -> List[V] {
+  fold(m, [], |acc, _, v| [v, ..acc]).reverse()
+}
+
+pub fn from_list[V](pairs: List[(Int, V)]) -> IntMap[V] {
+  pairs.fold(empty(), |m, (k, v)| insert(m, k, v))
+}
+
+pub fn map_values[V, W](m: IntMap[V], f: fn(V) -> W) -> IntMap[W] {
+  IntMap(map_part(m.root, f), m.shift, m.above)
+}
+
+fn map_part[V, W](part: Part[V], f: fn(V) -> W) -> Part[W] {
+  part match {
+    Nothing     -> Nothing
+    One(k, v)   -> One(k, f(v))
+    Many(parts) -> Many(map_from(parts, f, 0, Array.repeat(Nothing, WIDTH)))
+  }
+}
+
+## `out` with the parts from the `i`th on replaced. `Array.map` would make a list of them first.
+fn map_from[V, W](
+  parts: Array[Part[V]],
+  f: fn(V) -> W,
+  i: Int,
+  out: Array[Part[W]],
+) -> Array[Part[W]] {
+  Array.get(parts, i) match {
+    None          -> out
+    Some(Nothing) -> map_from(parts, f, i + 1, out)
+    Some(inner)   -> map_from(parts, f, i + 1, Array.set(out, i, map_part(inner, f)))
+  }
+}

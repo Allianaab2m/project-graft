@@ -1,0 +1,825 @@
+## Programs for the functions of `String`, `Bytes`, the integers and `Array`. Each evaluates
+## cases, and prints those that do not give what is expected, then `done` and `$live`. The
+## expected texts are what the same calls give in a program run by `emela`.
+import Std.Bytes
+import Std.Set
+import Std.Set.{Set}
+import WasmRuntime.Component.{Program}
+import WasmRuntime.Defect.{MESSAGE}
+import WasmRuntime.Entry
+import WasmRuntime.Entry.{Word}
+import WasmRuntime.Layout
+import WasmRuntime.Layout.{BYTES, DESC, DESC_TAG, LENGTH}
+
+## An expression in WAT.
+type Term(
+  wat: String,
+  ## The static Strings in it.
+  texts: List[String],
+  ## The names of the runtime that it uses.
+  needs: List[String],
+)
+
+## A term that gives a String, and that String.
+type Case(term: Term, expected: String)
+
+## How `$t.show` writes a word.
+enum Kind {
+  AsText
+  AsInt
+  AsUInt
+  AsInt64
+  AsUInt64
+}
+
+fn kind(as_kind: Kind) -> Term {
+  int(
+    as_kind match {
+      AsText   -> 0
+      AsInt    -> 1
+      AsUInt   -> 2
+      AsInt64  -> 3
+      AsUInt64 -> 4
+    },
+  )
+}
+
+pub fn programs() -> List[(String, Program)] {
+  [
+    ("strings", program(strings())),
+    ("showing", program(showing())),
+    ("bytes", program(bytes())),
+    ("integers", program(integers())),
+    ("parsing", program(parsing())),
+    ("options", program(options())),
+    ("shifts", program(shifts())),
+    ("arrays", program(arrays())),
+  ]
+}
+
+fn strings() -> List[Case] {
+  long = String.join(List.range(0, 40).map(|n| Int.to_string(n)), "é")
+  [
+    number("string_byte_size", [text("")], AsInt, "0"),
+    number("string_byte_size", [text("aé日😀")], AsInt, "10"),
+    string("string_append", [text("ab"), heap("é")], "abé"),
+    string("string_append", [heap(""), heap("b")], "b"),
+    string("string_append", [heap("a"), text("")], "a"),
+    string("string_append", [text(""), text("")], ""),
+    case(made("t.concat", [list([])]), ""),
+    case(made("t.concat", [list([""])]), ""),
+    case(made("t.concat", [list(["", "", ""])]), ""),
+    case(made("t.concat", [list(["", "日本", ""])]), "日本"),
+    case(made("t.concat", [list(["a", "", "bc", "日", "d"])]), "abc日d"),
+    case(made("t.concat", [list(["a\u{0}", long, "\u{0}"])]), "a\u{0}#{long}\u{0}"),
+    contains("", "", "1"),
+    contains("abc", "", "1"),
+    contains("", "a", "0"),
+    contains("aaab", "aab", "1"),
+    contains("abababac", "ababac", "1"),
+    contains("日本語", "本", "1"),
+    contains("日本語", "木", "0"),
+    contains("abc", "abcd", "0"),
+    contains("abc", "c", "1"),
+    contains(long, "38é39", "1"),
+    contains(long, "38é38", "0"),
+    number("string_starts_with", [text("日本"), heap("日")], AsInt, "1"),
+    number("string_starts_with", [text("日本"), text("本")], AsInt, "0"),
+    number("string_starts_with", [text("ab"), text("")], AsInt, "1"),
+    number("string_starts_with", [text("ab"), text("abc")], AsInt, "0"),
+    number("string_starts_with", [text(long), heap(long)], AsInt, "1"),
+    number("string_ends_with", [text("日本"), heap("本")], AsInt, "1"),
+    number("string_ends_with", [text("日本"), text("日")], AsInt, "0"),
+    number("string_ends_with", [text(""), text("")], AsInt, "1"),
+    number("string_ends_with", [text("bc"), text("abc")], AsInt, "0"),
+    split("a,b,,c", ",", "[a][b][][c]"),
+    split("", ",", "[]"),
+    split(",", ",", "[][]"),
+    split("abc", ",", "[abc]"),
+    # The first `aa` is taken, not a later one that overlaps it.
+    split("aaaaa", "aa", "[][][a]"),
+    split("日--本--", "--", "[日][本][]"),
+    split("ab", "abc", "[ab]"),
+    split("ae\u{301}日", "", "[a][e\u{301}][日]"),
+    split("", "", ""),
+    string("string_join", [list([]), text(", ")], ""),
+    string("string_join", [list(["é"]), text(", ")], "é"),
+    string("string_join", [list(["", "b", ""]), text("日")], "日b日"),
+    string("string_join", [list(["a", "b", "c"]), text("")], "abc"),
+    trim("", ""),
+    trim("a b", "a b"),
+    trim(" \t\r\n a b \u{B}\u{C}", "a b"),
+    trim(" \u{3000}\n ", ""),
+    trim("\u{85}\u{A0}\u{1680}\u{2000}\u{200A}x\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}", "x"),
+    # These are not white space.
+    trim("\u{200B}x\u{FEFF}", "\u{200B}x\u{FEFF}"),
+    trim(" 日 本 ", "日 本"),
+    trim("é ", "é"),
+    trim(" 😀", "😀"),
+    code_points("", ""),
+    code_points("\u{0}a\u{7F}", "[0][97][127]"),
+    code_points(
+      "\u{80}\u{7FF}\u{800}\u{FFFF}\u{10000}\u{10FFFF}",
+      {
+        "[128][2047][2048][65535][65536][1114111]"
+      },
+    ),
+    code_points("e\u{301}日😀", "[101][769][26085][128512]"),
+    from_code_point("-1", "None"),
+    from_code_point("0", "\u{0}"),
+    from_code_point("0x7F", "\u{7F}"),
+    from_code_point("0x80", "\u{80}"),
+    from_code_point("0x7FF", "\u{7FF}"),
+    from_code_point("0x800", "\u{800}"),
+    from_code_point("0xD7FF", "\u{D7FF}"),
+    from_code_point("0xD800", "None"),
+    from_code_point("0xDFFF", "None"),
+    from_code_point("0xE000", "\u{E000}"),
+    from_code_point("0xFFFF", "\u{FFFF}"),
+    from_code_point("0x10000", "\u{10000}"),
+    from_code_point("0x10FFFF", "\u{10FFFF}"),
+    from_code_point("0x110000", "None"),
+    from_code_point("0x80000000", "None"),
+    string("string_ascii_lower", [text("@AMZ[`az{É日0")], "@amz[`az{É日0"),
+    string("string_ascii_upper", [heap("@AZ[`amz{é日0")], "@AZ[`AMZ{é日0"),
+    string("string_ascii_upper", [text("")], ""),
+    number("str_eq", [text(long), heap(long)], AsInt, "1"),
+    number("str_eq", [text("a"), text("a")], AsInt, "1"),
+    number("str_eq", [text(""), heap("")], AsInt, "1"),
+    number("str_eq", [text("12345678a"), heap("12345678b")], AsInt, "0"),
+    number("str_eq", [text("ab"), heap("abc")], AsInt, "0"),
+    compare("", "", "0"),
+    compare("", "a", "-1"),
+    compare("ab", "a", "1"),
+    compare("abc", "abd", "-1"),
+    compare("b", "abc", "1"),
+    compare(long, long, "0"),
+    compare("12345678b", "12345678a2", "1"),
+    # Code points, also where UTF-16 has another order.
+    compare("\u{FFFF}", "\u{10000}", "-1"),
+    compare("\u{7F}", "é", "-1"),
+  ]
+}
+
+fn contains(string: String, part: String, expected: String) -> Case {
+  number("string_contains", [text(string), heap(part)], AsInt, expected)
+}
+
+fn split(string: String, separator: String, expected: String) -> Case {
+  shown_list(made("string_split", [heap(string), text(separator)]), AsText, expected)
+}
+
+fn trim(from: String, expected: String) -> Case {
+  string("string_trim", [heap(from)], expected)
+}
+
+fn code_points(from: String, expected: String) -> Case {
+  shown_list(made("string_code_points", [text(from)]), AsInt, expected)
+}
+
+fn from_code_point(code_point: String, expected: String) -> Case {
+  option("string_from_code_point", [literal("i32", code_point)], AsText, expected)
+}
+
+fn compare(a: String, b: String, expected: String) -> Case {
+  number("str_cmp", [text(a), heap(b)], AsInt, expected)
+}
+
+fn showing() -> List[Case] {
+  shown = |from: String, expected: String| string("show_string", [heap(from)], expected)
+  hex = |from: List[Int], expected: String| string("show_hex", [some_bytes(from)], expected)
+  [
+    shown("", "\"\""),
+    shown("it's 日本 😀 \u{80}\u{202E}", "\"it's 日本 😀 \u{80}\u{202E}\""),
+    shown("\"\\\n\t\r", "\"\\\"\\\\\\n\\t\\r\""),
+    shown("\u{0}\u{F}\u{10}\u{1F}\u{7F}~", "\"\\u{0}\\u{f}\\u{10}\\u{1f}\\u{7f}~\""),
+    shown("# #{"#"}{x} ##", "\"# \\#{"#"}{x} ##\""),
+    shown("#", "\"#\""),
+    hex([], "Bytes.hex(\"\")"),
+    hex([0, 1, 171, 159, 255], "Bytes.hex(\"0001ab9fff\")"),
+  ]
+}
+
+fn bytes() -> List[Case] {
+  from_list = |numbers: List[Int], expected: String| {
+    case(made("t.show_option_bytes", [made("bytes_from_list", [ints(numbers)])]), expected)
+  }
+  get = |index: Int, expected: String| {
+    option("bytes_get", [some_bytes([7, 255]), int(index)], AsInt, expected)
+  }
+  slice = |from: Int, to: Int, expected: String| {
+    string("bytes_slice", [heap("abcde"), int(from), int(to)], expected)
+  }
+  [
+    from_list([], "Bytes.hex(\"\")"),
+    from_list([0, 255, 128], "Bytes.hex(\"00ff80\")"),
+    from_list([1, 256], "None"),
+    from_list([-1], "None"),
+    shown_list(made("bytes_to_list", [text("")]), AsInt, ""),
+    shown_list(made("bytes_to_list", [text("aé\u{0}")]), AsInt, "[97][195][169][0]"),
+    get(0, "7"),
+    get(1, "255"),
+    get(2, "None"),
+    get(-1, "None"),
+    slice(1, 3, "bc"),
+    slice(-5, 2, "ab"),
+    slice(3, 99, "de"),
+    slice(0, 5, "abcde"),
+    slice(-1, 9, "abcde"),
+    slice(3, 1, ""),
+    slice(9, 12, ""),
+    slice(5, -2147483647, ""),
+    string("bytes_slice", [text(""), int(0), int(0)], ""),
+    string("bytes_concat", [list([])], ""),
+    string("bytes_concat", [list(["ab", "", "é"])], "abé"),
+    string("bytes_same", [heap("ab")], "ab"),
+    string("bytes_same", [text("ab")], "ab"),
+  ]
+}
+
+const MIN_INT = "-2147483648"
+
+const MAX_INT = "2147483647"
+
+const MAX_UINT = "4294967295"
+
+const MIN_INT64 = "-9223372036854775808"
+
+const MAX_INT64 = "9223372036854775807"
+
+const MAX_UINT64 = "18446744073709551615"
+
+fn integers() -> List[Case] {
+  same = |name: String, ty: String, numbers: List[String]| {
+    numbers.map(|n| string(name, [literal(ty, n)], n))
+  }
+  divide = |name: String, ty: String, as_kind: Kind, a: String, b: String, expected: String| {
+    number(name, [literal(ty, a), literal(ty, b)], as_kind, expected)
+  }
+  int = |name: String, a: String, b: String, expected: String| {
+    divide(name, "i32", AsInt, a, b, expected)
+  }
+  long = |name: String, a: String, b: String, expected: String| {
+    divide(name, "i64", AsInt64, a, b, expected)
+  }
+  List.flatten(
+    [
+      same("int_to_string", "i32", ["0", "-1", "9", "10", "-1005", MIN_INT, MAX_INT]),
+      same("uint_to_string", "i32", ["0", "100", "2147483648", MAX_UINT]),
+      same("int64_to_string", "i64", ["0", "-9", "99", MIN_INT64, MAX_INT64]),
+      same(
+        "uint64_to_string",
+        "i64",
+        ["0", "4294967296", "9223372036854775808", "10000000000000000000", MAX_UINT64],
+      ),
+      [
+        int("idiv", "7", "-2", "-3"),
+        int("idiv", "-7", "2", "-3"),
+        int("idiv", "5", "-1", "-5"),
+        int("idiv", MIN_INT, "-1", MIN_INT),
+        int("idiv", MIN_INT, "1", MIN_INT),
+        int("irem", "7", "-2", "1"),
+        int("irem", "-7", "2", "-1"),
+        int("irem", MIN_INT, "-1", "0"),
+        long("ldiv", "-7000000000000", "2", "-3500000000000"),
+        long("ldiv", MIN_INT64, "-1", MIN_INT64),
+        long("ldiv", MIN_INT64, "10", "-922337203685477580"),
+        long("lrem", MIN_INT64, "10", "-8"),
+        long("lrem", MIN_INT64, "-1", "0"),
+      ],
+    ],
+  )
+}
+
+fn parsing() -> List[Case] {
+  int = |from: String, expected: String| option("int_parse", [heap(from)], AsInt, expected)
+  uint8 = |from: String, expected: String| {
+    option("uint_parse", [heap(from), literal("i32", "255")], AsInt, expected)
+  }
+  uint = |from: String, expected: String| {
+    option("uint_parse", [heap(from), literal("i32", MAX_UINT)], AsUInt, expected)
+  }
+  uint64 = |from: String, expected: String| {
+    option("uint64_parse", [heap(from)], AsUInt64, expected)
+  }
+  [
+    int("", "None"),
+    int("+", "None"),
+    int("-", "None"),
+    int("0", "0"),
+    int("-0", "0"),
+    int("+12", "12"),
+    int("007", "7"),
+    int(MAX_INT, MAX_INT),
+    int("2147483648", "None"),
+    int(MIN_INT, MIN_INT),
+    int("-2147483649", "None"),
+    int("99999999999999999999999999", "None"),
+    int("-99999999999999999999999999", "None"),
+    int(" 1", "None"),
+    int("1 ", "None"),
+    int("--1", "None"),
+    int("1.5", "None"),
+    int("１", "None"),
+    int("1:", "None"),
+    int("1/", "None"),
+    uint8("255", "255"),
+    uint8("+7", "7"),
+    uint8("256", "None"),
+    uint8("-1", "None"),
+    uint(MAX_UINT, MAX_UINT),
+    uint("4294967296", "None"),
+    uint("000000000000000000001", "1"),
+    uint("+", "None"),
+    uint("", "None"),
+    uint64(MAX_UINT64, MAX_UINT64),
+    uint64("18446744073709551616", "None"),
+    uint64("184467440737095516150", "None"),
+    uint64("+9223372036854775808", "9223372036854775808"),
+    uint64("-0", "None"),
+    uint64("12a", "None"),
+  ]
+}
+
+fn options() -> List[Case] {
+  binary = |name: String, ty: String, as_kind: Kind| |a: String, b: String, expected: String| {
+    option(name, [literal(ty, a), literal(ty, b)], as_kind, expected)
+  }
+  int_add = binary("int_checked_add", "i32", AsInt)
+  int_sub = binary("int_checked_sub", "i32", AsInt)
+  uint8_add = binary("uint8_checked_add", "i32", AsInt)
+  uint_add = binary("uint_checked_add", "i32", AsUInt)
+  uint_sub = binary("uint_checked_sub", "i32", AsUInt)
+  int64_add = binary("int64_checked_add", "i64", AsInt64)
+  int64_sub = binary("int64_checked_sub", "i64", AsInt64)
+  uint64_add = binary("uint64_checked_add", "i64", AsUInt64)
+  uint64_sub = binary("uint64_checked_sub", "i64", AsUInt64)
+  in_range = |n: String, expected: String| {
+    option("int_in_range", ["0", "255"].fold([literal("i32", n)], push("i32")), AsInt, expected)
+  }
+  to_uint = |n: String, expected: String| {
+    args = ["0", MAX_UINT].fold([literal("i64", n)], push("i64"))
+    option("int64_to_uint_in_range", args, AsUInt, expected)
+  }
+  nonnegative = |n: String, expected: String| {
+    option("int64_if_nonnegative", [literal("i64", n)], AsInt64, expected)
+  }
+  uint64_to_uint = |n: String, expected: String| {
+    option("uint64_to_uint", [literal("i64", n)], AsUInt, expected)
+  }
+  [
+    int_add("2", "-3", "-1"),
+    int_add(MAX_INT, "0", MAX_INT),
+    int_add(MAX_INT, "1", "None"),
+    int_add(MIN_INT, "-1", "None"),
+    int_add(MIN_INT, MIN_INT, "None"),
+    int_sub(MIN_INT, "1", "None"),
+    int_sub("0", MIN_INT, "None"),
+    int_sub("-1", MIN_INT, MAX_INT),
+    uint8_add("200", "55", "255"),
+    uint8_add("200", "56", "None"),
+    uint8_add("255", "255", "None"),
+    uint_add("4294967290", "5", MAX_UINT),
+    uint_add("4294967290", "6", "None"),
+    uint_add(MAX_UINT, MAX_UINT, "None"),
+    uint_sub("3000000000", "1", "2999999999"),
+    uint_sub("1", "3000000000", "None"),
+    uint_sub("5", "5", "0"),
+    int64_add(MAX_INT64, "-1", "9223372036854775806"),
+    int64_add(MAX_INT64, "1", "None"),
+    int64_add(MIN_INT64, "-1", "None"),
+    int64_add(MIN_INT64, MAX_INT64, "-1"),
+    int64_sub(MIN_INT64, "1", "None"),
+    int64_sub("0", MIN_INT64, "None"),
+    int64_sub("-1", MIN_INT64, MAX_INT64),
+    int64_sub(MAX_INT64, "-1", "None"),
+    int64_sub("5", "7", "-2"),
+    uint64_add("18446744073709551610", "5", MAX_UINT64),
+    uint64_add("18446744073709551610", "6", "None"),
+    uint64_sub("9223372036854775808", "1", MAX_INT64),
+    uint64_sub("1", "9223372036854775808", "None"),
+    in_range("0", "0"),
+    in_range("255", "255"),
+    in_range("256", "None"),
+    in_range("-1", "None"),
+    to_uint("0", "0"),
+    to_uint(MAX_UINT, MAX_UINT),
+    to_uint("4294967296", "None"),
+    to_uint("-1", "None"),
+    nonnegative("0", "0"),
+    nonnegative(MAX_INT64, MAX_INT64),
+    nonnegative("-1", "None"),
+    nonnegative("9223372036854775808", "None"),
+    uint64_to_uint(MAX_UINT, MAX_UINT),
+    uint64_to_uint("4294967296", "None"),
+    uint64_to_uint(MAX_UINT64, "None"),
+  ]
+}
+
+fn push(ty: String) -> fn(List[Term], String) -> List[Term] {
+  |args, n| List.append(args, [literal(ty, n)])
+}
+
+fn shifts() -> List[Case] {
+  int = |name: String, a: String, by: String, expected: String| {
+    number(name, [literal("i32", a), literal("i32", by)], AsInt, expected)
+  }
+  long = |name: String, a: String, by: String, expected: String| {
+    number(name, [literal("i64", a), literal("i32", by)], AsInt64, expected)
+  }
+  negative = |name: String, ty: String, by: String| {
+    result = call(name, [literal(ty, "1"), literal("i32", by)])
+    case(
+      made("t.message", [if ty == "i64" { result } else { word(result) }]),
+      "negative shift amount: #{by}",
+    )
+  }
+  [
+    int("ishl", "1", "31", MIN_INT),
+    int("ishl", "-1", "0", "-1"),
+    int("ishl", "1", "32", "0"),
+    int("ishl", "1", MAX_INT, "0"),
+    int("ishr", "-8", "1", "-4"),
+    int("ishr", "-8", "31", "-1"),
+    int("ishr", "-8", "32", "-1"),
+    int("ishr", "8", MAX_INT, "0"),
+    int("iushr", "-1", "28", "15"),
+    int("iushr", "-1", "32", "0"),
+    long("lshl", "1", "63", MIN_INT64),
+    long("lshl", "1", "64", "0"),
+    long("lshr", MIN_INT64, "62", "-2"),
+    long("lshr", MIN_INT64, "64", "-1"),
+    long("lshr", MAX_INT64, "100", "0"),
+    long("lushr", "-1", "60", "15"),
+    long("lushr", "-1", "64", "0"),
+    negative("ishl", "i32", "-1"),
+    negative("ishr", "i32", "-32"),
+    negative("iushr", "i32", MIN_INT),
+    negative("lshl", "i64", "-1"),
+    negative("lshr", "i64", "-64"),
+    negative("lushr", "i64", "-7"),
+  ]
+}
+
+fn arrays() -> List[Case] {
+  numbers = array_of(ints([1, 2, 3]), "array_val")
+  words = array_of(list(["a", "é", ""]), "array_ref")
+  none = made("array_from_list", [int(0), static("array_ref")])
+  get = |array: Term, index: String, as_kind: Kind, expected: String| {
+    option("array_get", [array, literal("i32", index)], as_kind, expected)
+  }
+  slice = |from: Int, to: Int, expected: String| {
+    array(made("array_slice", [words, int(from), int(to)]), AsText, expected)
+  }
+  fill = |value: Term, count: Int, desc: String| {
+    made("array_fill", [value, int(count), static(desc)])
+  }
+  set = |shared: Int, index: String, expected: String| {
+    args = [words, literal("i32", index), word(heap("new")), int(shared)]
+    case(made("t.set", args), expected)
+  }
+  [
+    array(numbers, AsInt, "[1][2][3]"),
+    array(words, AsText, "[a][é][]"),
+    array(none, AsText, ""),
+    number("array_size", [words], AsInt, "3"),
+    number("array_size", [none], AsInt, "0"),
+    get(numbers, "2", AsInt, "3"),
+    get(numbers, "3", AsInt, "None"),
+    get(numbers, "-1", AsInt, "None"),
+    get(words, "1", AsText, "é"),
+    get(words, MIN_INT, AsText, "None"),
+    get(none, "0", AsText, "None"),
+    array(fill(literal("i64", MIN_INT64), 2, "array_val"), AsInt64, "[#{MIN_INT64}][#{MIN_INT64}]"),
+    array(fill(word(heap("x")), 3, "array_ref"), AsText, "[x][x][x]"),
+    array(fill(word(heap("x")), 0, "array_ref"), AsText, ""),
+    array(fill(word(heap("x")), -4, "array_ref"), AsText, ""),
+    slice(0, 3, "[a][é][]"),
+    slice(1, 2, "[é]"),
+    slice(-9, 1, "[a]"),
+    slice(1, 99, "[é][]"),
+    slice(2, 1, ""),
+    slice(7, 8, ""),
+    array(array_concat([], "array_ref"), AsText, ""),
+    array(array_concat([words, none, words], "array_ref"), AsText, "[a][é][][a][é][]"),
+    array(array_concat([numbers, numbers], "array_val"), AsInt, "[1][2][3][1][2][3]"),
+    # Alone, the array is written in place; else the one before stays as it is.
+    set(0, "0", "same: [new][é][]"),
+    set(0, "2", "same: [a][é][new]"),
+    set(1, "1", "copy: [a][new][], before: [a][é][]"),
+    set(0, "3", "Array.set was given position 3 in an array of size 3"),
+    set(1, "-1", "Array.set was given position -1 in an array of size 3"),
+    set(1, MIN_INT, "Array.set was given position -2147483648 in an array of size 3"),
+  ]
+}
+
+fn array_of(elements: Term, desc: String) -> Term {
+  made("array_from_list", [elements, static(desc)])
+}
+
+fn array_concat(parts: List[Term], desc: String) -> Term {
+  made("array_concat", [cells(parts), static(desc)])
+}
+
+## An array, as the list of its elements.
+fn array(term: Term, as_kind: Kind, expected: String) -> Case {
+  shown_list(made("array_to_list", [term]), as_kind, expected)
+}
+
+fn case(term: Term, expected: String) -> Case {
+  Case(term, expected)
+}
+
+## A function that gives a String.
+fn string(name: String, args: List[Term], expected: String) -> Case {
+  Case(made(name, args), expected)
+}
+
+## A function that gives a number.
+fn number(name: String, args: List[Term], as_kind: Kind, expected: String) -> Case {
+  result = call(name, args)
+  long = as_kind match {
+    AsInt64  -> True
+    AsUInt64 -> True
+    _        -> False
+  }
+  Case(made("t.show", [if long { result } else { word(result) }, kind(as_kind)]), expected)
+}
+
+## A function that gives an option.
+fn option(name: String, args: List[Term], as_kind: Kind, expected: String) -> Case {
+  Case(made("t.show_option", [made(name, args), kind(as_kind)]), expected)
+}
+
+fn shown_list(elements: Term, as_kind: Kind, expected: String) -> Case {
+  Case(made("t.show_list", [elements, kind(as_kind)]), expected)
+}
+
+## A call of a function that gives an object, which `$t.keep` keeps until the end of the case.
+fn made(name: String, args: List[Term]) -> Term {
+  result = call(name, args)
+  Term("(call $t.keep #{result.wat})", result.texts, result.needs)
+}
+
+## A call of a function: of the runtime, or of `TOOLS` if its name starts with `t.`.
+fn call(name: String, args: List[Term]) -> Term {
+  parts = List.append(["(call $#{name}"], args.map(|a| a.wat))
+  own = if name.starts_with("t.") { [] } else { [name] }
+  Term(
+    "#{String.join(parts, " ")})",
+    args.flat_map(|a| a.texts),
+    List.append(own, args.flat_map(|a| a.needs)),
+  )
+}
+
+fn literal(ty: String, n: String) -> Term {
+  Term("(#{ty}.const #{n})", [], [])
+}
+
+fn int(n: Int) -> Term {
+  literal("i32", Int.to_string(n))
+}
+
+## An i32 as a word.
+fn word(term: Term) -> Term {
+  Term("(i64.extend_i32_u #{term.wat})", term.texts, term.needs)
+}
+
+## The address of static data of the runtime.
+fn static(name: String) -> Term {
+  Term("(global.get $#{name})", [], [name])
+}
+
+## A static String.
+fn text(from: String) -> Term {
+  Term("(global.get $#{text_name(from)})", [from], [])
+}
+
+fn text_name(from: String) -> String {
+  "t.#{String.join(Bytes.to_list(Bytes.encode_utf8(from)).map(|b| Int.to_string(b)), ".")}"
+}
+
+## The same String on the heap.
+fn heap(from: String) -> Term {
+  made("substring", [text(from), int(0), int(from.byte_size())])
+}
+
+## A list of Strings, in turn static and on the heap.
+fn list(from: List[String]) -> Term {
+  cells(from.enumerate().map(|(i, s)| if i % 2 == 0 { heap(s) } else { text(s) }))
+}
+
+## A list of references.
+fn cells(from: List[Term]) -> Term {
+  from.reverse().fold(int(0), |tail, head| {
+    made("t.cons", [word(head), tail, static("cons_ref")])
+  })
+}
+
+## A list of numbers.
+fn ints(from: List[Int]) -> Term {
+  from.reverse().fold(int(0), |tail, head| {
+    made("t.cons", [word(int(head)), tail, static("cons_val")])
+  })
+}
+
+## A Bytes, which need not be UTF-8.
+fn some_bytes(from: List[Int]) -> Term {
+  call("t.some", [made("bytes_from_list", [ints(from)])])
+}
+
+fn program(cases: List[Case]) -> Program {
+  calls = cases.map(|c| {
+    "(call $t.case (global.get $#{text_name(c.expected)}) #{c.term.wat})"
+  })
+  texts = Set.from_list(cases.flat_map(|c| [c.expected, ..c.term.texts]))
+  Program(
+    """
+    #{TOOLS}
+    (func $main
+      #{String.join(calls, "\n")}
+      (call $print_line (global.get $t.done))
+      (call $print_line (call $t.keep (call $int_to_string (global.get $live))))
+      (call $t.release))
+    """,
+    List.append(
+      [
+        Entry.string("t.none", "None"),
+        Entry.string("t.done", "done"),
+        Entry.string("t.open", "["),
+        Entry.string("t.close", "]"),
+        Entry.string("t.expected", "expected: "),
+        Entry.string("t.got", "     got: "),
+        Entry.string("t.same", "same: "),
+        Entry.string("t.copy", "copy: "),
+        Entry.string("t.before", ", before: "),
+        # The objects of a case, and the parts of `$t.concat`.
+        Entry.data("t.kept", List.range(0, KEPT).map(|_| Word(0))),
+        Entry.data("t.parts", List.range(0, 16).map(|_| Word(0))),
+      ],
+      texts.to_list().map(|from| Entry.string(text_name(from), from)),
+    ),
+    List.append(
+      [
+        "array_set",
+        "array_slice",
+        "array_to_list",
+        "cons",
+        "cons_ref",
+        "defect_take",
+        "drop",
+        "dup",
+        "int64_to_string",
+        "int_to_string",
+        "live",
+        "print_line",
+        "show_hex",
+        "string_append",
+        "string_concat",
+        "uint64_to_string",
+        "uint_to_string",
+      ],
+      cases.flat_map(|c| c.term.needs),
+    ),
+  )
+}
+
+## The most objects that a case makes.
+const KEPT = 256
+
+## What the cases are made with. The functions give the caller a reference, as those of the
+## runtime do.
+const TOOLS = """
+  (global $t.count (mut i32) (i32.const 0))
+  ;; Keeps the reference until the end of the case.
+  (func $t.keep (param $object i32) (result i32)
+    (if (i32.ge_u (global.get $t.count) (i32.const #{KEPT})) (then (unreachable)))
+    (i32.store
+      (i32.add (global.get $t.kept) (i32.shl (global.get $t.count) (i32.const 2)))
+      (local.get $object))
+    (global.set $t.count (i32.add (global.get $t.count) (i32.const 1)))
+    (local.get $object))
+  (func $t.release
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (global.get $t.count)))
+        (global.set $t.count (i32.sub (global.get $t.count) (i32.const 1)))
+        (call $drop (i32.load
+          (i32.add (global.get $t.kept) (i32.shl (global.get $t.count) (i32.const 2)))))
+        (br $more))))
+  ;; Prints both Strings if they differ. Compares them byte by byte, not with what is tested.
+  (func $t.case (param $expected i32) (param $got i32)
+    (local $i i32) (local $length i32)
+    (local.set $length (i32.load offset=#{LENGTH} (local.get $expected)))
+    (block $wrong
+      (br_if $wrong (i32.ne (local.get $length) (i32.load offset=#{LENGTH} (local.get $got))))
+      (loop $more
+        (if (i32.eq (local.get $i) (local.get $length)) (then
+          (call $t.release)
+          (return)))
+        (br_if $wrong (i32.ne
+          (i32.load8_u offset=#{BYTES} (i32.add (local.get $expected) (local.get $i)))
+          (i32.load8_u offset=#{BYTES} (i32.add (local.get $got) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $more)))
+    (call $print_line (call $t.join (global.get $t.expected) (local.get $expected)))
+    (call $print_line (call $t.join (global.get $t.got) (local.get $got)))
+    (call $t.release))
+  ;; `t.join(a, b)`: kept already.
+  (func $t.join (param $a i32) (param $b i32) (result i32)
+    (call $t.keep (call $string_append (local.get $a) (local.get $b))))
+  ;; `t.cons(head, tail, descriptor)`: only looks at the references, unlike `$cons`.
+  (func $t.cons (param $head i64) (param $tail i32) (param $desc i32) (result i32)
+    (if (i32.eq (local.get $desc) (global.get $cons_ref))
+      (then (call $dup (i32.wrap_i64 (local.get $head)))))
+    (call $dup (local.get $tail))
+    (call $cons (local.get $head) (local.get $tail) (local.get $desc)))
+  ;; `t.show(word, kind)`
+  (func $t.show (param $value i64) (param $kind i32) (result i32)
+    (if (i32.eq (local.get $kind) (i32.const 1))
+      (then (return (call $int_to_string (i32.wrap_i64 (local.get $value))))))
+    (if (i32.eq (local.get $kind) (i32.const 2))
+      (then (return (call $uint_to_string (i32.wrap_i64 (local.get $value))))))
+    (if (i32.eq (local.get $kind) (i32.const 3))
+      (then (return (call $int64_to_string (local.get $value)))))
+    (if (i32.eq (local.get $kind) (i32.const 4))
+      (then (return (call $uint64_to_string (local.get $value)))))
+    (call $dup (i32.wrap_i64 (local.get $value)))
+    (i32.wrap_i64 (local.get $value)))
+  ;; `t.is_none(option)`: by the tag of its descriptor.
+  (func $t.is_none (param $option i32) (result i32)
+    (i32.load offset=#{DESC_TAG} (i32.load offset=#{DESC} (local.get $option))))
+  ;; `t.some(option)`: the reference in it, not counted.
+  (func $t.some (param $option i32) (result i32)
+    (if (call $t.is_none (local.get $option)) (then (unreachable)))
+    (i32.load offset=#{Layout.slot(0)} (local.get $option)))
+  (func $t.show_option (param $option i32) (param $kind i32) (result i32)
+    (if (call $t.is_none (local.get $option)) (then (return (global.get $t.none))))
+    (call $t.show (i64.load offset=#{Layout.slot(0)} (local.get $option)) (local.get $kind)))
+  (func $t.show_option_bytes (param $option i32) (result i32)
+    (if (call $t.is_none (local.get $option)) (then (return (global.get $t.none))))
+    (call $show_hex (call $t.some (local.get $option))))
+  ;; `t.show_list(list, kind)`: such as `[a][b]`.
+  (func $t.show_list (param $list i32) (param $kind i32) (result i32)
+    (local $shown i32)
+    (local.set $shown (call $t.empty))
+    (block $end
+      (loop $more
+        (br_if $end (i32.eqz (local.get $list)))
+        (local.set $shown (call $t.join (local.get $shown) (global.get $t.open)))
+        (local.set $shown (call $t.join (local.get $shown) (call $t.keep (call $t.show
+          (i64.load offset=#{Layout.slot(0)} (local.get $list)) (local.get $kind)))))
+        (local.set $shown (call $t.join (local.get $shown) (global.get $t.close)))
+        (local.set $list (i32.load offset=#{Layout.slot(1)} (local.get $list)))
+        (br $more)))
+    (call $dup (local.get $shown))
+    (local.get $shown))
+  (func $t.empty (result i32)
+    (call $t.keep (call $string_concat (i32.const 0) (i32.const 0))))
+  ;; `t.concat(list)`: `$string_concat` of up to 16 parts.
+  (func $t.concat (param $list i32) (result i32)
+    (local $at i32)
+    (local.set $at (global.get $t.parts))
+    (block $end
+      (loop $more
+        (br_if $end (i32.eqz (local.get $list)))
+        (i32.store (local.get $at) (i32.load offset=#{Layout.slot(0)} (local.get $list)))
+        (local.set $at (i32.add (local.get $at) (i32.const 4)))
+        (local.set $list (i32.load offset=#{Layout.slot(1)} (local.get $list)))
+        (br $more)))
+    (call $string_concat (global.get $t.parts)
+      (i32.shr_u (i32.sub (local.get $at) (global.get $t.parts)) (i32.const 2))))
+  ;; `t.message(result)`: the message of the pending defect, if the result is 0.
+  (func $t.message (param $result i64) (result i32)
+    (local $message i32)
+    (if (i32.eqz (i64.eqz (local.get $result))) (then (return (global.get $t.got))))
+    (local.set $message
+      (i32.load offset=#{MESSAGE} (call $t.keep (call $defect_take))))
+    (call $dup (local.get $message))
+    (local.get $message))
+  (func $t.show_array (param $array i32) (result i32)
+    (call $t.keep (call $t.show_list
+      (call $t.keep (call $array_to_list (local.get $array))) (i32.const 0))))
+  ;; `t.set(array, index, value, shared)`: sets an element of a copy with one reference, or with two
+  ;; if `shared`, and says whether the result is the same object.
+  (func $t.set (param $array i32) (param $index i32) (param $value i64) (param $shared i32)
+    (result i32)
+    (local $new i32) (local $text i32)
+    (local.set $array
+      (call $array_slice (local.get $array) (i32.const 0) (i32.const #{MAX_INT})))
+    (if (local.get $shared) (then
+      (call $dup (call $t.keep (local.get $array)))))
+    (local.set $new (call $t.keep
+      (call $array_set (local.get $array) (local.get $index) (local.get $value))))
+    (if (i32.eqz (local.get $new)) (then (return (call $t.message (i64.const 0)))))
+    (local.set $text (call $t.join
+      (select (global.get $t.same) (global.get $t.copy)
+        (i32.eq (local.get $new) (local.get $array)))
+      (call $t.show_array (local.get $new))))
+    (if (local.get $shared) (then
+      (local.set $text (call $t.join (local.get $text) (global.get $t.before)))
+      (local.set $text
+        (call $t.join (local.get $text) (call $t.show_array (local.get $array))))))
+    (call $dup (local.get $text))
+    (local.get $text))
+  """

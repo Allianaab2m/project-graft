@@ -1,187 +1,74 @@
-## The state of the parser and the primitives the grammar is written with. Follows `parser.rs` and
-## `grammar.rs` of the reference implementation.
+## The state of the parser and the primitives the grammar is written with.
 ##
-## The grammar functions read and advance the state through `State[Parser]`. The parser does not
-## build the tree; it appends events, and `Sink` builds the tree and inserts trivia.
-##
-## The reference implementation patches its event list in place: completing a node overwrites
-## the placeholder it opened with, and wrapping a completed node in a new parent writes an offset
-## into the child's start event. Here events are only appended. A node opens with `Open(id)` for
-## the id of its marker; the kind of each completed marker and the parent attached later by
-## `precede` are kept in maps by id, which the sink looks up. An `Open` without a kind is an
-## abandoned marker and never reaches the tree.
+## The grammar functions read and advance the state through `State[Parser]`. The reference
+## implementation records events, patches them in place when a node gets a parent later, and
+## builds the tree from them in another pass. Here a completed node is one entry of the flat tree
+## (`Tree.Tree`), appended after its children: a marker only remembers how many nodes and tokens
+## were read when it was opened, so wrapping a completed node in a parent needs no patch, reading
+## ahead and going back drops the entries since then, and no pass follows the grammar.
 import Std.Array.{Array}
-import Std.Map.{Map}
+import Std.Bytes.{Bytes}
 import Std.State.{State}
-import Source.{slice}
-import Tree.{NodeKind, Error, Literal, String, Interp}
-import Token.{
-  Kind,
-  Token,
-  describe,
-  is_trivia,
-  Newline,
-  NewlineCont,
-  DocComment,
-  LowerName,
-  StringQuote,
-  TripleQuote,
-  StringText,
-  InterpStart,
-  InterpEnd,
-  FnKw,
-  PubKw,
-  SuspendKw,
-  OpaqueKw,
-  TypeKw,
-  EnumKw,
-  ErrorKw,
-  ConstKw,
-  EffectKw,
-  HandlerKw,
-  LayerKw,
-  TraitKw,
-  ImplKw,
-  ImportKw,
-  At,
-  LParen,
-  LBrace,
-  RBrace,
-  Comma,
-  Eof,
-}
+import Continuation.{Marked}
+import Source.{byte, is_text}
+import Token.{Kind, Tokens, describe, is_trivia}
+import Tree.{NodeKind, Entry, Tree, Diagnostic, takes_doc}
 
-const TAB = 0x09
-const LF = 0x0A
-const SPACE = 0x20
-
-pub enum Event {
-  ## Opens the node of the marker `id`, if the marker was completed.
-  Open(id: Int)
-  ## Moves the next significant token into the current node.
-  Bump
-  ## Closes the current node.
-  Close
-  ## A diagnostic at the next significant token.
-  Report(code: String, message: String)
-}
-
-## A token that is not trivia, with what the grammar needs to know of the trivia before it.
-pub type ParserToken(
-  kind: Kind,
-  start: Int,
-  end: Int,
-  ## There is a newline since the previous token, continuation newlines (trivia) included.
-  line_start: Bool,
-  ## There is a doc comment `##` since the previous token.
-  doc_before: Bool,
-)
+const TAB: Int = 0x09
+const LF: Int = 0x0A
+const SPACE: Int = 0x20
 
 pub type Parser(
-  src: Array[Int],
-  tokens: Array[ParserToken],
+  src: Bytes,
+  input: Marked,
+  ## The position among the significant tokens.
   pos: Int,
+  ## The completed nodes, newest first, and their number.
+  nodes: List[Entry],
+  count: Int,
   ## Newest first.
-  events: List[Event],
-  next_id: Int,
-  ## The kind of each completed marker.
-  kinds: Map[Int, NodeKind],
-  ## The parent that `precede` attached to a completed marker.
-  parents: Map[Int, Int],
+  diagnostics: List[Diagnostic],
   ## Reading the parameter list of an anonymous function outside any bracket opened inside it.
   ## There a `|` closes the list instead of joining an error set (`[grammar.expr]`).
   in_closure_params: Bool,
-  ## Every `{` of the input has a matching `}` and every `}` a matching `{`. Then the grammar alone
-  ## decides where a block ends.
-  braces_balance: Bool,
+  ## The positions of names `ensure` at the start of a statement that were found not to start an
+  ## ensure statement. Finding it out reads the statement, so without this a statement inside
+  ## others would be read again for each of them.
+  names_ensure: List[Int],
 )
 
-## An open node.
-pub type Marker(id: Int)
+## An open node: the number of nodes completed and the position when it was opened. A marker that
+## is never completed leaves nothing in the tree.
+pub type Marker(count: Int, pos: Int)
 
 ## A completed node, which `precede` can wrap in a parent.
-pub type Completed(id: Int)
-
-## Tokens that start a declaration. Error recovery stops at one at the start of a line instead of
-## skipping it.
-const DECL_START = [
-  FnKw,
-  PubKw,
-  SuspendKw,
-  OpaqueKw,
-  TypeKw,
-  EnumKw,
-  ErrorKw,
-  ConstKw,
-  EffectKw,
-  HandlerKw,
-  LayerKw,
-  TraitKw,
-  ImplKw,
-  ImportKw,
-  At,
-]
-
-## `tokens` are all the tokens of `src`, trivia included.
-pub fn new(src: Array[Int], tokens: List[Token]) -> Parser {
-  significant = significant_tokens(tokens, True, False, [])
-  Parser(
-    src:,
-    tokens: Array.from_list(significant),
-    pos: 0,
-    events: [],
-    next_id: 0,
-    kinds: Map.empty(),
-    parents: Map.empty(),
-    in_closure_params: False,
-    braces_balance: braces_balance(significant, 0),
-  )
-}
-
-fn significant_tokens(
-  tokens: List[Token],
-  line_start: Bool,
-  doc_before: Bool,
-  acc: List[ParserToken],
-) -> List[ParserToken] {
-  tokens match {
-    [] -> acc.reverse()
-    [t, ..rest] -> {
-      starts = line_start || t.kind == NewlineCont
-      doc = doc_before || t.kind == DocComment
-      if is_trivia(t.kind) {
-        significant_tokens(rest, starts, doc, acc)
-      } else {
-        token = ParserToken(t.kind, t.start, t.end, starts, doc)
-        significant_tokens(rest, t.kind == Newline, False, [token, ..acc])
-      }
-    }
-  }
-}
-
-fn braces_balance(tokens: List[ParserToken], depth: Int) -> Bool {
-  tokens match {
-    [] -> depth == 0
-    [t, ..rest] -> {
-      next = if t.kind == LBrace {
-        depth + 1
-      } else if t.kind == RBrace {
-        depth - 1
-      } else {
-        depth
-      }
-      if next < 0 { False } else { braces_balance(rest, next) }
-    }
-  }
-}
+pub type Completed(marker: Marker)
 
 pub fn parser() -> Parser uses { State[Parser] } {
-  (use State[Parser]).get()
+  st <- State[Parser]
+  st.get()
 }
 
-fn update(f: fn(Parser) -> Parser) -> () uses { State[Parser] } {
-  st = use State[Parser]
+fn update(f: fn(Parser) -> Parser fails {} uses {}) -> () uses { State[Parser] } {
+  st <- State[Parser]
   st.set(f(st.get()))
+}
+
+## Goes back to `saved`, a state read with `parser` before, forgetting what was read since,
+## diagnostics included.
+pub fn rewind(saved: Parser) -> () uses { State[Parser] } {
+  st <- State[Parser]
+  st.set(saved)
+}
+
+## Whether the name `ensure` here was found not to start an ensure statement.
+pub fn is_name_ensure() -> Bool uses { State[Parser] } {
+  p = parser()
+  p.names_ensure.any(|n| n == p.pos)
+}
+
+pub fn set_name_ensure() -> () uses { State[Parser] } {
+  update(|p| Parser(names_ensure: [p.pos, ..p.names_ensure], ..p))
 }
 
 ## Runs `f` with `in_closure_params` set to `value`, then restores it.
@@ -199,7 +86,7 @@ pub fn in_closure_params() -> Bool uses { State[Parser] } {
 }
 
 pub fn braces_balanced() -> Bool uses { State[Parser] } {
-  parser().braces_balance
+  parser().input.braces_balance
 }
 
 ## The number of tokens read, used to check that a grammar function advanced.
@@ -207,21 +94,23 @@ pub fn position() -> Int uses { State[Parser] } {
   parser().pos
 }
 
-fn token_at(n: Int) -> Option[ParserToken] uses { State[Parser] } {
+## The index among all the tokens of the `n`-th token ahead that is not trivia.
+fn index_of(n: Int) -> Option[Int] uses { State[Parser] } {
   p = parser()
-  p.tokens.get(p.pos + n)
+  p.input.significant.get(p.pos + n)
 }
 
 pub fn nth(n: Int) -> Kind uses { State[Parser] } {
-  token_at(n) match {
-    Some(t) -> t.kind
-    None    -> Eof
+  p = parser()
+  p.input.significant.get(p.pos + n) match {
+    Some(i) -> Token.kind_at(p.input.tokens, i)
+    None    -> Kind.Eof
   }
 }
 
 ## The position of the first token from `n` ahead that is not a Newline.
 pub fn newlines_from(n: Int) -> Int uses { State[Parser] } {
-  if nth(n) == Newline { newlines_from(n + 1) } else { n }
+  if nth(n) == Kind.Newline { newlines_from(n + 1) } else { n }
 }
 
 pub fn current() -> Kind uses { State[Parser] } {
@@ -233,14 +122,19 @@ pub fn at(kind: Kind) -> Bool uses { State[Parser] } {
 }
 
 pub fn at_eof() -> Bool uses { State[Parser] } {
-  at(Eof)
+  at(Kind.Eof)
 }
 
 ## Contextual words (`fails` and so on) lex as LowerName, so they are told apart by text.
 pub fn nth_at_contextual_kw(n: Int, kw: String) -> Bool uses { State[Parser] } {
-  token_at(n) match {
-    Some(t) if t.kind == LowerName -> slice(parser().src, t.start, t.end) == kw
-    _                              -> False
+  index_of(n) match {
+    Some(i) -> {
+      p = parser()
+      all = p.input.tokens
+      (Token.kind_at(all, i) == Kind.LowerName
+        && is_text(p.src, Token.start_at(all, i), Token.start_at(all, i + 1), kw))
+    }
+    None -> False
   }
 }
 
@@ -248,17 +142,56 @@ pub fn at_contextual_kw(kw: String) -> Bool uses { State[Parser] } {
   nth_at_contextual_kw(0, kw)
 }
 
+## Whether there is a newline since the previous token, continuation newlines (trivia) included.
 pub fn at_line_start() -> Bool uses { State[Parser] } {
-  token_at(0) match {
-    Some(t) -> t.line_start
-    None    -> False
+  index_of(0).map(|i| starts_line(parser().input.tokens, i - 1)).or(False)
+}
+
+fn starts_line(tokens: Tokens, i: Int) -> Bool {
+  kind = if i < 0 { Kind.Newline } else { Token.kind_at(tokens, i) }
+  if kind == Kind.Newline || kind == Kind.NewlineCont {
+    True
+  } else {
+    is_trivia(kind) && starts_line(tokens, i - 1)
   }
 }
 
 pub fn at_doc_comment() -> Bool uses { State[Parser] } {
-  token_at(0) match {
-    Some(t) -> t.doc_before
-    None    -> False
+  index_of(0).map(|i| doc_before(parser().input.tokens, i - 1, -1) >= 0).or(False)
+}
+
+## The first of the doc comments `##` in the trivia that ends at `i`, or `found`.
+fn doc_before(tokens: Tokens, i: Int, found: Int) -> Int {
+  kind = if i < 0 { Kind.Eof } else { Token.kind_at(tokens, i) }
+  if kind == Kind.DocComment {
+    doc_before(tokens, i - 1, i)
+  } else if is_trivia(kind) {
+    doc_before(tokens, i - 1, found)
+  } else {
+    found
+  }
+}
+
+## Whether `kind` starts a declaration. Error recovery stops at one at the start of a line instead
+## of skipping it.
+fn starts_decl(kind: Kind) -> Bool {
+  kind match {
+    Kind.FnKw      -> True
+    Kind.PubKw     -> True
+    Kind.SuspendKw -> True
+    Kind.OpaqueKw  -> True
+    Kind.TypeKw    -> True
+    Kind.EnumKw    -> True
+    Kind.ErrorKw   -> True
+    Kind.ConstKw   -> True
+    Kind.EffectKw  -> True
+    Kind.HandlerKw -> True
+    Kind.LayerKw   -> True
+    Kind.TraitKw   -> True
+    Kind.ImplKw    -> True
+    Kind.ImportKw  -> True
+    Kind.At        -> True
+    _              -> False
   }
 }
 
@@ -268,48 +201,55 @@ pub fn at_doc_comment() -> Bool uses { State[Parser] } {
 ## recovery from a broken declaration finds the next one.
 pub fn at_decl_start() -> Bool uses { State[Parser] } {
   kind = current()
-  at_line_start() && List.any(DECL_START, |k| k == kind) && !(kind == FnKw && nth(1) == LParen)
+  # The kind first: it rules out most tokens.
+  if kind == Kind.LowerName {
+    at_pure_fn() && at_line_start()
+  } else {
+    (starts_decl(kind) && !(kind == Kind.FnKw && nth(1) == Kind.LParen) && at_line_start())
+  }
+}
+
+## At `pure fn` or `pure suspend fn`: elsewhere `pure` is a name (`[kw.contextual]`).
+pub fn at_pure_fn() -> Bool uses { State[Parser] } {
+  next = nth(1)
+  ((next == Kind.FnKw || (next == Kind.SuspendKw && nth(2) == Kind.FnKw))
+    && at_contextual_kw("pure"))
 }
 
 ## At the start of a declaration other than `fn` and `suspend`, at the start of a line. Items in
 ## a declaration body start with `fn` at the start of a line, so inside a body this is the
 ## recovery sync point.
 pub fn at_top_decl_start() -> Bool uses { State[Parser] } {
-  at_decl_start() && !at(FnKw) && !at(SuspendKw)
+  kind = current()
+  (at_decl_start() && kind != Kind.FnKw && kind != Kind.SuspendKw && kind != Kind.LowerName)
 }
 
 ## The width of the leading spaces and tabs of the current token's line.
 pub fn line_indent() -> Int uses { State[Parser] } {
-  token_at(0) match {
+  index_of(0) match {
     None -> 0
-    Some(t) -> {
-      src = parser().src
-      indent_from(src, line_start_before(src, t.start))
+    Some(i) -> {
+      p = parser()
+      indent_from(p.src, line_start_before(p.src, Token.start_at(p.input.tokens, i)), 0)
     }
   }
 }
 
-fn line_start_before(src: Array[Int], offset: Int) -> Int {
-  if offset == 0 || src.get(offset - 1) == Some(LF) {
+fn line_start_before(src: Bytes, offset: Int) -> Int {
+  if offset == 0 || byte(src, offset - 1) == LF {
     offset
   } else {
     line_start_before(src, offset - 1)
   }
 }
 
-fn indent_from(src: Array[Int], start: Int) -> Int {
-  src.get(start) match {
-    Some(c) if c == SPACE || c == TAB -> indent_from(src, start + 1) + 1
-    _                                 -> 0
-  }
-}
-
-fn push(event: Event) -> () uses { State[Parser] } {
-  update(|p| Parser(events: [event, ..p.events], ..p))
+fn indent_from(src: Bytes, start: Int, width: Int) -> Int {
+  c = byte(src, start + width)
+  if c == SPACE || c == TAB { indent_from(src, start, width + 1) } else { width }
 }
 
 pub fn bump() -> () uses { State[Parser] } {
-  update(|p| Parser(pos: p.pos + 1, events: [Bump, ..p.events], ..p))
+  update(|p| Parser(pos: p.pos + 1, ..p))
 }
 
 pub fn eat(kind: Kind) -> Bool uses { State[Parser] } {
@@ -325,13 +265,33 @@ pub fn expect(kind: Kind) -> Bool uses { State[Parser] } {
   if eat(kind) {
     True
   } else {
-    report("E0110", "expected #{describe(kind)}")
+    report("E1101", "expected #{describe(kind)}")
     False
   }
 }
 
+## Reports a diagnostic at the next significant token, or at the end of the source.
 pub fn report(code: String, message: String) -> () uses { State[Parser] } {
-  push(Report(code, message))
+  report_at(code, message, None)
+}
+
+pub fn report_help(code: String, message: String, help: String) -> () uses { State[Parser] } {
+  report_at(code, message, Some(help))
+}
+
+fn report_at(code: String, message: String, help: Option[String]) -> () uses { State[Parser] } {
+  p = parser()
+  index = token_index(p)
+  tokens = p.input.tokens
+  end = if index < Token.count(tokens) { index + 1 } else { index }
+  d = Diagnostic(code, Token.start_at(tokens, index), Token.start_at(tokens, end), message, help)
+  st <- State[Parser]
+  st.set(Parser(diagnostics: [d, ..p.diagnostics], ..p))
+}
+
+## The index among all the tokens of the next significant token, or the number of tokens.
+fn token_index(p: Parser) -> Int {
+  p.input.significant.get(p.pos).or(Token.count(p.input.tokens))
 }
 
 ## Reports a diagnostic, and unless the next token is in `recovery`, wraps one token in Error and
@@ -340,22 +300,52 @@ pub fn err_recover(code: String, message: String, recovery: List[Kind]) -> ()
   uses { State[Parser] } {
   report(code, message)
   kind = current()
-  if !(kind == Eof || recovery.any(|k| k == kind) || at_decl_start()) {
+  if !(kind == Kind.Eof || recovery.any(|k| k == kind) || at_decl_start()) {
     m = start()
     bump()
-    finish(m, Error)
+    finish(m, NodeKind.Error)
   }
 }
 
 pub fn start() -> Marker uses { State[Parser] } {
-  id = parser().next_id
-  update(|p| Parser(events: [Open(id), ..p.events], next_id: id + 1, ..p))
-  Marker(id)
+  p = parser()
+  Marker(p.count, p.pos)
 }
 
+## Completes the node opened at `m`.
+##
+## Trivia right before a node stays outside it, except that a doc comment and what follows it go
+## inside a node that takes a doc comment. A node without tokens sits before the next significant
+## token.
 pub fn complete(m: Marker, kind: NodeKind) -> Completed uses { State[Parser] } {
-  update(|p| Parser(kinds: p.kinds.insert(m.id, kind), events: [Close, ..p.events], ..p))
-  Completed(m.id)
+  p = parser()
+  (first, end) = if p.pos == m.pos {
+    index = token_index(p)
+    (index, index)
+  } else {
+    first = p.input.significant.get(m.pos) match {
+      Some(i) -> if takes_doc(kind) { doc_before(p.input.tokens, i - 1, i) } else { i }
+      None    -> 0
+    }
+    last = p.input.significant.get(p.pos - 1) match {
+      Some(i) -> i + 1
+      None    -> 0
+    }
+    # An empty last child may sit after trivia.
+    end = if p.count == m.count {
+      last
+    } else {
+      p.nodes match {
+        [child, ..] -> Int.max(last, child.end)
+        []          -> last
+      }
+    }
+    (first, end)
+  }
+  entry = Entry(kind, first, end, size: p.count - m.count + 1)
+  st <- State[Parser]
+  st.set(Parser(nodes: [entry, ..p.nodes], count: p.count + 1, ..p))
+  Completed(m)
 }
 
 ## `complete` for a node nothing wraps later.
@@ -364,16 +354,14 @@ pub fn finish(m: Marker, kind: NodeKind) -> () uses { State[Parser] } {
   ()
 }
 
-## Wraps a completed node in a new parent. Used for bindings `pattern = expr` and binary
+## Opens a parent that wraps a completed node. Used for bindings `pattern = expr` and binary
 ## operators.
-pub fn precede(c: Completed) -> Marker uses { State[Parser] } {
-  parent = start()
-  update(|p| Parser(parents: p.parents.insert(c.id, parent.id), ..p))
-  parent
+pub fn precede(c: Completed) -> Marker {
+  c.marker
 }
 
 pub fn skip_newlines() -> () uses { State[Parser] } {
-  if eat(Newline) { skip_newlines() }
+  if eat(Kind.Newline) { skip_newlines() }
 }
 
 ## A comma-separated list from `open` to `close`, with an optional trailing comma. Newlines inside
@@ -389,7 +377,7 @@ pub fn delimited(open: Kind, close: Kind, element: fn() -> () fails {} uses { St
       # A `|` inside brackets is not the end of a closure's parameter list.
       with_closure_params(False, element)
       skip_newlines()
-      if eat(Comma) {
+      if eat(Kind.Comma) {
         skip_newlines()
         elements()
       }
@@ -405,12 +393,12 @@ pub fn delimited(open: Kind, close: Kind, element: fn() -> () fails {} uses { St
 
 ## A literal. Interpolation contents are read with `interp`.
 pub fn literal(interp: fn() -> () uses { State[Parser] }) -> Completed uses { State[Parser] } {
-  if at(StringQuote) || at(TripleQuote) {
+  if at(Kind.StringQuote) || at(Kind.TripleQuote) {
     string(interp)
   } else {
     m = start()
     bump()
-    complete(m, Literal)
+    complete(m, NodeKind.Literal)
   }
 }
 
@@ -423,29 +411,42 @@ fn string(interp: fn() -> () uses { State[Parser] }) -> Completed uses { State[P
   bump()
   string_parts(interp)
   eat(quote)
-  complete(m, String)
+  complete(m, NodeKind.String)
 }
 
 fn string_parts(interp: fn() -> () uses { State[Parser] }) -> () uses { State[Parser] } {
-  if at(StringText) {
+  if at(Kind.StringText) {
     bump()
     string_parts(interp)
-  } else if at(InterpStart) {
+  } else if at(Kind.InterpStart) {
     i = start()
     bump()
     interp()
-    eat(InterpEnd)
-    finish(i, Interp)
+    eat(Kind.InterpEnd)
+    finish(i, NodeKind.Interp)
     string_parts(interp)
   }
 }
 
-## Runs the grammar `root` over `tokens`, all the tokens of `src`, and returns the final state.
+## Runs the grammar `root` over the tokens of `src`. Returns the tree, whose root holds every token,
+## and the diagnostics in the order they were reported.
 pub fn run(
-  src: Array[Int],
-  tokens: List[Token],
-  root: fn() -> () uses { State[Parser] },
-) -> Parser {
-  (_, p) = State.run(new(src, tokens), root)
-  p
+  src: Bytes,
+  input: Marked,
+  root: fn() -> () fails {} uses { State[Parser] },
+) -> (Tree, List[Diagnostic]) {
+  initial = Parser(
+    src:,
+    input:,
+    pos: 0,
+    nodes: [],
+    count: 0,
+    diagnostics: [],
+    in_closure_params: False,
+    names_ensure: [],
+  )
+  (_, p) = State.run(initial, root)
+  whole = Entry(NodeKind.Root, 0, Token.count(input.tokens), p.count + 1)
+  nodes = Array.from_list([whole, ..p.nodes].reverse())
+  (Tree(src:, tokens: input.tokens, nodes:), p.diagnostics.reverse())
 }

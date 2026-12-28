@@ -1,0 +1,599 @@
+## Solves the inclusion constraints on E and R of a group of definitions, and reports those that do not
+## hold (`[type.rules]`). Follows `solve_errors` and `check_subsets` of the reference type checker.
+##
+## The solution is the least one. The reference visits every set variable in the order they were made until
+## nothing changes. Here a variable is visited again only when a set it takes from has grown, in the same
+## order, so that where a capability first entered a set, which E4405 reports, is the same.
+import IntMap
+import IntMap.{IntMap}
+import Std.State.{State}
+import Blame
+import BodyState.{
+  Body,
+  Env,
+  Group,
+  InConst,
+  InDeclared,
+  RowDiff,
+  Rows,
+  def_params,
+  group,
+  rows,
+  upd_group,
+  upd_rows,
+}
+import Facts.{
+  Findings,
+  TyDiag,
+  item_of,
+  kind_of,
+  pat_of,
+  name_of,
+  problem,
+  report,
+  show_errors,
+  show_uses,
+  warning,
+  with_help,
+  with_note,
+}
+import Hir.{ConstKind, IConst, Span}
+import Infer
+import Infer.{
+  Closed,
+  Coerce,
+  HandlerOp,
+  Infer,
+  Instance,
+  LayerArg,
+  LocalFnBody,
+  MemberInit,
+  Origin,
+  Release,
+  Subset,
+  add_subset_of,
+  resolve_row,
+  same_tag,
+  shallow_resolve,
+}
+import Leaks.{origin_span, push_leak}
+import Rows.{removes}
+import Ty.{
+  CapId,
+  Caps,
+  EMPTY_ROW,
+  Effects,
+  Errors,
+  NamedCap,
+  RCap,
+  RTag,
+  RVar,
+  Row,
+  RowElem,
+  SetKind,
+  Tag,
+  Ty,
+  TyFn,
+  TyList,
+  TyNamed,
+  TySet,
+  TyTuple,
+  caps_of,
+  contains,
+  effect_tag,
+  insert,
+  is_quantified,
+  names_as_effects,
+  row_vars,
+  substitute_row,
+  tags,
+  var_row,
+}
+import Tylower.{OPERATORS_NOTE}
+
+## Whether a set of `kind` has the element `e` of another. Tags are compared with their type arguments,
+## which are unified if they are not known yet. A capability is only in a set that has the same
+## capability: it is not widened to its effect. The name of an effect inside its provider is the name of
+## the effect.
+fn has_elem(kind: SetKind, row: Row, e: RowElem) -> Bool uses { State[Infer] } {
+  named = |c: Ty.CapElem| c.id match {
+    NamedCap(_, _) -> True
+    _              -> False
+  }
+  (e, kind) match {
+    # In a capability set the name of an effect is the effect, whatever its type arguments.
+    (RTag(t), Caps) -> row.elems.any(|r| {
+      r match {
+        RTag(u) -> u.def == t.def
+        RCap(c) -> named(c) && c.tag.def == t.def
+        _       -> False
+      }
+    })
+    (RTag(t), _) -> (
+      Infer.row_has_tag(row, t)
+        || caps_of(row).any(|c| named(c) && c.tag.def == t.def && same_tag(c.tag, t))
+    )
+    (RCap(c), Caps) where named(c) -> (contains(row, e) || tags(row).any(|t| t.def == c.tag.def))
+    (RCap(c), _) where named(c) -> contains(row, e) || Infer.row_has_tag(row, c.tag)
+    _ -> contains(row, e)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# The least solution
+
+## What a set variable has at least: an element without `minus`; the solution of a set variable, for one.
+type Lower(elem: RowElem, minus: List[RowElem], known_only: Bool, span: Option[Span])
+
+## The state of one round.
+type Round(
+  solution: IntMap[Row],
+  ## Where each capability first entered each set variable.
+  entered: IntMap[List[(CapId, Option[Span])]],
+  ## The same for the tags that record capabilities, newest first. Only those with a place.
+  tagged: List[(Int, Tag, Span)],
+)
+
+## Solves the constraints collected so far, and reports those that the solution does not satisfy. Later
+## `resolve` calls use the solution.
+##
+## Comparing tags with set type arguments (`Tasks[E, R]`), and placing the solved sets of the group's
+## definitions at the references to them, add constraints while solving, so it is done again until no new
+## constraint appears. A constraint already recorded is not added again, so the rounds end.
+pub fn solve(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  Infer.start_solving()
+  diffs = group().diffs.reverse()
+  upd_group(|s| Group(diffs: [], ..s))
+  solve_from(g, diffs)
+  Infer.finish_solving()
+  Infer.subsets().each(|c| check_subset(g, c))
+  check_unraised(g)
+  Blame.check_releases(g)
+}
+
+fn solve_from(g: Env, diffs: List[RowDiff]) -> () uses { State[Body], State[Infer] } {
+  count = Infer.subset_count()
+  solve_round(g, diffs)
+  place_instances()
+  if Infer.subset_count() != count { solve_from(g, diffs) }
+}
+
+## For each reference in the group to a definition whose E or R is inferred, the solved set with the type
+## and set arguments of the reference is contained in that of its type. The solution can name the type
+## parameters of the definition, which mean nothing where it is referred to.
+fn place_instances() -> () uses { State[Body], State[Infer] } {
+  group().instances.reverse().each(|s| {
+    placed = substitute_row(resolve_row(s.inferred), s.args, s.rows)
+    add_subset_of(s.kind, placed, var_row(s.instance), Instance)
+  })
+}
+
+fn add_lower(m: IntMap[List[Lower]], v: Int, lower: Lower) -> IntMap[List[Lower]] {
+  m.insert(v, [lower, ..m.get(v).or([])])
+}
+
+fn solve_round(g: Env, diffs: List[RowDiff]) -> () uses { State[Body], State[Infer] } {
+  # From the set variables, not from the solution of the previous round.
+  Infer.clear_row_solution()
+  begin: IntMap[List[Lower]] = IntMap.empty()
+  of_diffs = diffs.fold(
+    begin,
+    |m, d| add_lower(m, d.dst, Lower(RVar(d.src), d.minus, d.known_only, None)),
+  )
+  # `upper`: the set variables contained in a set without set variables, or in a declared set of a local
+  # fn that does not hold them. They do not become type parameters.
+  start: (IntMap[List[Lower]], IntMap[Bool]) = (of_diffs, IntMap.empty())
+  (found, upper) = Infer.subsets().fold(start, |(lowers, upper), c| {
+    sub = resolve_row(c.sub)
+    sup = resolve_row(c.sup)
+    into = if is_declared_local(c) { None } else { row_vars(sup).head() }
+    into match {
+      Some(v) -> {
+        minus = sup.elems.filter(|e| effect_tag(e).is_some())
+        span = c.origin match {
+          Coerce(at, _, _) -> at
+          _                -> None
+        }
+        added = sub.elems.fold(lowers, |m, e| {
+          if has_elem(c.kind, sup, e) { m } else { add_lower(m, v, Lower(e, minus, False, span)) }
+        })
+        (added, upper)
+      }
+      None -> {
+        compare_nested(g, c, sub, sup)
+        # The sets of the parameters of a local fn, which its body uses through them, are not bounded by
+        # its declared set.
+        bounded = row_vars(sub).filter(|v| !contains(sup, RVar(v)))
+        (lowers, bounded.fold(upper, |m, v| m.insert(v, True)))
+      }
+    }
+  })
+  lowers = found.map_values(|ls| ls.reverse())
+  # The set variables that become type parameters stand for themselves.
+  first: IntMap[Row] = IntMap.empty()
+  solution = parameter_vars().fold(first, |m, v| {
+    if lowers.contains(v) || upper.contains(v) { m } else { m.insert(v, var_row(v)) }
+  })
+  none: IntMap[List[Int]] = IntMap.empty()
+  users = lowers.fold(
+    none,
+    |m, v, ls| ls.fold(m, |acc, l| {
+      l.elem match {
+        RVar(w) -> acc.insert(w, [v, ..acc.get(w).or([])])
+        _       -> acc
+      }
+    }),
+  )
+  solved = grow(
+    lowers,
+    users,
+    lowers.map_values(|_| True),
+    IntMap.empty(),
+    Round(solution, rows().entered, []),
+  )
+  Infer.set_row_solution(solved.solution)
+  # The capabilities that a tag records in its set type arguments are known once those are solved. They
+  # entered where the first tag that records them did.
+  entered = solved.tagged.reverse().fold(solved.entered, |m, (v, tag, span)| {
+    caps = tag.args.flat_map(|a| {
+      a match {
+        TySet(Caps, r) -> caps_of(resolve_row(r))
+        _              -> []
+      }
+    })
+    caps.fold(
+      m,
+      |acc, c| if place_of(acc, v, c.id).is_some() {
+        acc
+      } else {
+        acc.insert(v, [(c.id, Some(span)), ..acc.get(v).or([]).filter(|(id, _)| id != c.id)])
+      },
+    )
+  })
+  upd_rows(|r| Rows(entered:, ..r))
+}
+
+fn place_of(m: IntMap[List[(CapId, Option[Span])]], v: Int, id: CapId) -> Option[Span] {
+  m.get(v).or([]).find(|(c, _)| c == id).and_then(|(_, span)| span)
+}
+
+## Visits the set variables in `now`, in order, and then those in `next`, until none is left. A variable
+## that grew is visited again by those that take from it: in this pass if they come later.
+fn grow(
+  lowers: IntMap[List[Lower]],
+  users: IntMap[List[Int]],
+  now: IntMap[Bool],
+  next: IntMap[Bool],
+  r: Round,
+) -> Round uses { State[Infer] } {
+  first_key(now) match {
+    None -> if next.is_empty() { r } else { grow(lowers, users, next, IntMap.empty(), r) }
+    Some(v) -> {
+      (after, grew) = lowers.get(v).or([]).fold((r, False), |(acc, grew), l| {
+        take_lower(v, l, acc, grew)
+      })
+      begin: (IntMap[Bool], IntMap[Bool]) = (now.remove(v), next)
+      (rest, later) = if grew {
+        users.get(v).or([]).fold(begin, |(a, b), u| {
+          if u > v { (a.insert(u, True), b) } else { (a, b.insert(u, True)) }
+        })
+      } else {
+        begin
+      }
+      grow(lowers, users, rest, later, after)
+    }
+  }
+}
+
+fn first_key(m: IntMap[Bool]) -> Option[Int] {
+  IntMap.first(m).map(|(k, _)| k)
+}
+
+## Adds what `l` gives the set variable `v`.
+fn take_lower(v: Int, l: Lower, r: Round, grew: Bool) -> (Round, Bool) uses { State[Infer] } {
+  (atoms, from) = l.elem match {
+    RVar(w) -> (r.solution.get(w).or(EMPTY_ROW), Some(w))
+    e       -> (resolve_row(Row([e])), None)
+  }
+  atoms.elems.fold((r, grew), |(acc, was), a| {
+    old = acc.solution.get(v).or(EMPTY_ROW)
+    # What is there already is looked at first: comparing with `minus` costs more.
+    if contains(old, a) || (l.known_only && is_quantified(a)) || removes(l.minus, a) {
+      (acc, was)
+    } else {
+      solution = acc.solution.insert(v, insert(old, a))
+      next = a match {
+        RCap(c) -> {
+          known = acc.entered.get(v).or([])
+          entered = if known.any(|(id, _)| id == c.id) {
+            acc.entered
+          } else {
+            span = if l.span.is_some() {
+              l.span
+            } else {
+              from.and_then(|w| place_of(acc.entered, w, c.id))
+            }
+            acc.entered.insert(v, [(c.id, span), ..known])
+          }
+          Round(solution:, entered:, ..acc)
+        }
+        RTag(t) where records_caps(t) -> {
+          span = if l.span.is_some() {
+            l.span
+          } else {
+            from.and_then(|w| acc.tagged.find(|(u, k, _)| u == w && k == t).map(|(_, _, at)| at))
+          }
+          tagged = span.map(|at| [(v, t, at), ..acc.tagged]).or(acc.tagged)
+          Round(solution:, tagged:, ..acc)
+        }
+        _ -> Round(solution:, ..acc)
+      }
+      (next, True)
+    }
+  })
+}
+
+fn records_caps(t: Tag) -> Bool {
+  t.args.any(|a| {
+    a match {
+      TySet(Caps, _) -> True
+      _              -> False
+    }
+  })
+}
+
+## A tag with set type arguments is in a set when its sets are in those of the other tag. Comparing them
+## adds those constraints, so that they are solved and checked like the others.
+fn compare_nested(g: Env, c: Subset, sub: Row, sup: Row) -> () uses { State[Infer] } {
+  nested = sub.elems.any(|e| {
+    effect_tag(e).map(
+      |t| t.args.any(|a| {
+        a match {
+          TySet(_, _) -> True
+          _           -> False
+        }
+      }),
+    ).or(False)
+  })
+  if nested {
+    (old_span, old_def) = Infer.site()
+    c.origin match {
+      Coerce(span, def, _) -> Infer.set_site(span, def)
+      origin               -> Infer.set_site(origin_span(g.x, origin), None)
+    }
+    sub.elems.each(|e| {
+      _ = has_elem(c.kind, sup, e)
+    })
+    Infer.set_site(old_span, old_def)
+  }
+}
+
+## Whether `c` contains the E or R of the body of a local fn in what is written for it (`[fn.local]`).
+##
+## The declared set also holds the sets of the parameters: those of capabilities, and the omitted E and R
+## of a function that the body can call. They are set variables, since a local fn is not generalized, but
+## stand for what the calls pass. So the body does not add to them, nor bound them: the constraint is only
+## checked.
+fn is_declared_local(c: Subset) -> Bool uses { State[Body] } {
+  c.origin match {
+    LocalFnBody(local) -> group().local_fns.get(local).map(|info| {
+      c.kind match {
+        Errors  -> info.fails_declared
+        Effects -> info.uses_written
+        Caps    -> False
+      }
+    }).or(False)
+    _ -> False
+  }
+}
+
+## The set variables in the E and R of the parameters of function type of the definitions inferred: what
+## a caller chooses.
+fn parameter_vars() -> List[Int] uses { State[Body], State[Infer] } {
+  begin: List[Int] = []
+  group().pending.reverse().fold(begin, |acc, p| negative(p.ty, True, acc))
+}
+
+fn negative(ty: Ty, positive: Bool, out: List[Int]) -> List[Int] uses { State[Infer] } {
+  shallow_resolve(ty) match {
+    TyFn(f) -> {
+      own = if positive { out } else { row_vars(f.uses).append(out).append(row_vars(f.fails)) }
+      negative(f.ret, positive, f.params.fold(own, |acc, p| negative(p, !positive, acc)))
+    }
+    # The type arguments of named types count as both.
+    TyNamed(_, args) -> args.fold(out, |acc, a| negative(a, True, negative(a, False, acc)))
+    TySet(_, row)    -> if positive { out } else { row_vars(row).append(out) }
+    TyList(elem)     -> negative(elem, positive, out)
+    TyTuple(elems)   -> elems.fold(out, |acc, e| negative(e, positive, acc))
+    _                -> out
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Checking
+
+## Reports a constraint that the solution does not satisfy.
+fn check_subset(g: Env, c: Subset) -> () uses { State[Body], State[Infer], State[Findings] } {
+  sub = resolve_row(c.sub)
+  if !sub.elems.is_empty() {
+    sup = resolve_row(c.sup)
+    missing = sub.elems.filter(|e| !has_elem(c.kind, sup, e))
+    if !missing.is_empty() {
+      c.kind match {
+        Caps    -> report_caps(g, c, sup, missing)
+        Errors  -> report_missing(g, c, sub, sup, missing)
+        Effects -> report_missing(g, c, sub, sup, names_as_effects(Row(missing)).elems)
+      }
+    }
+  }
+}
+
+fn is_cap(e: RowElem) -> Bool {
+  e match {
+    RCap(_) -> True
+    _       -> False
+  }
+}
+
+fn report_missing(g: Env, c: Subset, sub: Row, sup: Row, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  # A capability that leaves the body of a definition, or that is in the R of a function value where only
+  # its effect is expected, does not fit by itself.
+  caps = caps_of(Row(missing))
+  others = missing.filter(|e| !is_cap(e))
+  c.origin match {
+    Coerce(span, def, swapped) -> {
+      (expected, found) = if swapped { (sub, sup) } else { (sup, sub) }
+      if c.kind == Errors && caps.is_empty() {
+        params = def.map(|d| def_params(g, d)).or([])
+        shown = |row: Row| show_errors(g.x, params, row)
+        push_mismatch(
+          problem(
+            span,
+            "E3201",
+            "error set mismatch: expected `fails #{shown(expected)}`, found `fails #{shown(found)}`",
+          ),
+        )
+      } else {
+        widened = caps.any(|k| tags(sup).any(|t| t.def == k.tag.def))
+        effect_mismatch(g, span, def, expected, found, widened)
+      }
+    }
+    origin -> {
+      if !caps.is_empty() {
+        span = origin_span(g.x, origin)
+        caps.each(|k| push_leak(g, k, span))
+      }
+      if !others.is_empty() { blame_missing(g, origin, c.kind, others) }
+    }
+  }
+}
+
+fn effect_mismatch(
+  g: Env,
+  span: Option[Span],
+  def: Option[Int],
+  expected: Row,
+  found: Row,
+  widened: Bool,
+) -> () uses { State[Body], State[Findings] } {
+  params = def.map(|d| def_params(g, d)).or([])
+  shown = |row: Row| show_uses(g.x, params, row)
+  help = Blame.module_of_external(g.x, found.elems) match {
+    Some(m) -> "`External` of `#{m}` is removed only in the handlers of `#{m}`"
+    None -> if widened {
+      "take the capability as a parameter `use E`, or capture it in a closure"
+    } else {
+      ""
+    }
+  }
+  push_mismatch(
+    with_help(
+      problem(
+        span,
+        "E4301",
+        "effect set mismatch: expected `uses #{shown(expected)}`, found `uses #{shown(found)}`",
+      ),
+      help,
+    ),
+  )
+}
+
+## Reports a mismatch of sets once. A written type compared with the declared one both ways gives a pair of
+## constraints, and when neither set contains the other both fail.
+fn push_mismatch(d: TyDiag) -> () uses { State[Body], State[Findings] } {
+  key = (d.span, d.message)
+  if !rows().mismatches.any(|k| k == key) {
+    upd_rows(|r| Rows(mismatches: [key, ..r.mismatches], ..r))
+    report(d)
+  }
+}
+
+fn blame_missing(g: Env, origin: Origin, kind: SetKind, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  is_errors = kind == Errors
+  origin match {
+    Infer.Body(def) -> if is_errors {
+      Blame.unhandled(g, def, missing)
+    } else {
+      context = if kind_of(g.x, def) == ConstKind { InConst } else { InDeclared }
+      Blame.effects_left(g, def, missing, context)
+    }
+    HandlerOp(h, index) -> if is_errors { Blame.unhandled_op(g, h, index, missing) }
+    Release(h)          -> Blame.release_fails(g, h, missing)
+    MemberInit(h)       -> Blame.unhandled_init(g, h, missing)
+    LayerArg(l, i, arg) -> if is_errors {
+      Blame.unhandled_arg(g, l, i, arg, missing)
+    } else {
+      Blame.arg_effects(g, l, i, arg, missing)
+    }
+    Closed(def) -> g.closed.get(def) match {
+      Some(context) -> Blame.effects_left(g, def, missing, context)
+      None          -> ()
+    }
+    LocalFnBody(local) -> if is_errors {
+      Blame.unhandled_local(g, local, missing)
+    } else {
+      Blame.local_effects(g, local, missing)
+    }
+    # These always hold: the sets on the other side are variables.
+    _                   -> ()
+  }
+}
+
+## Reports elements missing from a capability set: a capability that goes into a set fixed outside what
+## made it leaves it (E4405); a name or the set of a parameter is a mismatch of sets.
+fn report_caps(g: Env, c: Subset, sup: Row, missing: List[RowElem]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  span = origin_span(g.x, c.origin)
+  caps_of(Row(missing)).each(|k| push_leak(g, k, span))
+  others = missing.filter(|e| !is_cap(e))
+  if !others.is_empty() {
+    params = c.origin match {
+      Coerce(_, Some(d), _) -> def_params(g, d)
+      _                     -> []
+    }
+    (expected, found) = (show_uses(g.x, params, sup), show_uses(g.x, params, Row(others)))
+    report(
+      problem(span, "E3001", "capability set mismatch: expected `#{expected}`, found `#{found}`"),
+    )
+  }
+}
+
+## Warns when an arm of an `escape` catches an error that the inner expression cannot raise, and when an
+## arm `_` is on an expression without errors (W3201). Nothing is said if the E has a set with unknown
+## contents.
+fn check_unraised(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  r = rows()
+  known = |inner: Int| {
+    row = Blame.solved(inner, False)
+    if row.elems.length() == tags(row).length() { Some(tags(row)) } else { None }
+  }
+  never = |err: Int| "error `#{name_of(g.x, err)}` is never raised here"
+  r.named_rejoins.reverse().each(|(inner, span, err)| {
+    known(inner) match {
+      Some(raised) where !raised.any(|t| t.def == err) -> report(
+        with_note(warning(Some(span), "W3201", never(err)), OPERATORS_NOTE),
+      )
+      _ -> ()
+    }
+  })
+  r.escapes.reverse().each(|e| {
+    known(e.inner) match {
+      Some(raised) -> {
+        at = |pat: Int| Some(pat_of(g.x, pat).span)
+        e.wildcard match {
+          # The arm `_` does not catch a `break`.
+          Some(pat) where raised.all(|t| Some(t.def) == g.known.breaks) -> report(
+            warning(at(pat), "W3201", "no error is raised here"),
+          )
+          _ -> ()
+        }
+        e.caught.each(|(pat, err)| {
+          if !raised.any(|t| t.def == err) { report(warning(at(pat), "W3201", never(err))) }
+        })
+      }
+      None -> ()
+    }
+  })
+}

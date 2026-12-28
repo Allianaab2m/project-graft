@@ -1,0 +1,32 @@
+import Check.Ty.{PFloat, PInt64, PUInt, PUInt64}
+import Core.Ir.{VFloat, VInt, VWide}
+import Core.Mono.{MAny, MEvidence, MINT, MList, MNever, MPrim, MUNIT}
+import Text
+import Text.{Double, Ref, Void, Word32, Word64, repr}
+
+@test
+fn values_are_held_as_the_runtime_says() {
+  assert [MINT, MPrim(PUInt), MPrim(PInt64), MPrim(PFloat)].map(repr)
+    == [Word32, Word32, Word64, Double]
+  assert [MUNIT, MNever, MAny, MEvidence, MList(MINT)].map(repr) == [Void, Void, Ref, Ref, Ref]
+}
+
+@test
+fn numbers_at_the_ends_of_their_types_are_written() {
+  assert Text.number(VInt("-2147483648"), MINT) == "(-2147483647 - 1)"
+  assert Text.number(VInt("-5"), MINT) == "(-5)"
+  assert Text.number(VInt("4294967295"), MPrim(PUInt)) == "((int32_t)4294967295u)"
+  assert Text.number(VWide("-9223372036854775808"), MPrim(PInt64))
+    == "(-INT64_C(9223372036854775807) - 1)"
+  assert Text.number(VWide("18446744073709551615"), MPrim(PUInt64))
+    == "((int64_t)UINT64_C(18446744073709551615))"
+  assert Text.number(VFloat("2"), MPrim(PFloat)) == "2.0"
+}
+
+@test
+fn strings_are_written_as_their_bytes() {
+  assert Text.quoted("a\"b\\?\n") == "\"a\\042b\\134\\077\\012\""
+  assert Text.quoted("é") == "\"\\303\\251\""
+  assert Text.quoted("あ") == "\"\\343\\201\\202\""
+  assert Text.quoted("😀") == "\"\\360\\237\\230\\200\""
+}

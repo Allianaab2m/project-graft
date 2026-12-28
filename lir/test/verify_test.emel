@@ -1,0 +1,171 @@
+import Core.Ir.{BAdd, BDiv, NoWait, OpInt, VBool, VInt, VString}
+import Core.Mono.{MBOOL, MINT, MSTRING, MUNIT, Type}
+import Core.Typing.{Shapes}
+import Dump
+import Explicit
+import Low.{
+  ALit,
+  AVar,
+  Again,
+  Block,
+  Break,
+  Code,
+  Direct,
+  Fail,
+  Flow,
+  Function,
+  If,
+  Lands,
+  Let,
+  Module,
+  Operand,
+  Protect,
+  Repeat,
+  Return,
+  STRAIGHT,
+  Seq,
+  Stage,
+  Stmt,
+  Term,
+  ToCaller,
+  Unreachable,
+  VCall,
+  VPrim,
+  VRuntime,
+  Var,
+  Yield,
+}
+import Std.Map
+import Verify
+
+fn no_shapes() -> Shapes {
+  Shapes(
+    Map.empty(),
+    Map.empty(),
+    Map.empty(),
+    |_| None,
+    |_, _| [],
+    |_| None,
+    |_, _| None,
+    |of| of,
+    |ty| ty,
+    |_, _| False,
+  )
+}
+
+const X = Var("x", MINT)
+const Y = Var("y", MINT)
+
+fn int(digits: String) -> Operand {
+  ALit(VInt(digits), MINT)
+}
+
+fn add(to: Var, l: Operand) -> Stmt {
+  Let(Some(to), VPrim(BAdd, OpInt, l, int("1")), STRAIGHT)
+}
+
+fn module(stage: Stage, ret: Type, body: Seq) -> Module {
+  f = Function("f", "f", [X], ret, Code(body), False, False)
+  Module([f], stage, [], [], [], None, [], False)
+}
+
+fn problems(stmts: List[Stmt], end: Term) -> List[String] {
+  Verify.verify(module(Flow, MINT, Seq(stmts, end)), no_shapes())
+}
+
+fn ret(o: Operand) -> Term {
+  Return(Some(o))
+}
+
+@test
+fn a_sound_function_has_no_problems() {
+  assert problems([add(Y, AVar(X))], ret(AVar(Y))) == []
+}
+
+@test
+fn a_variable_is_defined_before_its_use_and_once() {
+  assert problems([], ret(AVar(Y))) == ["f: `y` is used before its definition"]
+  assert problems([add(Y, AVar(X)), add(Y, AVar(X))], ret(AVar(Y))) == ["f: `y` is defined twice"]
+  inside = If(
+    None,
+    ALit(VBool(True), MBOOL),
+    Seq([add(Y, AVar(X))], Yield(None)),
+    Seq([], Yield(None)),
+  )
+  assert problems([inside], ret(AVar(Y))) == ["f: `y` is used before its definition"]
+}
+
+@test
+fn values_have_the_types_that_they_are_used_as() {
+  assert problems([], ret(ALit(VString("a"), MSTRING)))
+    == ["f: what is returned is String, not Int"]
+  assert problems([], Return(None)) == ["f: what is returned is missing, a value of Int"]
+  call = |args: List[Operand]| Let(Some(Y), VCall(Direct("f"), args, NoWait), STRAIGHT)
+  assert problems([call([])], ret(AVar(Y))) == ["f: `f` gets 0 arguments, not 1"]
+  assert problems([call([ALit(VString("a"), MSTRING)])], ret(AVar(Y)))
+    == ["f: argument 0 of `f` is String, not Int"]
+  assert problems([], Fail(AVar(X))) == ["f: an error is Int, not ?"]
+}
+
+@test
+fn control_only_goes_to_what_is_around() {
+  assert problems([], Break("b", None)) == ["f: the block b is not around"]
+  assert problems([], Again("l", [])) == ["f: the loop l is not around"]
+  assert problems([], Yield(Some(AVar(X)))) == ["f: the body ends without a way out"]
+  turn = Repeat(None, "l", [Y], [AVar(X)], Seq([], Again("l", [])))
+  assert problems([turn], Unreachable) == ["f: the loop l gets 0 arguments, not 1"]
+}
+
+@test
+fn a_stage_has_only_what_it_allows() {
+  protect = Protect(None, Seq([], Yield(None)), Seq([], Yield(None)), "H")
+  m = module(Low.Explicit, MINT, Seq([protect], ret(AVar(X))))
+  assert Verify.verify(m, no_shapes()) == ["f: a cleanup that was not copied"]
+  panic = Let(None, VRuntime("$panic", [ALit(VString("a"), MSTRING)], NoWait), STRAIGHT)
+  early = module(Low.Explicit, MINT, Seq([panic], Unreachable))
+  assert Verify.verify(early, no_shapes()) == ["f: a defect without a landing"]
+}
+
+## The text of `f` with its ways out written.
+fn made_explicit(ret: Type, stmts: List[Stmt], end: Term) -> String {
+  m = Explicit.explicit(module(Low.Lifted, ret, Seq(stmts, end)))
+  wrong = Verify.verify(m, no_shapes())
+  if wrong == [] { Dump.module_text(m) } else { String.join(wrong, "\n") }
+}
+
+@test
+fn a_division_tests_its_divisor() {
+  by = |d: Operand| made_explicit(
+    MINT,
+    [Let(Some(Y), VPrim(BDiv, OpInt, int("7"), d), STRAIGHT)],
+    ret(AVar(Y)),
+  )
+  assert by(int("2")) == "f(x: Int) -> Int {\n  y: Int = 7 / 2\n  return y\n}\n"
+  assert by(AVar(X))
+    == "f(x: Int) -> Int defects {\n  zero%1: Bool = x == 0\n  if zero%1 {\n    $raise(\"division by zero\")\n    unwind\n  } else {\n    yield\n  }\n  y: Int = 7 / x\n  return y\n}\n"
+}
+
+@test
+fn a_cleanup_runs_on_every_way_out() {
+  clean = Seq([Let(None, VRuntime("$clean", [], NoWait), STRAIGHT)], Yield(None))
+  fails = Let(None, VCall(Direct("f"), [AVar(X)], NoWait), Lands(ToCaller, None, None))
+  raises = Let(None, VRuntime("$panic", [ALit(VString("a"), MSTRING)], NoWait), STRAIGHT)
+  leaves = Block(
+    None,
+    "b",
+    Seq([Protect(None, Seq([], Break("b", None)), clean, "H")], Unreachable),
+  )
+  count = |stmts: List[Stmt], end: Term| {
+    made_explicit(MUNIT, stmts, end).split("$clean()").length() - 1
+  }
+  # The normal end.
+  assert count([Protect(None, Seq([], Yield(None)), clean, "H")], Return(None)) == 1
+  # The end, a failure and, as `f` calls itself and fails with nothing else, no defect.
+  assert count([Protect(None, Seq([fails], Yield(None)), clean, "H")], Return(None)) == 2
+  # The defect only: the end is not reached.
+  assert count([Protect(None, Seq([raises], Unreachable), clean, "H")], Return(None)) == 1
+  assert count([leaves], Return(None)) == 1
+  # Those of both, from inside to outside, on both ways.
+  inner = Protect(None, Seq([fails], Yield(None)), clean, "I")
+  assert count([Protect(None, Seq([inner], Yield(None)), clean, "O")], Return(None)) == 4
+}

@@ -1,0 +1,725 @@
+## What must not suspend, and what must be pure (`[type.effect-bound]`, `[effect.decl]`). Follows
+## `body/suspend.rs`, `body/pure.rs` and `body/bound.rs` of the reference type checker.
+##
+## Function types have no mark for suspending. That a call may suspend is read from the effects in its R (an
+## effect with a `suspend fn`, or Async), and for an operation from its declaration. Call these once the
+## sets are solved.
+import Std.State.{State}
+import Blame.{field_effects, field_param, solved}
+import BodyState.{
+  Body,
+  ByBound,
+  ByCallback,
+  Env,
+  NonSuspending,
+  Required,
+  Rows,
+  SetObligation,
+  WaitingPart,
+  def_params,
+  entries_of,
+  fn_parts,
+  group,
+  insts_of,
+  later,
+  rows,
+  span_of,
+  type_of,
+  typed,
+  upd_rows,
+}
+import Display.{cap_param_name}
+import Dot.{callee_def}
+import Facts.{
+  Facts,
+  Findings,
+  TyDiag,
+  def_of,
+  expr_of,
+  external_module,
+  is_host_effect,
+  is_host_kind,
+  is_immediate_effect,
+  item_of,
+  kind_of,
+  local_of,
+  name_of,
+  prelude_def,
+  problem,
+  report,
+  res_def,
+  show_effects,
+  with_help,
+  without_pure,
+}
+import Hir.{
+  EBinary,
+  ECall,
+  EField,
+  EPath,
+  EUse,
+  EWith,
+  IFn,
+  IHandler,
+  IMember,
+  IOp,
+  LoopLocal,
+  MemberKind,
+  OpPipe,
+  ResDef,
+  ResLocal,
+  Span,
+  supplier,
+}
+import Infer.{Infer, resolve_row, shallow_resolve}
+import Layer.{FromMember, item_evaluated}
+import Refs.{parent_name}
+import Rows.{sub_exprs}
+import Signature.{external_callback, not_immediate, sig_of}
+import Ty.{
+  NamedCap,
+  PURE,
+  RBound,
+  RCap,
+  ROf,
+  RTag,
+  RVar,
+  Row,
+  RowElem,
+  Tag,
+  TyFn,
+  TyParam,
+  caps_of,
+  effect_tag,
+  tags,
+}
+import Tylower.{is_immediate_param}
+import Wording.{and_list, quoted_list}
+
+fn add(names: List[String], name: String) -> List[String] {
+  if names.any(|n| n == name) { names } else { names.append([name]) }
+}
+
+## `` effect `a` ``, or nothing without names.
+fn part(one: String, many: String, names: List[String]) -> List[String] {
+  if names.is_empty() { [] } else { [quoted_list(one, many, names)] }
+}
+
+## The capability that the set `e` stands for in `owner`: the name it is written with and its effects. It is
+## a parameter of the init in the init of a handler, a field elsewhere in the handler, and a parameter in a
+## function, whose type parameters are `params`.
+fn bound_cap(
+  g: Env,
+  owner: Int,
+  in_init: Bool,
+  params: List[TyParam],
+  e: RowElem,
+) -> Option[(String, List[Tag])] {
+  e match {
+    RBound(i) -> if in_init {
+      init = g.sigs.init_params.get(owner)
+      (init.and_then(|p| p.cap_names.get(i)), init.and_then(|p| p.cap_effects.get(i))) match {
+        (Some(name), Some(effects)) -> Some((name, effects))
+        _                           -> None
+      }
+    } else {
+      field_param(g, owner, e) match {
+        Some(p) -> Some(("self.#{cap_param_name(p.name)}", p.caps.or([])))
+        None -> params.get(i).and_then(|p| p.caps.map(|effects| (cap_param_name(p.name), effects)))
+      }
+    }
+    _ -> None
+  }
+}
+
+fn is_name(c: Ty.CapElem) -> Bool {
+  c.id match {
+    NamedCap(_, _) -> True
+    _              -> False
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Immediate
+
+## Checks the sets required to be Immediate (E4302), and that a callback of an external function uses
+## neither an effect of the program nor, unless it is `@borrowed`, a capability (E5003).
+pub fn check_immediates(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  later().immediate.reverse().each(|need| {
+    row = resolve_row(need.row)
+    if !row.elems.is_empty() { check_immediate(g, need, row) }
+  })
+}
+
+fn check_immediate(g: Env, need: SetObligation, row: Row) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  params = def_params(g, need.owner)
+  cap_of = |e: RowElem| bound_cap(g, need.owner, need.in_init, params, e)
+  forbidden = need.required match {
+    ByCallback(callee, _) -> {
+      if !need.borrowed {
+        own = caps_of(row).filter(|c| !is_name(c)).map(|c| c.name)
+        caps = own.append(row.elems.filter_map(cap_of).map(|(name, _)| name)).fold([], add)
+        report_caps(need.span, callee, caps)
+      }
+      # The host passes no handlers. Host effects are left to the check of Immediate.
+      found = tags(row).map(|t| t.def).filter(
+        |d| !is_host_effect(x, d) && Some(d) != need.external_allowed,
+      )
+      if !found.is_empty() { report_callback(g, need, callee, found) }
+      found
+    }
+    ByBound(_, _) -> []
+  }
+  waits = |t: Tag| if is_immediate_effect(x, t.def) { [] } else { [name_of(x, t.def)] }
+  effects = row.elems.flat_map(|e| {
+    e match {
+      RTag(t) -> if forbidden.any(|d| d == t.def) { [] } else { waits(t) }
+      # A capability counts as its effect.
+      RCap(c) -> waits(c.tag)
+      _       -> cap_of(e).map(|(_, all)| all.flat_map(waits)).or([])
+    }
+  }).fold([], add)
+  sets = row.elems.filter_map(|e| {
+    e match {
+      # What must be Pure too is reported for that alone.
+      RBound(i) where cap_of(e).is_none() && !need.also_pure -> params.get(i).and_then(
+        |p| if is_immediate_param(p) { None } else { Some(p.name) },
+      )
+      _ -> None
+    }
+  })
+  # The set variables that become type parameters get the bound then.
+  Ty.row_vars(row).each(|v| upd_rows(|r| Rows(immediate: r.immediate.insert(v, True), ..r)))
+  if !effects.is_empty() || !sets.is_empty() {
+    required = need.required match {
+      ByBound(param, callee) -> "`#{param}` of `#{callee}`"
+      ByCallback(callee, _)  -> external_callback(callee)
+    }
+    report(not_immediate(Some(need.span), effects, sets, required))
+  }
+}
+
+fn report_caps(span: Span, callee: String, caps: List[String]) -> () uses { State[Findings] } {
+  if !caps.is_empty() {
+    ended = caps match {
+      [one] -> "`#{one}` has"
+      _     -> "they have"
+    }
+    listed = quoted_list("capability", "capabilities", caps)
+    report(
+      with_help(
+        problem(
+          Some(span),
+          "E5003",
+          "#{listed} cannot be used by a callback of external function `#{callee}`: the host may call it after #{ended} ended",
+        ),
+        "finish the work on the host side, or hand it to a fiber through a `Queue`",
+      ),
+    )
+  }
+}
+
+fn report_callback(g: Env, need: SetObligation, callee: String, found: List[Int]) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  # The External of another module is shown with its module.
+  names = found.map(|d| {
+    external_module(x, d).map(|m| "#{Blame.module_name(x, m)}.External").or(name_of(x, d))
+  }).fold([], add)
+  modules = found.filter_map(|d| external_module(x, d)).map(|m| Blame.module_name(x, m)).fold(
+    [],
+    add,
+  )
+  listed = quoted_list("effect", "effects", names)
+  base = "#{listed} cannot be used by a callback of external function `#{callee}`"
+  message = if !modules.is_empty() && modules.length() == names.length() {
+    base
+  } else {
+    "#{base}: the host calls it without handlers"
+  }
+  help = modules match {
+    [m, ..] -> "only a handler of `#{m}` can give it to the host"
+    [] -> if callback_redirects(g, need.owner, need.span, found) {
+      ""
+    } else {
+      "capture the capability of a named item (`with g = H { ... }`) and call its operations"
+    }
+  }
+  report(with_help(problem(Some(need.span), "E5003", message), help))
+}
+
+# ---------------------------------------------------------------------------------------------
+# Pure
+
+## Checks the sets required to be Pure (E4302): every element is a host kind. What the rules for a callback
+## of any external function report is not reported again.
+pub fn check_pures(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  later().pures.reverse().each(|need| {
+    row = resolve_row(need.row)
+    if !row.elems.is_empty() { check_pure(g, need, row) }
+  })
+}
+
+fn check_pure(g: Env, need: SetObligation, row: Row) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  params = def_params(g, need.owner)
+  (is_callback, form) = need.required match {
+    ByCallback(_, f) -> (f.is_some(), f)
+    _                -> (False, None)
+  }
+  has_async = tags(row).any(|t| Some(t.def) == prelude_def(x, "Async"))
+  now = |def: Int| is_immediate_effect(x, def)
+  begin: (List[String], List[String], List[String]) = ([], [], [])
+  (effects, caps, sets) = row.elems.fold(begin, |(es, cs, ss), e| {
+    e match {
+      RTag(t) -> {
+        # Async has Io. A host kind is not an effect.
+        silent = (
+          (has_async && Some(t.def) == prelude_def(x, "Io"))
+            || is_host_kind(x, t.def)
+            || (is_callback
+              && (
+                !now(t.def) || !(is_host_effect(x, t.def) || need.external_allowed == Some(t.def))
+              ))
+        )
+        (if silent { es } else { add(es, show_effects(x, params, Row([e]))) }, cs, ss)
+      }
+      RCap(c) -> if is_callback && !now(c.tag.def) {
+        (es, cs, ss)
+      } else if is_name(c) {
+        (add(es, name_of(x, c.tag.def)), cs, ss)
+      } else if is_callback && !need.borrowed {
+        (es, cs, ss)
+      } else {
+        (es, add(cs, c.name), ss)
+      }
+      RBound(i) -> bound_cap(g, need.owner, need.in_init, params, e) match {
+        Some((name, all)) -> {
+          shown = !is_callback || (need.borrowed && all.all(|t| now(t.def)))
+          (es, if shown { add(cs, name) } else { cs }, ss)
+        }
+        None -> params.get(i) match {
+          Some(p) where !p.bounds.any(|b| b == PURE) -> (es, cs, add(ss, p.name))
+          _                                          -> (es, cs, ss)
+        }
+      }
+      RVar(v) -> {
+        upd_rows(|r| Rows(pures: r.pures.insert(v, True), ..r))
+        (es, cs, ss)
+      }
+      ROf(_) -> (es, cs, ss)
+    }
+  })
+  parts = part("effect", "effects", effects).append(
+    part("capability", "capabilities", caps),
+  ).append(part("effect set", "effect sets", sets))
+  if !parts.is_empty() {
+    listed = and_list(parts)
+    (message, own_help) = need.required match {
+      ByBound(param, callee) -> (
+        "#{listed} cannot be in `#{param}` of `#{callee}`, which must be `Pure`",
+        "",
+      )
+      ByCallback(callee, _) -> (
+        "#{listed} cannot be used by a callback of pure fn `#{callee}`, which must be `Pure`",
+        form.map(|f| without_pure(callee, f)).or(""),
+      )
+    }
+    help = if sets.is_empty() { own_help } else { "constrain the effect set with `: Pure`" }
+    report(with_help(problem(Some(need.span), "E4302", message), help))
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Calls that may suspend
+
+## Which sets of a handler `RBound` names in a body: those of its fields, in the body of an operation and
+## the release, or those of the parameters of its init.
+enum SetsOf {
+  OfFields(handler_def: Int)
+  OfInit(handler_def: Int)
+}
+
+## Why a call may suspend, and what can be written instead of declaring the operation as a `suspend fn`.
+type Cause(text: String, instead_help: String)
+
+## The effects that decide whether a call with `e` in its R may suspend: the effect, or that of the
+## capability; those of the declared type for a capability in a field or a parameter of an init.
+fn deciding(g: Env, sets: SetsOf, e: RowElem) -> List[Tag] {
+  effect_tag(e) match {
+    Some(t) -> [t]
+    None -> (sets, e) match {
+      (OfFields(h), _)       -> field_effects(g, h, e)
+      (OfInit(h), RBound(i)) -> g.sigs.init_params.get(h).and_then(|p| p.cap_effects.get(i)).or([])
+      _                      -> []
+    }
+  }
+}
+
+fn waiting_effects(g: Env, sets: SetsOf, row: Row) -> List[String] {
+  row.elems.flat_map(|e| deciding(g, sets, e)).filter(|t| !is_immediate_effect(g.x, t.def)).map(
+    |t| name_of(g.x, t.def),
+  ).fold([], add)
+}
+
+## Records which inits and releases of the group may suspend, and reports the calls that may suspend in the
+## body of an operation declared without `suspend` (E4303), and in the init and the release of an inner
+## handler for a handler member without `suspend`.
+##
+## Such a body is fine if its R is Immediate, or if it has no call that may suspend. The callers are emitted
+## assuming that it does not. Whether opening a handler suspends is known only once every handler is
+## inferred, so the `with`s are kept for then.
+pub fn check_suspending(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  parts = group().parts.reverse().map(|p| {
+    (p, if p.is_release { OfFields(p.owner) } else { OfInit(p.owner) })
+  })
+  parts.each(|(p, sets)| {
+    if !is_immediate(g, p.body, sets) {
+      (calls, withs) = suspending(g, p.body, sets)
+      found = WaitingPart(p.owner, p.is_release, !calls.is_empty(), withs)
+      upd_rows(|r| Rows(waiting: [found, ..r.waiting], ..r))
+    }
+  })
+  group().bodies.reverse().filter(|b| !b.is_suspend).each(|b| {
+    item_of(x, b.owner) match {
+      Some(IHandler(h)) -> {
+        op = h.ops.get(b.index).map(|o| o.name.name).or("")
+        check_body(g, b.body, OfFields(b.owner), |span, cause| {
+          with_help(
+            problem(
+              Some(span),
+              "E4303",
+              "#{cause.text}, but operation `#{op}` is not a `suspend fn`",
+            ),
+            "declare `#{op}` as a `suspend fn` in the effect#{cause.instead_help}",
+          )
+        })
+      }
+      _ -> ()
+    }
+  })
+  parts.each(|(p, sets)| {
+    member = item_of(x, p.owner).and_then(|item| {
+      item match {
+        IHandler(h) -> h.member.and_then(res_def)
+        _           -> None
+      }
+    })
+    (member, member.and_then(|m| item_of(x, m))) match {
+      (Some(m), Some(IMember(declared))) where !declared.sig.is_suspend -> {
+        name = name_of(x, m)
+        eff = parent_name(x, m)
+        check_body(g, p.body, sets, |span, cause| {
+          with_help(
+            problem(
+              Some(span),
+              "E4303",
+              "#{cause.text}, but handler member `#{name}` of `#{eff}` is not a `suspend handler`",
+            ),
+            "declare `#{name}` as a `suspend handler` in the effect",
+          )
+        })
+      }
+      _ -> ()
+    }
+  })
+}
+
+fn is_immediate(g: Env, body: Int, sets: SetsOf) -> Bool uses { State[Body], State[Infer] } {
+  waiting_effects(g, sets, solved(body, True)).is_empty()
+}
+
+fn check_body(
+  g: Env,
+  body: Int,
+  sets: SetsOf,
+  found: fn(Span, Cause) -> TyDiag fails {} uses {},
+) -> () uses { State[Body], State[Infer], State[Findings] } {
+  if !is_immediate(g, body, sets) {
+    (calls, withs) = suspending(g, body, sets)
+    calls.each(|(span, cause)| report(found(span, cause)))
+    if !withs.is_empty() {
+      later_found = |span: Span, name: String, is_release: Bool| {
+        which = if is_release { "release" } else { "init" }
+        found(span, Cause("the #{which} of handler `#{name}` may suspend", ""))
+      }
+      upd_rows(
+        |r| Rows(non_suspending: [NonSuspending(withs, later_found), ..r.non_suspending], ..r),
+      )
+    }
+  }
+}
+
+## The calls in `body` that may suspend and the `with`s in it, in source order.
+fn suspending(g: Env, body: Int, sets: SetsOf) -> (List[(Span, Cause)], List[Int])
+  uses { State[Body], State[Infer] } {
+  begin: (List[(Span, Cause)], List[Int]) = ([], [])
+  (calls, withs) = suspending_in(g, body, sets, begin)
+  (calls.reverse(), withs.reverse())
+}
+
+fn suspending_in(
+  g: Env,
+  expr: Int,
+  sets: SetsOf,
+  acc: (List[(Span, Cause)], List[Int]),
+) -> (List[(Span, Cause)], List[Int]) uses { State[Body], State[Infer] } {
+  x = g.x
+  e = expr_of(x, expr)
+  callee = e.kind match {
+    ECall(callee, _) -> Some(callee)
+    EBinary(OpPipe, _, rhs) -> expr_of(x, rhs).kind match {
+      # That call is looked at by itself.
+      ECall(_, _) -> None
+      _           -> Some(rhs)
+    }
+    _                -> None
+  }
+  (calls, withs) = acc
+  own = callee match {
+    Some(c) -> call_cause(g, c, sets) match {
+      Some(cause) -> [(e.span, cause), ..calls]
+      None        -> calls
+    }
+    None -> calls
+  }
+  here = e.kind match {
+    # Opening a suspend handler member may suspend, there and where the `with` ends.
+    EWith(listed, _) -> (
+      listed.enumerate().fold(own, |found, (i, item)| {
+        item_cause(g, expr, i, item) match {
+          Some(cause) -> [(item.span, cause), ..found]
+          None        -> found
+        }
+      }),
+      [expr, ..withs],
+    )
+    _ -> (own, withs)
+  }
+  sub_exprs(g, expr).fold(here, |found, sub| suspending_in(g, sub, sets, found))
+}
+
+## Why a call of `callee` may suspend, if it may: an operation or an external function declared `suspend fn`,
+## or a function whose R is not Immediate. That a function does not suspend is never read from its body.
+fn call_cause(g: Env, callee: Int, sets: SetsOf) -> Option[Cause]
+  uses { State[Body], State[Infer] } {
+  x = g.x
+  t = typed()
+  (t.opens.get(callee), t.ops.get(callee)) match {
+    (Some(member), _) -> member_cause(x, member)
+    (None, Some(op)) -> item_of(x, op) match {
+      Some(IOp(o)) where o.sig.is_suspend -> {
+        text = "operation `#{name_of(x, op)}` of `#{parent_name(x, op)}` is a `suspend fn` and may suspend"
+        Some(Cause(text, ""))
+      }
+      _ -> None
+    }
+    _ -> {
+      # The local fn that a `for` becomes. `for` is no name that a program can give one.
+      is_for = expr_of(x, callee).kind match {
+        EPath(ResLocal(l)) -> {
+          local = local_of(x, l)
+          local.kind == LoopLocal && local.name == "for"
+        }
+        _ -> False
+      }
+      external = callee_def(x, callee).and_then(|def| {
+        item_of(x, def) match {
+          Some(IFn(f)) where f.is_external && f.sig.is_suspend -> Some(name_of(x, def))
+          _                                                    -> None
+        }
+      })
+      if is_for {
+        Some(Cause("this `for` may suspend", ", or write the `for` in a function of its own"))
+      } else {
+        external match {
+          Some(name) -> Some(Cause("external function `#{name}` may suspend", ""))
+          None       -> function_cause(g, callee, sets)
+        }
+      }
+    }
+  }
+}
+
+fn function_cause(g: Env, callee: Int, sets: SetsOf) -> Option[Cause]
+  uses { State[Body], State[Infer] } {
+  shallow_resolve(type_of(callee)) match {
+    TyFn(f) -> {
+      effects = waiting_effects(g, sets, resolve_row(f.uses))
+      if effects.is_empty() {
+        None
+      } else {
+        listed = quoted_list("effect", "effects", effects)
+        call = Blame.callee_name(g, callee).map(|n| "calling `#{n}`").or("this call")
+        # With only Async, calling the operation directly changes nothing.
+        direct = effects.filter(|e| e != "Async").map(Wording.quoted)
+        other = if direct.is_empty() {
+          ""
+        } else {
+          ", or call the `fn` operations of #{String.join(direct, ", ")} directly instead of through a function"
+        }
+        Some(Cause("#{call} may suspend because it uses #{listed}", other))
+      }
+    }
+    _ -> None
+  }
+}
+
+fn member_cause(x: Facts, member: Int) -> Option[Cause] {
+  item_of(x, member) match {
+    Some(IMember(m)) where m.sig.is_suspend -> {
+      text = "handler member `#{name_of(x, member)}` of `#{parent_name(x, member)}` is a `suspend handler` and may suspend"
+      Some(Cause(text, ""))
+    }
+    _ -> None
+  }
+}
+
+## Why the item `i` of the `with` expression `site` may suspend: it opens a suspend handler member, itself or
+## in a layer, and no later item overrides it.
+fn item_cause(g: Env, site: Int, i: Int, item: Hir.WithItem) -> Option[Cause] uses { State[Body] } {
+  entries = entries_of(g, site)
+  s = supplier(item)
+  opened = (s.res, s.cap) match {
+    (ResDef(def), _) where kind_of(g.x, def) == MemberKind -> Some(def)
+    (_, Some((through, _)))                                -> typed().opens.get(through)
+    _                                                      -> None
+  }
+  if !item_evaluated(g.x, entries, insts_of(site), i, item) {
+    None
+  } else if opened.is_some() {
+    opened.and_then(|m| member_cause(g.x, m))
+  } else {
+    entries.filter(|e| e.origin == i).filter_map(|e| {
+      e.source match {
+        FromMember(member, _, _) -> member_cause(g.x, member)
+        _                        -> None
+      }
+    }).head()
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Where a bound item would change meaning
+
+## Finds the `use E` (W4401) and the effect aliases written as a value (E4404), for which a bound item
+## (`with x = H`) would send other uses of E by name to an outer handler: a bound item provides nothing by
+## name. The help that suggests one is left out there.
+pub fn find_redirects(g: Env) -> () uses { State[Body], State[Infer] } {
+  if !later().withs.is_empty() {
+    group().defs.reverse().each(|def| {
+      fn_parts(g.x, def).and_then(|p| p.body) match {
+        Some(body) -> find_sites(g, body, False, [])
+        None       -> ()
+      }
+    })
+  }
+}
+
+## The `use E` under `expr` that are not the receiver of an operation; `withs` are the ones around it,
+## innermost first.
+fn find_sites(g: Env, expr: Int, is_receiver: Bool, withs: List[Int]) -> ()
+  uses { State[Body], State[Infer] } {
+  kind = expr_of(g.x, expr).kind
+  kind match {
+    EUse(ResDef(eff), _) where !is_receiver && !withs.is_empty() -> {
+      # Rewriting `x = use E` or an effect alias makes every use of x one of its capability.
+      local = g.x.program.alias_uses.get(expr).and_then(|l| l)
+      excluded = |e: Int| {
+        e == expr || (local.is_some() && g.x.program.alias_uses.get(e).and_then(|l| l) == local)
+      }
+      if redirects(g, withs, eff, excluded) {
+        span = span_of(g, expr)
+        upd_rows(|r| Rows(redirects: [span, ..r.redirects], ..r))
+      }
+    }
+    _ -> ()
+  }
+  sub_exprs(g, expr).each(|sub| {
+    kind match {
+      EWith(_, body) where body == sub -> find_sites(g, sub, False, [expr, ..withs])
+      EField(base, _)                  -> find_sites(g, sub, base == sub, withs)
+      _                                -> find_sites(g, sub, False, withs)
+    }
+  })
+}
+
+## Whether a bound item would send other uses by name elsewhere at the reference `at` to an external function
+## whose callback uses one of `effects`, in the body of `owner`.
+fn callback_redirects(g: Env, owner: Int, at: Span, effects: List[Int]) -> Bool
+  uses { State[Body], State[Infer] } {
+  fn_parts(g.x, owner).and_then(|p| p.body).and_then(|b| withs_around(g, b, at, [])) match {
+    Some(withs) -> {
+      # The call of the external function has the R of the callback in its own R.
+      is_the_call = |e: Int| expr_of(g.x, e).kind match {
+        ECall(callee, _) -> span_of(g, callee) == at
+        _                -> False
+      }
+      effects.any(|eff| redirects(g, withs, eff, is_the_call))
+    }
+    None -> False
+  }
+}
+
+## The `with`s whose bodies enclose the first expression at `at`, innermost first.
+fn withs_around(g: Env, expr: Int, at: Span, withs: List[Int]) -> Option[List[Int]]
+  uses { State[Body] } {
+  e = expr_of(g.x, expr)
+  if e.span == at {
+    Some(withs)
+  } else {
+    begin: Option[List[Int]] = None
+    sub_exprs(g, expr).fold(begin, |found, sub| {
+      if found.is_some() {
+        found
+      } else {
+        e.kind match {
+          EWith(_, body) where body == sub -> withs_around(g, sub, at, [expr, ..withs])
+          _                                -> withs_around(g, sub, at, withs)
+        }
+      }
+    })
+  }
+}
+
+## Whether the innermost of `withs` that provides `eff` by name has a body that uses it by name outside
+## `excluded`.
+fn redirects(g: Env, withs: List[Int], eff: Int, excluded: fn(Int) -> Bool) -> Bool
+  uses { State[Body], State[Infer] } {
+  withs.find(|w| entries_of(g, w).any(|e| e.named && e.eff.def == eff)).map(
+    |w| expr_of(g.x, w).kind,
+  ) match {
+    Some(EWith(_, body)) -> uses_by_name(g, body, eff, excluded)
+    _                    -> False
+  }
+}
+
+## An expression whose R has `eff` and none of whose sub-expressions has it uses it, and so does a call of a
+## function whose declared R has it.
+fn uses_by_name(g: Env, expr: Int, eff: Int, excluded: fn(Int) -> Bool) -> Bool
+  uses { State[Body], State[Infer] } {
+  has = |e: Int| tags(solved(e, True)).any(|t| t.def == eff)
+  if excluded(expr) || !has(expr) {
+    False
+  } else {
+    subs = sub_exprs(g, expr).filter(has)
+    subs.is_empty() || call_uses(g, expr, eff) || subs.any(|e| uses_by_name(g, e, eff, excluded))
+  }
+}
+
+fn call_uses(g: Env, expr: Int, eff: Int) -> Bool {
+  expr_of(g.x, expr).kind match {
+    ECall(callee, _) -> expr_of(g.x, callee).kind match {
+      EPath(ResDef(def)) -> sig_of(g.sigs, def).map(|s| s.scheme.ty) match {
+        Some(TyFn(f)) -> tags(f.uses).any(|t| t.def == eff)
+        _             -> False
+      }
+      _ -> False
+    }
+    _ -> False
+  }
+}

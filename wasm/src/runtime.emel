@@ -1,0 +1,209 @@
+## The functions of the runtime in the low IR as those of `WasmRuntime`, and the host functions of the bundled sources.
+import Std.Map
+import Std.Map.{Map}
+import Text.{Double, Ref, Repr, Void, Word32, Word64}
+
+## Those that are called with their arguments as they are, by what they give.
+const REFERENCES = [
+  ("$strcat", "string_append"),
+  ("$strsplit", "string_split"),
+  ("$strchars", "string_chars"),
+  ("$strjoin", "string_join"),
+  ("$strtrim", "string_trim"),
+  ("$strcodepoints", "string_code_points"),
+  ("$strfromcodepoint", "string_from_code_point"),
+  ("$strAsciiLower", "string_ascii_lower"),
+  ("$strAsciiUpper", "string_ascii_upper"),
+  ("$iparse", "int_parse"),
+  ("$icheckedAdd", "int_checked_add"),
+  ("$icheckedSub", "int_checked_sub"),
+  ("$lcheckedAdd", "int64_checked_add"),
+  ("$lcheckedSub", "int64_checked_sub"),
+  ("$u8checkedAdd", "uint8_checked_add"),
+  ("$ucheckedAdd", "uint_checked_add"),
+  ("$ucheckedSub", "uint_checked_sub"),
+  ("$ulToUInt", "uint64_to_uint"),
+  ("$ulFromInt64", "int64_if_nonnegative"),
+  ("$ulToInt64", "int64_if_nonnegative"),
+  ("$ulparse", "uint64_parse"),
+  ("$ulcheckedAdd", "uint64_checked_add"),
+  ("$ulcheckedSub", "uint64_checked_sub"),
+  ("$showFloat", "float_to_string"),
+  ("$showString", "show_string"),
+  ("$showBytes", "show_hex"),
+  ("$fparse", "float_parse"),
+  ("$bytesFromList", "bytes_from_list"),
+  ("$bytesToList", "bytes_to_list"),
+  ("$bytesGet", "bytes_get"),
+  ("$bytesSlice", "bytes_slice"),
+  ("$bytesConcat", "bytes_concat"),
+  ("$bytesEncodeUtf8", "bytes_same"),
+  ("$bytesDecodeValidUtf8", "bytes_same"),
+  ("$arrayToList", "array_to_list"),
+  ("$arrayGet", "array_get"),
+  ("$arraySlice", "array_slice"),
+  ("$defectTake", "defect_take"),
+  ("$causeToString", "cause_to_string"),
+  ("$code", "kernel_code"),
+  ("$launchState", "kernel_launch"),
+  ("$interruption", "kernel_interruption"),
+  ("$marks", "kernel_marks"),
+]
+
+const WORDS_32 = [
+  ("$strlen", "string_length"),
+  ("$strbytes", "string_byte_size"),
+  ("$strhas", "string_contains"),
+  ("$strstarts", "string_starts_with"),
+  ("$strends", "string_ends_with"),
+  ("$ishl", "ishl"),
+  ("$ishr", "ishr"),
+  ("$iushr", "iushr"),
+  ("$u8shr", "iushr"),
+  ("$ushl", "ishl"),
+  ("$ushr", "iushr"),
+  ("$bytesSize", "string_byte_size"),
+  ("$arraySize", "array_size"),
+  ("$isInterruption", "kernel_is_interruption"),
+]
+
+const WORDS_64 = [
+  ("$lshl", "lshl"),
+  ("$lshr", "lshr"),
+  ("$lushr", "lushr"),
+  ("$ulshl", "lshl"),
+  ("$ulshr", "lushr"),
+]
+
+const FLOATS = [
+  ("$ffloor", "float_floor"),
+  ("$fceil", "float_ceil"),
+  ("$fround", "float_round"),
+  ("$ftrunc", "float_truncate"),
+]
+
+const NOTHING = [
+  ("$debugPrint", "debug_print"),
+  ("$defectResume", "throw"),
+  ("$point", "point"),
+  ("$hold", "hold"),
+  ("$unhold", "unhold"),
+  ("$released", "released"),
+  ("$causeRaise", "cause_raise"),
+  ("$runCode", "kernel_run_code"),
+  ("$stop", "kernel_stop"),
+  ("$enter", "kernel_enter"),
+  ("$addNote", "kernel_add_note"),
+  ("$whenDone", "kernel_when_done"),
+  ("$cancel", "kernel_cancel"),
+  ("$later", "kernel_later"),
+  ("$releaseFailed", "release_failed"),
+  ("$releaseRaised", "release_raised"),
+]
+
+const BY_NAME: Map[String, (String, Repr)] = Map.from_list(
+  List.flatten(
+    [
+      giving(REFERENCES, Ref),
+      giving(WORDS_32, Word32),
+      giving(WORDS_64, Word64),
+      giving(FLOATS, Double),
+      giving(NOTHING, Void),
+    ],
+  ),
+)
+
+fn giving(all: List[(String, String)], r: Repr) -> List[(String, (String, Repr))] {
+  all.map(|(name, to)| (name, (to, r)))
+}
+
+## The function, and what it gives.
+pub fn call(name: String) -> Option[(String, Repr)] {
+  BY_NAME.get(name)
+}
+
+## An expression on the arguments `x` and `y`: what it calls, what it gives, and its WAT.
+pub type Expression(needs: List[String], gives: Repr, text: String)
+
+pub fn expression(name: String, x: String, y: String) -> Option[Expression] {
+  word = |text: String| Some(Expression([], Word32, text))
+  wide = |text: String| Some(Expression([], Word64, text))
+  option = |f: String, args: String| Some(Expression([f], Ref, "(call $#{f} #{args})"))
+  name match {
+    "$iand"  -> word("(i32.and #{x} #{y})")
+    "$uand"  -> word("(i32.and #{x} #{y})")
+    "$land"  -> wide("(i64.and #{x} #{y})")
+    "$ior"   -> word("(i32.or #{x} #{y})")
+    "$uor"   -> word("(i32.or #{x} #{y})")
+    "$lor"   -> wide("(i64.or #{x} #{y})")
+    "$ixor"  -> word("(i32.xor #{x} #{y})")
+    "$uxor"  -> word("(i32.xor #{x} #{y})")
+    "$lxor"  -> wide("(i64.xor #{x} #{y})")
+    "$inot"  -> word("(i32.xor #{x} (i32.const -1))")
+    "$unot"  -> word("(i32.xor #{x} (i32.const -1))")
+    "$lnot"  -> wide("(i64.xor #{x} (i64.const -1))")
+    "$ulnot" -> wide("(i64.xor #{x} (i64.const -1))")
+    "$u8not" -> word("(i32.xor #{x} (i32.const 255))")
+    "$u8shl" -> Some(
+      Expression(["ishl"], Word32, "(i32.and (call $ishl #{x} #{y}) (i32.const 255))"),
+    )
+    "$u8FromInt" -> option("int_in_range", "#{x} (i32.const 0) (i32.const 255)")
+    "$u8FromIntBits" -> word("(i32.and #{x} (i32.const 255))")
+    "$u8parse" -> option("uint_parse", "#{x} (i32.const 255)")
+    "$uparse" -> option("uint_parse", "#{x} (i32.const -1)")
+    "$uFromInt64" -> {
+      option("int64_to_uint_in_range", "#{x} (i64.const 0) (i64.const 4294967295)")
+    }
+    "$uFromIntBits" -> word(x)
+    "$uToIntBits" -> word(x)
+    "$ulFromInt64Bits" -> wide(x)
+    "$ulToInt64Bits" -> wide(x)
+    "$ltoi"  -> word("(i32.wrap_i64 #{x})")
+    _        -> None
+  }
+}
+
+## The functions of the bundled sources that the host has, by their names in the IR without the number. No module of
+## a project is in `Std`.
+const HOSTS: Map[String, String] = Map.from_list(
+  [
+    ("Std_Console_console_log", "print_line"),
+    ("Std_Console_console_error", "print_error_line"),
+    ("Std_Process_write_stdout", "print_stdout"),
+    ("Std_Process_write_stderr", "print_stderr"),
+    ("Std_Env_env_has", "env_has"),
+    ("Std_Env_env_get", "env_get"),
+    ("Std_Process_arg_count", "args_count"),
+    ("Std_Process_arg_at", "args_at"),
+    ("Std_Process_set_exit_code", "set_exit_code"),
+    ("Std_Random_random_int", "random_int"),
+    ("Std_Random_random_float", "random_float"),
+    ("Std_Clock_now_milliseconds", "clock_now"),
+    ("Std_Clock_sleep_milliseconds", "sleep_start"),
+    ("Std_FileSystem_host_read_text", "fs_read_text"),
+    ("Std_FileSystem_host_write_text", "fs_write_text"),
+    ("Std_FileSystem_host_append_text", "fs_append_text"),
+    ("Std_FileSystem_host_exists", "fs_exists"),
+    ("Std_FileSystem_host_is_directory", "fs_is_directory"),
+    ("Std_FileSystem_host_list_directory", "fs_list_directory"),
+    ("Std_FileSystem_host_create_directory", "fs_create_directory"),
+    ("Std_FileSystem_host_remove", "fs_remove"),
+    ("Std_FileSystem_outcome_error", "fs_outcome_error"),
+    ("Std_FileSystem_outcome_message", "fs_outcome_message"),
+    ("Std_FileSystem_outcome_text", "fs_outcome_text"),
+    ("Std_FileSystem_outcome_name_count", "fs_outcome_name_count"),
+    ("Std_FileSystem_outcome_name_at", "fs_outcome_name_at"),
+    ("Std_FileSystem_release_outcome", "fs_release_outcome"),
+    ("Std_Tcp_host_open_registry", "tcp_open_registry"),
+    ("Std_Tcp_host_release_registry", "tcp_release_registry"),
+  ],
+)
+
+pub fn host(name: String) -> Option[String] {
+  HOSTS.get(name.split("$").head().or(""))
+}
+
+## The functions of the runtime that a program may call through this module.
+pub fn names() -> List[String] {
+  List.append(BY_NAME.values().map(|(to, _)| to), HOSTS.values())
+}

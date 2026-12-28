@@ -1,0 +1,327 @@
+## The dependencies of a project (`[module.pome]`): finds the directories of the Pomes it depends on, adds
+## their modules under root names, and checks those names and `[pome].emela`. Follows `project/pome.rs` and
+## `project/dependencies.rs` of the reference driver.
+##
+## A Pome is read from the directory `[replace]` of the project gives it, or else from the cache of
+## `emela pome` at the version `Pome.lock` names. Nothing is downloaded.
+import Std.FileSystem.{FileNotFound, FileSystem}
+import Std.Map.{Map}
+import Std.Path
+import Manifest
+import Manifest.{Dependency, Version}
+import Modules
+import Modules.{ModuleMap}
+
+const MANIFEST = "Pome.toml"
+const LOCK = "Pome.lock"
+
+## The version of the language Graft implements, which `[pome].emela` is compared with.
+const COMPILER_VERSION = "0.29.3"
+
+## A diagnostic about a manifest, or, without a code, the reason the dependencies cannot be used.
+pub type Problem(is_warning: Bool, code: String, file: String, message: String, note: String)
+
+pub type Added(
+  map: ModuleMap,
+  problems: List[Problem],
+  ## Whether every dependency was found. The modules cannot be checked otherwise.
+  is_complete: Bool,
+)
+
+## A Pome found while reading dependencies: its source path, directory and manifest.
+## `version` is `replace` for a directory of `[replace]`.
+type Found(path: String, dir: String, version: String, manifest: Manifest.Manifest)
+
+## Where to look for Pomes: the project's directory, its `[replace]` and lock, and the cache.
+type Places(
+  project: String,
+  replace: Map[String, String],
+  locked: Map[String, Version],
+  cache: String,
+)
+
+## A dependency that cannot be used.
+error Unusable(message: String)
+
+## Adds the modules of the Pomes that the project in `project` depends on, directly or not, and the root names
+## each side gives its dependencies. `[dev-dependencies]` count `with_tests`.
+pub fn add(map: ModuleMap, project: String, with_tests: Bool, cache: String) -> Added
+  uses { FileSystem } {
+  add_found(map, project, with_tests, cache) escape {
+    Unusable(message) -> Added(map, [Problem(False, "", "", message, "")], False)
+  }
+}
+
+fn add_found(map: ModuleMap, project: String, with_tests: Bool, cache: String) -> Added
+  fails Unusable
+  uses { FileSystem } {
+  file = Path.join(project, MANIFEST)
+  root = Manifest.parse(read(file).or(""))
+  dev = if with_tests { in_order(root.dev_dependencies) } else { [] }
+  own = in_order(root.dependencies)
+  found = find_all(project, root, own.append(dev), cache)
+  start: (ModuleMap, List[Int], List[Problem]) = (map, [], [])
+  (filled, newest, problems) = found.fold(start, |(m, ids, out), pome| {
+    (next, id, files) = Modules.add_package(
+      m,
+      pome.path,
+      pome.version,
+      default_name(pome).or("Pome"),
+      Path.join(pome.dir, "src"),
+      root.external.any(|p| p == pome.path),
+    )
+    named = files.map(|d| Problem(False, d.code, d.path, d.message, ""))
+    (next, [id, ..ids], out.append(named).append(version_problems(pome)))
+  })
+  ids = newest.reverse()
+  unused = root.external.filter(|p| !found.any(|f| f.path == p)).map(|p| {
+    Problem(True, "W2302", file, "`#{p}` is allowed in [external] but not depended on", "")
+  })
+  id_of = |path: String| {
+    found.zip(ids).find(|(f, _)| f.path == path).map(|(_, id)| id)
+  }
+  (names, of_names) = root_names(own.append(dev), found, Modules.own_roots(map), file)
+  is_dev = |path: String| dev.any(|d| d.path == path)
+  ids_of = |list: List[(String, String)]| list.filter_map(
+    |(name, path)| id_of(path).map(|id| (name, id)),
+  )
+  (for_tests, for_all) = names.partition(|(_, path)| is_dev(path))
+  linked = Modules.set_features(
+    Modules.set_dev_dependencies(
+      Modules.set_dependencies(filled, None, ids_of(for_all)),
+      ids_of(for_tests),
+    ),
+    None,
+    root.experimental,
+  )
+  begin = (linked, problems.append(unused).append(of_names))
+  (done, all) = found.zip(ids).fold(begin, |(m, out), (pome, id)| {
+    (theirs, more) = root_names(
+      in_order(pome.manifest.dependencies),
+      found,
+      Modules.package_roots(m, id),
+      Path.join(pome.dir, MANIFEST),
+    )
+    (
+      Modules.set_features(
+        Modules.set_dependencies(m, Some(id), ids_of(theirs)),
+        Some(id),
+        pome.manifest.experimental,
+      ),
+      out.append(more),
+    )
+  })
+  Added(done, all, True)
+}
+
+fn in_order(list: List[Dependency]) -> List[Dependency] {
+  list.sort_by(|a, b| Ord.compare(a.path, b.path))
+}
+
+fn read(file: String) -> Option[String] uses { FileSystem } {
+  fs <- FileSystem
+  Some(fs.read_text(file)) escape { _ -> None }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Finding the Pomes
+
+## The Pomes of the build, each before those that it brings in.
+fn find_all(
+  project: String,
+  root: Manifest.Manifest,
+  direct: List[Dependency],
+  cache: String,
+) -> List[Found]
+  fails Unusable
+  uses { FileSystem } {
+  if direct.is_empty() {
+    []
+  } else {
+    locked = read(Path.join(project, LOCK)) match {
+      Some(text) -> Manifest.parse_lock(text)
+      None       -> fail Unusable("no #{LOCK}; run `emela pome install`")
+    }
+    places = Places(project, root.replace, locked, cache)
+    direct.fold([], |found, d| {
+      in_lock = locked.get(d.path).map(|v| Manifest.compare_versions(v, d.version) >= 0).or(False)
+      is_ready = root.replace.contains(d.path) || in_lock
+      if !is_ready {
+        fail Unusable(
+          "`#{d.path}` #{d.version.text} is in #{MANIFEST} but not in #{LOCK}; run `emela pome install`",
+        )
+      }
+      find(places, d.path, found)
+    })
+  }
+}
+
+fn find(places: Places, path: String, found: List[Found]) -> List[Found]
+  fails Unusable
+  uses { FileSystem } {
+  if found.any(|f| f.path == path) {
+    found
+  } else {
+    (dir, version) = directory(places, path)
+    file = Path.join(dir, MANIFEST)
+    manifest = read(file) match {
+      Some(text) -> Manifest.parse(text)
+      None       -> fail Unusable("#{file}: No such file or directory (os error 2)")
+    }
+    if manifest.name != path {
+      fail Unusable("#{file}: names `#{manifest.name}`, not `#{path}`")
+    }
+    in_order(manifest.dependencies).fold(
+      found.append([Found(path, dir, version, manifest)]),
+      |all, d| find(places, d.path, all),
+    )
+  }
+}
+
+fn directory(places: Places, path: String) -> (String, String) fails Unusable uses { FileSystem } {
+  (places.replace.get(path), places.locked.get(path)) match {
+    (Some(dir), _) -> (normalize(Path.join(places.project, dir)), "replace")
+    (None, None)   -> fail Unusable("`#{path}` is not in #{LOCK}; run `emela pome install`")
+    (None, Some(version)) -> {
+      fs <- FileSystem
+      dir = Path.join(places.cache, "#{escaped(path)}@#{version.text}")
+      if places.cache == "" || !fs.is_directory(dir) {
+        fail Unusable("`#{path}` #{version.text} is not in the cache; run `emela pome install`")
+      }
+      (dir, version.text)
+    }
+  }
+}
+
+## The path as a directory name on a file system that does not tell the case of letters apart: `A` is `!a`.
+fn escaped(path: String) -> String {
+  String.concat(
+    path.code_points().flat_map(
+      |c| if c >= 0x41 && c <= 0x5A { [0x21, c + 0x20] } else { [c] },
+    ).filter_map(String.from_code_point),
+  )
+}
+
+## `a/b/../c` is `a/c`.
+pub fn normalize(dir: String) -> String {
+  absolute = dir.starts_with("/")
+  parts = dir.split("/").filter(|p| p != "" && p != ".")
+  kept = parts.fold([], |acc, p| {
+    (p, acc) match {
+      ("..", [prev, ..rest]) where prev != ".." -> rest
+      _                                         -> [p, ..acc]
+    }
+  }).reverse()
+  joined = String.join(kept, "/")
+  if absolute { "/#{joined}" } else { joined }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Checks
+
+## E2304 for a Pome that needs a newer compiler, and W2301 for one written for an older minor version, which is
+## still built.
+fn version_problems(pome: Found) -> List[Problem] {
+  file = Path.join(pome.dir, MANIFEST)
+  emela = pome.manifest.emela
+  problem = |is_warning: Bool, code: String, message: String, note: String| {
+    [Problem(is_warning, code, file, message, note)]
+  }
+  (Manifest.numbers(emela), Manifest.numbers(COMPILER_VERSION)) match {
+    (None, _) -> problem(
+      False,
+      "E2304",
+      "`[pome].emela` of `#{pome.path}` is not a version: `#{emela}`",
+      "",
+    )
+    (Some(needed), Some(own)) -> {
+      (major, minor, _) = needed
+      (own_major, own_minor, _) = own
+      if needed > own {
+        text = "`#{pome.path}` needs emela #{emela} or newer; this is #{COMPILER_VERSION}"
+        problem(False, "E2304", text, "")
+      } else if (major, minor) < (own_major, own_minor) {
+        text = "`#{pome.path}` is written for emela #{emela}; this is #{COMPILER_VERSION}"
+        note = "it is built anyway; errors inside it may come from changes between the versions"
+        problem(True, "W2301", text, note)
+      } else {
+        []
+      }
+    }
+    _ -> []
+  }
+}
+
+## The root name the author gives a Pome: `[pome].module`, else the last element of its path as a type name
+## (`json-codec` is `JsonCodec`), without `/vN`.
+fn default_name(pome: Found) -> Option[String] {
+  pome.manifest.module match {
+    Some(name) -> Some(name)
+    None -> Modules.to_type_name(String.join(last_element(pome.path).split("-"), "_")) match {
+      Modules.Converted(name) -> Some(name)
+      Modules.NotConverted(_) -> None
+    }
+  }
+}
+
+fn last_element(path: String) -> String {
+  path.split("/").reverse() match {
+    [v, prev, ..] where is_major(v) -> prev
+    [last, ..]                      -> last
+    []                              -> ""
+  }
+}
+
+## `v2`, `v3` and so on.
+fn is_major(text: String) -> Bool {
+  text.starts_with("v")
+    && text.code_points().length() > 1
+    && text.code_points().drop(1).all(|c| c >= 0x30 && c <= 0x39)
+}
+
+## The root names one Pome, or the project, gives its dependencies, by name: `(name, path)`. A root name is a type
+## name that is not reserved, nor one of its own modules (`own`), nor the name of another dependency.
+fn root_names(
+  list: List[Dependency],
+  pomes: List[Found],
+  own: List[String],
+  file: String,
+) -> (List[(String, String)], List[Problem]) {
+  start: (List[(String, String)], List[Problem]) = ([], [])
+  (names, problems) = list.fold(start, |(names, problems), d| {
+    pomes.find(|p| p.path == d.path) match {
+      None -> (names, problems)
+      Some(pome) -> (if d.module.is_some() { d.module } else { default_name(pome) }) match {
+        None -> {
+          text = "cannot make a root name from `#{last_element(pome.path)}` of `#{pome.path}`"
+          note = "give it one with `module` in the entry of `#{pome.path}`"
+          (names, [Problem(False, "E2305", file, text, note), ..problems])
+        }
+        Some(name) -> {
+          note = "give `#{pome.path}` another root name with `module` in its entry"
+          wrong = if !Modules.is_type_name(name) {
+            Some(("E2305", "`#{name}` (the root name of `#{pome.path}`) is not a module name"))
+          } else if Modules.is_reserved_root(name) {
+            Some(("E2002", "`#{name}` is reserved and cannot be the root name of `#{pome.path}`"))
+          } else if own.any(|o| o == name) {
+            Some(
+              ("E2003", "the root name `#{name}` of `#{pome.path}` is also a module of this Pome"),
+            )
+          } else {
+            names.find(|(n, _)| n == name).map(
+              |(_, other)| (
+                "E2003",
+                "`#{other}` and `#{pome.path}` have the same root name `#{name}`",
+              ),
+            )
+          }
+          wrong match {
+            Some((code, text)) -> (names, [Problem(False, code, file, text, note), ..problems])
+            None               -> ([(name, pome.path), ..names], problems)
+          }
+        }
+      }
+    }
+  })
+  (names.reverse(), problems.reverse())
+}

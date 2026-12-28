@@ -1,0 +1,211 @@
+## The values of string literals, and the arguments of annotations.
+import Std.Bytes
+import Syntax.Cst.{
+  Node,
+  Element,
+  TokenElement,
+  child_kind,
+  child_token,
+  child_tokens,
+  children,
+  children_with_tokens,
+  descendants,
+  has_children,
+  has_token,
+  is_token,
+  token_text,
+}
+import Syntax.Source
+import Syntax.Token.{Kind, Token}
+import Syntax.Tree.{NodeKind}
+
+pub fn annotations(n: Node) -> List[Node] {
+  children(n).filter(|c| c.kind == NodeKind.Annotation)
+}
+
+pub fn annotation(n: Node, name: String) -> Option[Node] {
+  annotations(n).find(|a| is_named(a, name))
+}
+
+pub fn has_annotation(n: Node, name: String) -> Bool {
+  annotation(n, name).is_some()
+}
+
+## Whether the annotation `a` is `@name`.
+pub fn is_named(a: Node, name: String) -> Bool {
+  child_token(a, Kind.LowerName) match {
+    Some(t) -> Source.is_text(a.tree.src, t.start, t.end, name)
+    None    -> False
+  }
+}
+
+pub fn annotation_args(a: Node) -> List[Node] {
+  child_kind(a, NodeKind.AnnotArgList).map(children).or([])
+}
+
+## The arguments of an `@name(target, "a", "b")`, for each on `f`: the target, the strings and the
+## annotation. Malformed ones are left out (the parser reported them).
+pub fn attrs(f: Node, name: String) -> List[(String, List[String], Node)] {
+  annotations(f).filter(|a| is_named(a, name)).filter_map(|a| {
+    annotation_args(a) match {
+      [] -> None
+      [first, ..rest] -> {
+        target = if has_children(first) { None } else { child_token(first, Kind.LowerName) }
+        target.map(|t| {
+          args = rest.filter(
+            |arg| !has_token(arg, Kind.LowerName) && !has_token(arg, Kind.Colon),
+          ).filter_map(|arg| child_kind(arg, NodeKind.String).map(whole_text))
+          (token_text(first, t), args, a)
+        })
+      }
+    }
+  })
+}
+
+## The value of `@key("...")` or `@tag("...")`: its one argument when it is a string literal
+## without interpolation.
+pub fn string_attr(n: Node, name: String) -> Option[String] {
+  annotation(n, name).and_then(string_value)
+}
+
+## The one argument of an annotation, when it is a string literal without interpolation.
+pub fn string_value(a: Node) -> Option[String] {
+  annotation_args(a) match {
+    [arg] where !has_token(arg, Kind.LowerName) && !has_token(arg, Kind.Colon) -> {
+      children(arg) match {
+        [s] where s.kind == NodeKind.String && !has_children(s) -> Some(own_text(s))
+        _                                                       -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+## The texts of a STRING without those of its interpolations.
+fn own_text(s: Node) -> String {
+  String.concat(child_tokens(s).filter(|t| t.kind == Kind.StringText).map(|t| string_text(s, t)))
+}
+
+## The texts of a STRING, and of the STRINGs in its interpolations.
+pub fn whole_text(s: Node) -> String {
+  String.concat(descendants(s).filter(|d| d.kind == NodeKind.String).map(own_text))
+}
+
+## The value of a STRING_TEXT token of `string`. In a multiline string the newline after the
+## opening `"""` and the one before the closing one are dropped, and the closing line's indentation
+## is removed from each line; then escapes are resolved.
+pub fn string_text(string: Node, t: Token) -> String {
+  raw = token_text(string, t)
+  if !has_token(string, Kind.TripleQuote) {
+    if raw.contains("\\") { unescape(raw) } else { raw }
+  } else {
+    all = children_with_tokens(string)
+    index = all.find_index(|e| {
+      e match {
+        TokenElement(other) -> other.start == t.start
+        _                   -> False
+      }
+    }).or(0)
+    is_quote = |e: Option[Element]| e.map(|e| is_token(e, Kind.TripleQuote)).or(False)
+    first = index > 0 && is_quote(all.get(index - 1))
+    last = is_quote(all.get(index + 1))
+    indent = all.last() match {
+      Some(TokenElement(close)) where close.kind == Kind.TripleQuote -> {
+        text = token_text(string, close)
+        cut(text, 0, text.byte_size() - 3)
+      }
+      _ -> ""
+    }
+    opened = if !first {
+      raw
+    } else if raw.starts_with("\r\n") {
+      cut(raw, 2, raw.byte_size())
+    } else if raw.starts_with("\n") {
+      cut(raw, 1, raw.byte_size())
+    } else {
+      raw
+    }
+    text = if !last {
+      opened
+    } else if opened.ends_with("\r\n") {
+      cut(opened, 0, opened.byte_size() - 2)
+    } else if opened.ends_with("\n") {
+      cut(opened, 0, opened.byte_size() - 1)
+    } else {
+      opened
+    }
+    lines = text.split("\n").enumerate().map(|(i, line)| {
+      if i == 0 && !first {
+        line
+      } else if line.starts_with(indent) {
+        cut(line, indent.byte_size(), line.byte_size())
+      } else if line.trim() == "" {
+        without_blanks(line, 0)
+      } else {
+        line
+      }
+    })
+    unescape(String.join(lines, "\n"))
+  }
+}
+
+fn cut(s: String, from: Int, to: Int) -> String {
+  Source.slice(Bytes.encode_utf8(s), from, to)
+}
+
+## `line` without the spaces and tabs at its start, of which the first `from` are known.
+fn without_blanks(line: String, from: Int) -> String {
+  rest = cut(line, from, line.byte_size())
+  if rest.starts_with(" ") || rest.starts_with("\t") {
+    without_blanks(line, from + 1)
+  } else {
+    rest
+  }
+}
+
+## Resolves `\" \\ \n \t \r \# \u{...}`. Invalid escapes are kept as they are.
+fn unescape(text: String) -> String {
+  String.concat(unescape_onto(text.code_points(), []).reverse().filter_map(String.from_code_point))
+}
+
+fn unescape_onto(cs: List[Int], acc: List[Int]) -> List[Int] {
+  cs match {
+    []                   -> acc
+    [0x5C, 0x6E, ..rest] -> unescape_onto(rest, [0x0A, ..acc])
+    [0x5C, 0x74, ..rest] -> unescape_onto(rest, [0x09, ..acc])
+    [0x5C, 0x72, ..rest] -> unescape_onto(rest, [0x0D, ..acc])
+    [0x5C, 0x22, ..rest] -> unescape_onto(rest, [0x22, ..acc])
+    [0x5C, 0x5C, ..rest] -> unescape_onto(rest, [0x5C, ..acc])
+    [0x5C, 0x23, ..rest] -> unescape_onto(rest, [0x23, ..acc])
+    [0x5C, 0x75, 0x7B, ..rest] -> {
+      digits = take_while_hex(rest)
+      (digits, rest.drop(digits.length())) match {
+        ([_, ..], [0x7D, ..after]) where digits.length() <= 6 -> {
+          v = digits.fold(0, |n, d| n * 16 + hex_digit(d))
+          if (v >= 0xD800 && v <= 0xDFFF) || v > 0x10FFFF {
+            unescape_onto(rest, [0x7B, 0x75, 0x5C, ..acc])
+          } else {
+            unescape_onto(after, [v, ..acc])
+          }
+        }
+        _ -> unescape_onto(rest, [0x7B, 0x75, 0x5C, ..acc])
+      }
+    }
+    [c, ..rest]          -> unescape_onto(rest, [c, ..acc])
+  }
+}
+
+fn take_while_hex(cs: List[Int]) -> List[Int] {
+  cs match {
+    [c, ..rest] where is_hex_digit(c) -> [c, ..take_while_hex(rest)]
+    _                                 -> []
+  }
+}
+
+fn is_hex_digit(c: Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+}
+
+fn hex_digit(c: Int) -> Int {
+  if c <= 0x39 { c - 0x30 } else if c >= 0x61 { c - 0x61 + 10 } else { c - 0x41 + 10 }
+}

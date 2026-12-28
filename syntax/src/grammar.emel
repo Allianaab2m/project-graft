@@ -30,152 +30,20 @@ import Parser.{
   nth_at_contextual_kw,
   position,
   precede,
+  parser,
   report,
+  report_help,
+  rewind,
+  is_name_ensure,
+  set_name_ensure,
+  at_pure_fn,
   skip_newlines,
   start,
   with_closure_params,
 }
 import Patterns.{at_pattern_start, pattern}
-import Tree.{
-  NodeKind,
-  Root,
-  Import,
-  ImportList,
-  Annotation,
-  AnnotArgList,
-  AnnotArg,
-  AnnotPath,
-  FnDecl,
-  LocalFn,
-  TypeDecl,
-  ErrorDecl,
-  EnumDecl,
-  FieldList,
-  Field,
-  VariantList,
-  Variant,
-  TupleFieldList,
-  DeriveClause,
-  ConstDecl,
-  EffectDecl,
-  OpSig,
-  EffectLabel,
-  MemberSig,
-  HandlerDecl,
-  HandlerEffect,
-  HandlerInit,
-  HandlerRelease,
-  LayerDecl,
-  TraitDecl,
-  ImplDecl,
-  ImplType,
-  ItemList,
-  TypeParamList,
-  TypeParam,
-  NameRef,
-  PathExpr,
-  UnderscoreExpr,
-  UnitExpr,
-  ParenExpr,
-  TupleExpr,
-  ListExpr,
-  RestExpr,
-  CallExpr,
-  ArgList,
-  NamedArg,
-  SpreadArg,
-  FieldExpr,
-  PrefixExpr,
-  BinExpr,
-  UseExpr,
-  FailExpr,
-  AssertExpr,
-  BlockExpr,
-  Binding,
-  IfExpr,
-  MatchExpr,
-  MatchArmList,
-  MatchArm,
-  MatchGuard,
-  WithExpr,
-  WithBy,
-  Supply,
-  WithBind,
-  CapMember,
-  EscapeExpr,
-  LambdaExpr,
-  ParamList,
-  Param,
-  Error,
-}
-import Token.{
-  Kind,
-  describe,
-  Newline,
-  IntLit,
-  FloatLit,
-  StringQuote,
-  TripleQuote,
-  InterpEnd,
-  LowerName,
-  TypeName,
-  UpperName,
-  Underscore,
-  FnKw,
-  TypeKw,
-  EnumKw,
-  ErrorKw,
-  ConstKw,
-  TraitKw,
-  ImplKw,
-  EffectKw,
-  HandlerKw,
-  LayerKw,
-  ImportKw,
-  PubKw,
-  OpaqueKw,
-  SuspendKw,
-  IfKw,
-  ElseKw,
-  MatchKw,
-  FailKw,
-  EscapeKw,
-  UseKw,
-  WithKw,
-  AssertKw,
-  SelfKw,
-  SelfTypeKw,
-  LParen,
-  RParen,
-  LBrack,
-  RBrack,
-  LBrace,
-  RBrace,
-  Comma,
-  Dot,
-  Dot2,
-  Colon,
-  Eq,
-  ThinArrow,
-  Pipe,
-  PipeGt,
-  Plus,
-  Minus,
-  Star,
-  Slash,
-  Percent,
-  Bang,
-  Eq2,
-  Neq,
-  Lt,
-  LtEq,
-  Gt,
-  GtEq,
-  Amp2,
-  Pipe2,
-  At,
-  Eof,
-}
+import Tree.{NodeKind}
+import Token.{Kind, describe}
 import Types.{
   effect_type_args,
   effects_and_errors,
@@ -183,6 +51,7 @@ import Types.{
   path,
   ret_type,
   type_,
+  uses_clause,
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -191,15 +60,15 @@ import Types.{
 ## At a newline, `}` or the end of the input.
 fn at_line_end() -> Bool uses { State[Parser] } {
   kind = current()
-  kind == Newline || kind == RBrace || kind == Eof
+  kind == Kind.Newline || kind == Kind.RBrace || kind == Kind.Eof
 }
 
 fn path_or_expect() -> () uses { State[Parser] } {
-  if at(TypeName) {
+  if at(Kind.TypeName) {
     path()
     ()
   } else {
-    expect(TypeName)
+    expect(Kind.TypeName)
     ()
   }
 }
@@ -214,11 +83,16 @@ fn marker_or_start(doc: Option[Marker]) -> Marker uses { State[Parser] } {
 fn bump_error() -> () uses { State[Parser] } {
   m = start()
   bump()
-  finish(m, Error)
+  finish(m, NodeKind.Error)
 }
 
 fn is_literal_start(kind: Kind) -> Bool {
-  kind == IntLit || kind == FloatLit || kind == StringQuote || kind == TripleQuote
+  (
+    kind == Kind.IntLit
+      || kind == Kind.FloatLit
+      || kind == Kind.StringQuote
+      || kind == Kind.TripleQuote
+  )
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -227,66 +101,89 @@ fn is_literal_start(kind: Kind) -> Bool {
 ## `"(" [ param { "," param } ] ")"`. `param = "self" | lower_name [ ":" type ]`
 fn param_list() -> () uses { State[Parser] } {
   m = start()
-  delimited(LParen, RParen, param)
-  finish(m, ParamList)
+  delimited(Kind.LParen, Kind.RParen, param)
+  finish(m, NodeKind.ParamList)
 }
 
 fn param() -> () uses { State[Parser] } {
   m = start()
-  if eat(LowerName) {
-    if eat(Colon) { type_() }
-  } else if !eat(SelfKw) {
-    err_recover("E0110", "expected parameter name", [Comma, RParen, LBrace, Newline])
+  # `@borrowed f: fn() -> ()` (`[ext.boundary]`).
+  field_annotations()
+  if eat(Kind.LowerName) {
+    if eat(Kind.Colon) { type_() }
+  } else if !eat(Kind.SelfKw) {
+    err_recover(
+      "E1101",
+      "expected parameter name",
+      [Kind.Comma, Kind.RParen, Kind.LBrace, Kind.Newline],
+    )
   }
-  finish(m, Param)
+  finish(m, NodeKind.Param)
 }
 
-## The parameters of the old form of an anonymous function, `fn(x) { ... }` (E0148, reported by
+## `"(" [ impl_param { "," impl_param } ] ")"`: the parameters of a fn in an impl or a handler
+## (`impl_param = "self" | pat_param`, `pat_param = pattern [ ":" type ]`; `[grammar.decl]`).
+fn pattern_param_list() -> () uses { State[Parser] } {
+  m = start()
+  delimited(Kind.LParen, Kind.RParen, || pattern_param(False))
+  finish(m, NodeKind.ParamList)
+}
+
+## The parameters of the old form of an anonymous function, `fn(x) { ... }` (E1405, reported by
 ## validation). It is still read so that the formatter can rewrite it (`[fmt.closure]`).
 fn old_lambda_param_list() -> () uses { State[Parser] } {
   m = start()
-  delimited(LParen, RParen, lambda_param)
-  finish(m, ParamList)
+  delimited(Kind.LParen, Kind.RParen, lambda_param)
+  finish(m, NodeKind.ParamList)
 }
 
 ## `"||" | "|" [ lambda_param { "," lambda_param } ] "|"` (`[grammar.expr]`). The list does not
 ## span lines: outside brackets a newline inside it is a statement separator.
 fn closure_param_list() -> () uses { State[Parser] } {
   m = start()
-  if !eat(Pipe2) {
+  if !eat(Kind.Pipe2) {
     bump()
     with_closure_params(True, closure_params)
-    expect(Pipe)
+    expect(Kind.Pipe)
     ()
   }
-  finish(m, ParamList)
+  finish(m, NodeKind.ParamList)
 }
 
 fn closure_params() -> () uses { State[Parser] } {
-  if !at(Pipe) && !at_eof() {
+  if !at(Kind.Pipe) && !at_eof() {
     lambda_param()
-    if eat(Comma) { closure_params() }
+    if eat(Kind.Comma) { closure_params() }
   }
 }
 
-## `lambda_param = pattern [ ":" type ]`. A plain name keeps the shape of `param_list` (a
-## LowerName token directly under Param); any other pattern becomes a pattern node under Param.
+## `lambda_param = pattern [ ":" type ]`.
 fn lambda_param() -> () uses { State[Parser] } {
+  pattern_param(True)
+}
+
+## A pattern with an optional type. A plain name keeps the shape of `param_list` (a LowerName token
+## directly under Param); any other pattern becomes a pattern node under Param. `self` is read in
+## place of a pattern, and a type after it only if `typed_self`.
+fn pattern_param(typed_self: Bool) -> () uses { State[Parser] } {
   m = start()
-  named = eat(LowerName) || eat(SelfKw)
-  if !named {
-    if at_pattern_start() {
-      pattern()
-    } else {
-      err_recover(
-        "E0110",
-        "expected parameter name or pattern",
-        [Comma, RParen, Pipe, LBrace, Newline],
-      )
+  if eat(Kind.SelfKw) {
+    if typed_self && eat(Kind.Colon) { type_() }
+  } else {
+    if !eat(Kind.LowerName) {
+      if at_pattern_start() {
+        pattern()
+      } else {
+        err_recover(
+          "E1101",
+          "expected parameter name or pattern",
+          [Kind.Comma, Kind.RParen, Kind.Pipe, Kind.LBrace, Kind.Newline],
+        )
+      }
     }
+    if eat(Kind.Colon) { type_() }
   }
-  if eat(Colon) { type_() }
-  finish(m, Param)
+  finish(m, NodeKind.Param)
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -294,13 +191,26 @@ fn lambda_param() -> () uses { State[Parser] } {
 
 ## When an expression fails to parse, stop without consuming the next token if it belongs to
 ## what follows.
-const RECOVERY = [RParen, RBrack, LBrace, RBrace, Comma, Eq, Colon, ThinArrow, Newline, InterpEnd]
+const RECOVERY: List[Kind] = [
+  Kind.RParen,
+  Kind.RBrack,
+  Kind.LBrace,
+  Kind.RBrace,
+  Kind.Comma,
+  Kind.Eq,
+  Kind.Colon,
+  Kind.ThinArrow,
+  Kind.Newline,
+  Kind.InterpEnd,
+  Kind.InsteadKw,
+]
 
-## `"fail" expr | "assert" expr | pipe_expr { ( "escape" | "match" ) "{" { arm NL } "}" }`
+## `"fail" expr | "assert" expr | for_stmt | pipe_expr { ( "escape" | "match" ) "{" { arm NL } "}" }`
 pub fn expr() -> Option[Completed] uses { State[Parser] } {
   current() match {
-    FailKw   -> Some(keyword_expr(FailExpr))
-    AssertKw -> Some(keyword_expr(AssertExpr))
+    Kind.FailKw   -> Some(keyword_expr(NodeKind.FailExpr))
+    Kind.AssertKw -> Some(keyword_expr(NodeKind.AssertExpr))
+    Kind.ForKw    -> Some(for_expr())
     _ -> expr_bp(0) match {
       None      -> None
       Some(lhs) -> Some(arms_after(lhs))
@@ -315,11 +225,22 @@ fn keyword_expr(kind: NodeKind) -> Completed uses { State[Parser] } {
   complete(m, kind)
 }
 
+## `for_stmt = "for" pattern "<-" expr block` (`[fn.for]`)
+fn for_expr() -> Completed uses { State[Parser] } {
+  m = start()
+  bump()
+  pattern()
+  expect(Kind.LeftArrow)
+  expr()
+  block_or_error()
+  complete(m, NodeKind.ForExpr)
+}
+
 fn arms_after(lhs: Completed) -> Completed uses { State[Parser] } {
   kind = current() match {
-    EscapeKw -> Some(EscapeExpr)
-    MatchKw  -> Some(MatchExpr)
-    _        -> None
+    Kind.EscapeKw -> Some(NodeKind.EscapeExpr)
+    Kind.MatchKw  -> Some(NodeKind.MatchExpr)
+    _             -> None
   }
   kind match {
     None -> lhs
@@ -337,20 +258,140 @@ fn interp() -> () uses { State[Parser] } {
   ()
 }
 
-## `binding | expr`. `binding = pattern [ ":" type ] "=" expr`
+## `binding | effect_alias | ensure_stmt | expr`. `binding = pattern [ ":" type ] "=" expr`
 ##
 ## The left side is parsed as an expression first, and rewrapped in Binding if `:` or `=`
-## follows.
+## follows. A lower name immediately followed by `<-` starts an effect alias (`[grammar.expr]`).
 fn stmt() -> () uses { State[Parser] } {
-  expr() match {
-    None -> ()
-    Some(lhs) -> if at(Colon) || at(Eq) {
-      m = precede(lhs)
-      if eat(Colon) { type_() }
-      expect(Eq)
-      expr()
-      finish(m, Binding)
+  if at(Kind.LowerName) && nth(1) == Kind.LeftArrow {
+    effect_alias()
+  } else if at(Kind.EnsureKw) {
+    ensure_stmt()
+  } else if !(at_contextual_kw("ensure") && disabled_ensure_stmt()) {
+    expr() match {
+      None -> ()
+      Some(lhs) -> if at(Kind.Colon) || at(Kind.Eq) {
+        m = precede(lhs)
+        if eat(Kind.Colon) { type_() }
+        expect(Kind.Eq)
+        expr()
+        finish(m, NodeKind.Binding)
+      }
     }
+  }
+}
+
+## What is between `ensure` and `instead`: the condition, or the pattern, the value and the guard.
+## Returns whether an expression comes after `ensure`.
+##
+## A type cannot be written on the pattern: the `:` is where `=` was expected, and the type is kept
+## in an Error node. It is reported only if `enabled`: without the feature, the statement is E1109
+## as a whole.
+fn ensure_head(enabled: Bool) -> Bool uses { State[Parser] } {
+  read = expr().is_some()
+  typed = at(Kind.Colon)
+  if typed {
+    if enabled { report("E1101", "expected `=`") }
+    m = start()
+    bump()
+    type_()
+    finish(m, NodeKind.Error)
+  }
+  if eat(Kind.Eq) {
+    expr()
+    if at(Kind.WhereKw) { guard() }
+    True
+  } else {
+    read || typed
+  }
+}
+
+## `ensure_stmt = "ensure" ( pattern "=" expr [ "where" expr ] | expr ) "instead" block`
+## (Experimental `ensure`, `[fn.ensure]`).
+##
+## One diagnostic is reported for a missing `instead`, and what is left of the line is skipped. A
+## block in its place is read to its end, so that the next statement is read as one.
+fn ensure_stmt() -> () uses { State[Parser] } {
+  m = start()
+  bump()
+  read = ensure_head(True)
+  if eat(Kind.InsteadKw) {
+    block_or_error()
+  } else if read || !at_stmt_end() {
+    report("E1101", "expected `instead`")
+    if at(Kind.LBrace) {
+      block()
+      ()
+    } else if !at_stmt_end() {
+      skip_to_line_end()
+    }
+  }
+  finish(m, NodeKind.EnsureStmt)
+}
+
+## An ensure statement (Experimental `ensure`, `[fn.ensure]`) where `ensure` and `instead` are
+## names, because the feature is not enabled: E1109 at `ensure`. Returns False, having read
+## nothing, when the statement does not have the form of one.
+fn disabled_ensure_stmt() -> Bool uses { State[Parser] } {
+  if is_name_ensure() {
+    False
+  } else {
+    saved = parser()
+    m = start()
+    report_help(
+      "E1109",
+      "`ensure` is an experimental statement",
+      "enable it with `ensure = true` in the `[experimental]` of `Pome.toml`, or with `--experimental-ensure`",
+    )
+    bump()
+    if !at(Kind.Eq)
+      && !at(Kind.Colon)
+      && ensure_head(False)
+      && at_contextual_kw("instead")
+      && nth(1) == Kind.LBrace {
+      bump()
+      block()
+      finish(m, NodeKind.EnsureStmt)
+      True
+    } else {
+      rewind(saved)
+      set_name_ensure()
+      False
+    }
+  }
+}
+
+## `effect_alias = lower_name "<-" type_ref [ "[" type { "," type } "]" ]`.
+##
+## The right side is read up to the end of the statement even when it is not an effect name, so
+## that `x <- 1`, likely meant as a comparison `x < -1`, gets one diagnostic (E1113, validation).
+## What follows the effect is kept in an Error node.
+fn effect_alias() -> () uses { State[Parser] } {
+  m = start()
+  bump()
+  bump()
+  if at(Kind.TypeName) {
+    path()
+    effect_type_args()
+    if !at_stmt_end() {
+      rest = start()
+      bump_to_stmt_end()
+      finish(rest, NodeKind.Error)
+    }
+  } else if !at_stmt_end() {
+    expr()
+    ()
+  } else {
+    expect(Kind.TypeName)
+    ()
+  }
+  finish(m, NodeKind.EffectAlias)
+}
+
+fn bump_to_stmt_end() -> () uses { State[Parser] } {
+  if !at_stmt_end() {
+    bump()
+    bump_to_stmt_end()
   }
 }
 
@@ -365,14 +406,14 @@ fn block() -> Completed uses { State[Parser] } {
   fn items() -> () uses { State[Parser] } {
     doc = newlines_with_doc()
     local_fn = at_local_fn_start() && (braces_balanced() || line_indent() > indent)
-    if local_fn || !(at(RBrace) || at_eof() || at_decl_start()) {
+    if local_fn || !(at(Kind.RBrace) || at_eof() || at_decl_start()) {
       before = position()
       if local_fn { local_fn_decl(marker_or_start(doc)) } else { stmt() }
       if position() == before {
         # A diagnostic was reported but no token was consumed (e.g. `=` at line start).
         bump_error()
       } else if !at_stmt_end() {
-        report("E0122", "expected newline or `}` after statement")
+        report("E1109", "expected newline or `}` after statement")
         skip_to_line_end()
       }
       items()
@@ -380,13 +421,13 @@ fn block() -> Completed uses { State[Parser] } {
   }
   bump()
   items()
-  expect(RBrace)
-  complete(m, BlockExpr)
+  expect(Kind.RBrace)
+  complete(m, NodeKind.BlockExpr)
 }
 
 ## Inside an unclosed `(` newlines are continuations, so a line start also ends a statement.
 fn at_stmt_end() -> Bool uses { State[Parser] } {
-  at(Newline) || at(RBrace) || at_eof() || at_line_start()
+  at(Kind.Newline) || at(Kind.RBrace) || at_eof() || at_line_start()
 }
 
 ## Wraps everything up to a newline, the matching outer `}` or a declaration at the start of a
@@ -394,16 +435,16 @@ fn at_stmt_end() -> Bool uses { State[Parser] } {
 fn skip_to_line_end() -> () uses { State[Parser] } {
   m = start()
   skip_line(0)
-  finish(m, Error)
+  finish(m, NodeKind.Error)
 }
 
 fn skip_line(depth: Int) -> () uses { State[Parser] } {
-  stop = at_eof() || at_decl_start() || depth == 0 && (at(Newline) || at(RBrace))
+  stop = at_eof() || at_decl_start() || depth == 0 && (at(Kind.Newline) || at(Kind.RBrace))
   if !stop {
     next = current() match {
-      LBrace -> depth + 1
-      RBrace -> depth - 1
-      _      -> depth
+      Kind.LBrace -> depth + 1
+      Kind.RBrace -> depth - 1
+      _           -> depth
     }
     bump()
     skip_line(next)
@@ -415,11 +456,11 @@ fn if_expr() -> () uses { State[Parser] } {
   bump()
   expr()
   block_or_error()
-  if eat(ElseKw) {
-    if at(IfKw) {
+  if eat(Kind.ElseKw) {
+    if at(Kind.IfKw) {
       m = start()
       if_expr()
-      finish(m, IfExpr)
+      finish(m, NodeKind.IfExpr)
     } else {
       block_or_error()
     }
@@ -428,11 +469,11 @@ fn if_expr() -> () uses { State[Parser] } {
 
 ## Without `{`, an expression on the same line is read as the body after one diagnostic.
 fn block_or_error() -> () uses { State[Parser] } {
-  if at(LBrace) {
+  if at(Kind.LBrace) {
     block()
     ()
   } else {
-    expect(LBrace)
+    expect(Kind.LBrace)
     if !at_line_end() {
       expr()
       ()
@@ -440,26 +481,26 @@ fn block_or_error() -> () uses { State[Parser] } {
   }
 }
 
-## `"{" { arm NL } "}"`. `arm = pattern [ "if" expr ] "->" expr`
+## `"{" { arm NL } "}"`. `arm = pattern [ "where" expr ] "->" expr`
 fn arm_list() -> () uses { State[Parser] } {
   m = start()
-  if expect(LBrace) {
+  if expect(Kind.LBrace) {
     arms()
-    expect(RBrace)
+    expect(Kind.RBrace)
     ()
   }
-  finish(m, MatchArmList)
+  finish(m, NodeKind.MatchArmList)
 }
 
 fn arms() -> () uses { State[Parser] } {
   skip_newlines()
-  if !(at(RBrace) || at_eof() || at_decl_start()) {
+  if !(at(Kind.RBrace) || at_eof() || at_decl_start()) {
     before = position()
     arm()
     if position() == before {
       bump_error()
     } else if !at_stmt_end() {
-      report("E0122", "expected newline or `}` after match arm")
+      report("E1109", "expected newline or `}` after match arm")
       skip_to_line_end()
     }
     arms()
@@ -469,30 +510,42 @@ fn arms() -> () uses { State[Parser] } {
 fn arm() -> () uses { State[Parser] } {
   m = start()
   pattern()
-  if at(IfKw) {
-    g = start()
-    bump()
-    expr()
-    finish(g, MatchGuard)
-  }
+  # A guard written after `if` is read as one written after `where`; validation reports it (W1401).
+  if at(Kind.WhereKw) || at(Kind.IfKw) { guard() }
   # Even without the arrow, an expression on the same line is read as the body.
-  if expect(ThinArrow) || !at_line_end() {
+  if expect(Kind.ThinArrow) || !at_line_end() {
     expr()
     ()
   }
-  finish(m, MatchArm)
+  finish(m, NodeKind.MatchArm)
 }
 
-## `"with" with_item { "," with_item } block`,
+## `"where" expr`
+fn guard() -> () uses { State[Parser] } {
+  m = start()
+  bump()
+  expr()
+  finish(m, NodeKind.MatchGuard)
+}
+
+## `"with" ( with_items | "(" with_items ")" ) block`, `with_items = with_item { "," with_item }`,
 ## `with_item = [ lower_name "=" ] supply [ "by" by_right ]`
 fn with_expr() -> () uses { State[Parser] } {
   bump()
-  with_items()
+  if eat(Kind.LParen) {
+    with_items(Kind.RParen)
+    expect(Kind.RParen)
+    ()
+  } else {
+    with_items(Kind.LBrace)
+  }
   block_or_error()
 }
 
-fn with_items() -> () uses { State[Parser] } {
-  bind = if at(LowerName) && nth(1) == Eq {
+## Reads the items up to `end` (`)` or the `{` of the body), which is left for the caller. At least
+## one item is read: an empty list reports the missing item. A trailing comma is accepted.
+fn with_items(end: Kind) -> () uses { State[Parser] } {
+  bind = if at(Kind.LowerName) && nth(1) == Kind.Eq {
     m = start()
     bump()
     bump()
@@ -500,32 +553,34 @@ fn with_items() -> () uses { State[Parser] } {
   } else {
     None
   }
-  if at(LowerName) && nth(1) == Dot {
+  if at(Kind.LowerName) && nth(1) == Kind.Dot {
     cap_member_supply()
-  } else if at(TypeName) {
+  } else if at(Kind.TypeName) {
     target = supply()
     # `AuditLog by HandlerA` plugs a provider into a label.
     if at_contextual_kw("by") {
       m = precede(target)
       bump()
-      if at(TypeName) {
+      if at(Kind.LowerName) && nth(1) == Kind.Dot {
+        cap_member_supply()
+      } else if at(Kind.TypeName) {
         supply()
-        effect_type_args()
+        ()
       } else {
-        expect(TypeName)
+        expect(Kind.TypeName)
         ()
       }
-      finish(m, WithBy)
+      finish(m, NodeKind.WithBy)
     }
   } else {
-    expect(TypeName)
+    expect(Kind.TypeName)
     ()
   }
   bind match {
-    Some(m) -> finish(m, WithBind)
+    Some(m) -> finish(m, NodeKind.WithBind)
     None    -> ()
   }
-  if eat(Comma) { with_items() }
+  if eat(Kind.Comma) && !at(end) { with_items(end) }
 }
 
 ## `lower_name "." type_name "(" [ args ] ")"`: a handler member of a capability as an item of
@@ -535,48 +590,98 @@ fn cap_member_supply() -> () uses { State[Parser] } {
   c = start()
   bump()
   bump()
-  expect(TypeName)
-  finish(c, CapMember)
-  if at(LParen) {
+  expect(Kind.TypeName)
+  finish(c, NodeKind.CapMember)
+  if at(Kind.LParen) {
     arg_list()
   } else {
-    expect(LParen)
+    expect(Kind.LParen)
     ()
   }
-  finish(m, Supply)
+  finish(m, NodeKind.Supply)
 }
 
-## `supply = type_ref [ "(" [ args ] ")" ]`. With arguments, the Path and the ArgList are wrapped
-## in a Supply; without, the item is the Path itself.
+## `supply = type_ref [ "[" type { "," type } "]" ] [ "(" [ args ] ")" ]`: a handler, a layer or a
+## label. With type arguments or arguments, everything is wrapped in a Supply; without, the item is
+## the Path itself.
 fn supply() -> Completed uses { State[Parser] } {
   target = path()
-  if at(LParen) {
-    m = precede(target)
-    arg_list()
-    complete(m, Supply)
-  } else {
+  if !at(Kind.LParen) && !at(Kind.LBrack) {
     target
+  } else {
+    m = precede(target)
+    effect_type_args()
+    if at(Kind.LParen) { arg_list() }
+    complete(m, NodeKind.Supply)
   }
+}
+
+## `"loop" lower_name "(" [ loop_param { "," loop_param } ] ")" [ signature ] block` (`[fn.loop]`).
+fn loop_expr() -> () uses { State[Parser] } {
+  bump()
+  expect(Kind.LowerName)
+  if at(Kind.LParen) {
+    m = start()
+    delimited(Kind.LParen, Kind.RParen, loop_param)
+    finish(m, NodeKind.LoopParamList)
+  } else {
+    expect(Kind.LParen)
+    ()
+  }
+  if at(Kind.ThinArrow) {
+    ret_type()
+  } else if at_contextual_kw("fails") {
+    report("E1101", "expected `->` before `fails`")
+  }
+  effects_and_errors()
+  block_or_error()
+}
+
+## `loop_param = lower_name ":" [ expr ]`.
+##
+## An element that does not start with a name and `:` is read as an expression into a LoopParam
+## without a name, so that validation reports it once. A type name followed by `[` as the initial
+## value (`xs: List[Int]`, a type written where the value goes) keeps the brackets in an Error node,
+## which validation reports too.
+fn loop_param() -> () uses { State[Parser] } {
+  m = start()
+  if at(Kind.LowerName) && nth(1) == Kind.Colon {
+    bump()
+    bump()
+    if !at(Kind.Comma) && !at(Kind.RParen) && !at(Kind.Newline) {
+      type_name = at(Kind.TypeName)
+      expr()
+      if type_name && at(Kind.LBrack) {
+        brackets = start()
+        effect_type_args()
+        finish(brackets, NodeKind.Error)
+      }
+    }
+  } else if !at(Kind.Comma) && !at(Kind.RParen) {
+    expr()
+    ()
+  }
+  finish(m, NodeKind.LoopParam)
 }
 
 ## Higher binds tighter; 0 is not an operator. Comparisons do not associate.
 fn infix_power(kind: Kind) -> Int {
   kind match {
-    PipeGt  -> 1
-    Pipe2   -> 2
-    Amp2    -> 3
-    Eq2     -> 4
-    Neq     -> 4
-    Lt      -> 4
-    LtEq    -> 4
-    Gt      -> 4
-    GtEq    -> 4
-    Plus    -> 5
-    Minus   -> 5
-    Star    -> 6
-    Slash   -> 6
-    Percent -> 6
-    _       -> 0
+    Kind.PipeGt  -> 1
+    Kind.Pipe2   -> 2
+    Kind.Amp2    -> 3
+    Kind.Eq2     -> 4
+    Kind.Neq     -> 4
+    Kind.Lt      -> 4
+    Kind.LtEq    -> 4
+    Kind.Gt      -> 4
+    Kind.GtEq    -> 4
+    Kind.Plus    -> 5
+    Kind.Minus   -> 5
+    Kind.Star    -> 6
+    Kind.Slash   -> 6
+    Kind.Percent -> 6
+    _            -> 0
   }
 }
 
@@ -591,17 +696,28 @@ fn expr_bp(min: Int) -> Option[Completed] uses { State[Parser] } {
 fn binary_rest(lhs: Completed, min: Int, after_comparison: Bool) -> Completed
   uses { State[Parser] } {
   power = infix_power(current())
-  if power == 0 || power < min {
+  if at(Kind.LeftArrow) && min <= 4 {
+    # `<-` is one token (`[grammar.lex]`), so `a<-1` is not `a < -1`. It is reported once, and the
+    # rest is read as the right operand of a comparison.
+    report(
+      "E1113",
+      "`<-` can only bind an effect at the start of a statement (`x <- E`); to compare with a negative value, write `a < -b`",
+    )
+    m = precede(lhs)
+    bump()
+    expr_bp(5)
+    binary_rest(complete(m, NodeKind.Error), min, True)
+  } else if power == 0 || power < min {
     lhs
   } else {
     is_comparison = power == 4
     if is_comparison && after_comparison {
-      report("E0119", "comparison operators cannot be chained")
+      report("E1106", "comparison operators cannot be chained")
     }
     m = precede(lhs)
     bump()
     expr_bp(power + 1)
-    binary_rest(complete(m, BinExpr), min, is_comparison)
+    binary_rest(complete(m, NodeKind.BinExpr), min, is_comparison)
   }
 }
 
@@ -610,11 +726,11 @@ fn unary() -> Option[Completed] uses { State[Parser] } {
   current() match {
     # `|` and `||` never start any other operand, so in operand position they start an anonymous
     # function. The body is an `expr`, so it takes everything to its right.
-    Pipe  -> Some(lambda())
-    Pipe2 -> Some(lambda())
-    Bang  -> Some(prefix_expr())
-    Minus -> Some(prefix_expr())
-    UseKw -> Some(use_expr())
+    Kind.Pipe  -> Some(lambda())
+    Kind.Pipe2 -> Some(lambda())
+    Kind.Bang  -> Some(prefix_expr())
+    Kind.Minus -> Some(prefix_expr())
+    Kind.UseKw -> Some(use_expr())
     _ -> primary() match {
       None      -> None
       Some(lhs) -> Some(postfix_ops(lhs))
@@ -627,32 +743,32 @@ fn lambda() -> Completed uses { State[Parser] } {
   closure_param_list()
   # A newline right after the list ends the statement; `expr` reports the missing body.
   expr()
-  complete(m, LambdaExpr)
+  complete(m, NodeKind.LambdaExpr)
 }
 
 fn prefix_expr() -> Completed uses { State[Parser] } {
   m = start()
   bump()
   unary()
-  complete(m, PrefixExpr)
+  complete(m, NodeKind.PrefixExpr)
 }
 
 fn use_expr() -> Completed uses { State[Parser] } {
   m = start()
   bump()
-  if at(TypeName) {
+  if at(Kind.TypeName) {
     path()
     effect_type_args()
   } else {
-    expect(TypeName)
+    expect(Kind.TypeName)
     ()
   }
-  u = complete(m, UseExpr)
-  if !at(Dot) && !at(LParen) {
+  u = complete(m, NodeKind.UseExpr)
+  if !at(Kind.Dot) && !at(Kind.LParen) {
     u
   } else {
     # Treat it as forgotten parentheses: one diagnostic, then read the rest as a call.
-    report("E0121", "wrap `use` in parentheses to call its operations: `(use X).op()`")
+    report("E1108", "wrap `use` in parentheses to call its operations: `(use X).op()`")
     postfix_ops(u)
   }
 }
@@ -660,24 +776,57 @@ fn use_expr() -> Completed uses { State[Parser] } {
 ## `{ "(" [ args ] ")" | "." lower_name }` after `primary`
 fn postfix_ops(lhs: Completed) -> Completed uses { State[Parser] } {
   current() match {
-    LParen -> {
+    Kind.LParen -> {
       m = precede(lhs)
       arg_list()
-      postfix_ops(complete(m, CallExpr))
+      postfix_ops(complete(m, NodeKind.CallExpr))
     }
-    Dot -> {
+    Kind.Dot -> {
       m = precede(lhs)
       bump()
       # `fs.Open(path)` opens a handler member of a capability inside an init.
-      if at(TypeName) {
+      if at(Kind.TypeName) {
         bump()
       } else {
-        expect(LowerName)
+        expect(Kind.LowerName)
         ()
       }
-      postfix_ops(complete(m, FieldExpr))
+      postfix_ops(complete(m, NodeKind.FieldExpr))
+    }
+    # Postfix `!` and `?` (`[grammar.expr]`). A line break never precedes them (`[fn.operator]`).
+    Kind.Bang where !at_line_start() -> {
+      m = precede(lhs)
+      bump()
+      postfix_ops(complete(m, NodeKind.DivertExpr))
+    }
+    Kind.Question where !at_line_start() -> {
+      m = precede(lhs)
+      bump()
+      rejoin_type()
+      postfix_ops(complete(m, NodeKind.RejoinExpr))
     }
     _ -> lhs
+  }
+}
+
+## The type of `?T?`, after the first `?`. An upper name is read too, so that a type parameter there
+## is reported by name resolution.
+fn rejoin_type() -> () uses { State[Parser] } {
+  named = at(Kind.TypeName) || at(Kind.UpperName)
+  if named && !at_line_start() {
+    if at(Kind.TypeName) {
+      path()
+      ()
+    } else {
+      v = start()
+      bump()
+      finish(v, NodeKind.TypeVar)
+    }
+    if at(Kind.Question) && !at_line_start() {
+      bump()
+    } else {
+      report("E1101", "expected `?`")
+    }
   }
 }
 
@@ -694,63 +843,69 @@ fn primary() -> Option[Completed] uses { State[Parser] } {
   } else {
     kind match {
       # `Self` as an expression constructs a handler in its init (`[grammar.expr]`).
-      LowerName  -> Some(token_expr(NameRef))
-      UpperName  -> Some(token_expr(NameRef))
-      SelfKw     -> Some(token_expr(NameRef))
-      SelfTypeKw -> Some(token_expr(NameRef))
-      Underscore -> Some(token_expr(UnderscoreExpr))
-      TypeName -> {
+      Kind.LowerName  -> Some(token_expr(NodeKind.NameRef))
+      Kind.UpperName  -> Some(token_expr(NodeKind.NameRef))
+      Kind.SelfKw     -> Some(token_expr(NodeKind.NameRef))
+      Kind.SelfTypeKw -> Some(token_expr(NodeKind.NameRef))
+      Kind.Underscore -> Some(token_expr(NodeKind.UnderscoreExpr))
+      Kind.TypeName -> {
         m = start()
         path()
-        Some(complete(m, PathExpr))
+        Some(complete(m, NodeKind.PathExpr))
       }
-      LParen -> {
+      Kind.LParen -> {
         m = start()
         node = paren_expr()
         Some(complete(m, node))
       }
-      LBrack -> {
+      Kind.LBrack -> {
         m = start()
         list_expr()
-        Some(complete(m, ListExpr))
+        Some(complete(m, NodeKind.ListExpr))
       }
-      LBrace     -> Some(block())
-      IfKw -> {
+      Kind.LBrace     -> Some(block())
+      Kind.IfKw -> {
         m = start()
         if_expr()
-        Some(complete(m, IfExpr))
+        Some(complete(m, NodeKind.IfExpr))
       }
       # Prefix `match x { ... }` is not in the grammar (spec 6.5). It is read in that shape to
       # recover, keeping the arms for the later passes.
-      MatchKw -> {
+      Kind.MatchKw -> {
         m = start()
-        report("E0142", "`match` comes after the value: write `value match { ... }`")
+        report("E1401", "`match` comes after the value: write `value match { ... }`")
         bump()
         expr()
         arm_list()
-        Some(complete(m, MatchExpr))
+        Some(complete(m, NodeKind.MatchExpr))
       }
-      WithKw -> {
+      Kind.WithKw -> {
         m = start()
         with_expr()
-        Some(complete(m, WithExpr))
+        Some(complete(m, NodeKind.WithExpr))
       }
-      # The old form `fn(params) { ... }` (E0148, reported by validation), read into the node of
+      Kind.BreakKw    -> Some(token_expr(NodeKind.BreakExpr))
+      Kind.LoopKw -> {
+        m = start()
+        loop_expr()
+        Some(complete(m, NodeKind.LoopExpr))
+      }
+      # The old form `fn(params) { ... }` (E1405, reported by validation), read into the node of
       # an anonymous function.
-      FnKw -> {
+      Kind.FnKw -> {
         m = start()
         bump()
-        if at(LParen) {
+        if at(Kind.LParen) {
           old_lambda_param_list()
         } else {
-          expect(LParen)
+          expect(Kind.LParen)
           ()
         }
         block_or_error()
-        Some(complete(m, LambdaExpr))
+        Some(complete(m, NodeKind.LambdaExpr))
       }
       _ -> {
-        err_recover("E0118", "expected expression", RECOVERY)
+        err_recover("E1102", "expected expression", RECOVERY)
         None
       }
     }
@@ -762,24 +917,24 @@ fn paren_expr() -> NodeKind uses { State[Parser] } {
   bump()
   (count, trailing_comma) = paren_elements(0)
   if count == 1 && trailing_comma {
-    report("E0112", "a tuple needs at least two elements")
+    report("E1103", "a tuple needs at least two elements")
   }
-  expect(RParen)
+  expect(Kind.RParen)
   if count == 0 {
-    UnitExpr
+    NodeKind.UnitExpr
   } else if count == 1 && !trailing_comma {
-    ParenExpr
+    NodeKind.ParenExpr
   } else {
-    TupleExpr
+    NodeKind.TupleExpr
   }
 }
 
 fn paren_elements(count: Int) -> (Int, Bool) uses { State[Parser] } {
-  if at(RParen) || at_eof() {
+  if at(Kind.RParen) || at_eof() {
     (count, count > 0)
   } else {
     expr()
-    if eat(Comma) { paren_elements(count + 1) } else { (count + 1, False) }
+    if eat(Kind.Comma) { paren_elements(count + 1) } else { (count + 1, False) }
   }
 }
 
@@ -787,22 +942,22 @@ fn paren_elements(count: Int) -> (Int, Bool) uses { State[Parser] } {
 fn list_expr() -> () uses { State[Parser] } {
   bump()
   list_elements(False, False)
-  expect(RBrack)
+  expect(Kind.RBrack)
   ()
 }
 
 fn list_elements(has_element: Bool, seen_rest: Bool) -> () uses { State[Parser] } {
-  if !at(RBrack) && !at_eof() {
-    if seen_rest { report("E0114", "`..` must come last") }
-    (element, rest) = if at(Dot2) {
-      if !has_element { report("E0115", "`..` needs at least one element before it") }
+  if !at(Kind.RBrack) && !at_eof() {
+    if seen_rest { report("E1104", "`..` must come last") }
+    (element, rest) = if at(Kind.Dot2) {
+      if !has_element { report("E1104", "`..` needs at least one element before it") }
       rest_expr()
       (has_element, True)
     } else {
       expr()
       (True, seen_rest)
     }
-    if eat(Comma) { list_elements(element, rest) }
+    if eat(Kind.Comma) { list_elements(element, rest) }
   }
 }
 
@@ -811,11 +966,11 @@ fn rest_expr() -> () uses { State[Parser] } {
   m = start()
   bump()
   kind = current()
-  if !(kind == Comma || kind == RBrack || kind == RParen) {
+  if !(kind == Kind.Comma || kind == Kind.RBrack || kind == Kind.RParen) {
     expr()
     ()
   }
-  finish(m, RestExpr)
+  finish(m, NodeKind.RestExpr)
 }
 
 ## `"(" [ args ] ")"`. `args = arg { "," arg } [ "," ".." expr ] | ".." expr`,
@@ -824,39 +979,39 @@ fn arg_list() -> () uses { State[Parser] } {
   m = start()
   bump()
   args(False, False)
-  expect(RParen)
-  finish(m, ArgList)
+  expect(Kind.RParen)
+  finish(m, NodeKind.ArgList)
 }
 
 fn args(seen_named: Bool, seen_spread: Bool) -> () uses { State[Parser] } {
-  if !at(RParen) && !at_eof() {
-    if seen_spread { report("E0114", "`..` must come last") }
-    (named, spread) = if at(LowerName) && nth(1) == Colon {
+  if !at(Kind.RParen) && !at_eof() {
+    if seen_spread { report("E1104", "`..` must come last") }
+    (named, spread) = if at(Kind.LowerName) && nth(1) == Kind.Colon {
       a = start()
       bump()
       bump()
       arg_value()
-      finish(a, NamedArg)
+      finish(a, NodeKind.NamedArg)
       (True, seen_spread)
-    } else if at(Dot2) {
+    } else if at(Kind.Dot2) {
       a = start()
       bump()
       arg_value()
-      finish(a, SpreadArg)
+      finish(a, NodeKind.SpreadArg)
       (seen_named, True)
     } else {
       if seen_named {
-        report("E0120", "positional arguments cannot follow named arguments")
+        report("E1107", "positional arguments cannot follow named arguments")
       }
       expr()
       (seen_named, seen_spread)
     }
-    if eat(Comma) { args(named, spread) }
+    if eat(Kind.Comma) { args(named, spread) }
   }
 }
 
 fn arg_value() -> () uses { State[Parser] } {
-  if !at(Comma) && !at(RParen) {
+  if !at(Kind.Comma) && !at(Kind.RParen) {
     expr()
     ()
   }
@@ -868,25 +1023,23 @@ fn arg_value() -> () uses { State[Parser] } {
 ## `{ import NL } { decl NL }`. A declaration not followed by a newline gets a diagnostic, and the
 ## parser skips to the next declaration.
 pub fn source_file() -> () uses { State[Parser] } {
-  root = start()
   decls(False)
-  finish(root, Root)
 }
 
 fn decls(seen_decl: Bool) -> () uses { State[Parser] } {
   doc = newlines_with_doc()
   if !at_eof() {
     m = marker_or_start(doc)
-    seen = if at(ImportKw) {
-      if seen_decl { report("E0127", "imports must come before declarations") }
+    seen = if at(Kind.ImportKw) {
+      if seen_decl { report("E1201", "imports must come before declarations") }
       import_decl(m)
       seen_decl
     } else {
       decl(m)
       True
     }
-    if !at(Newline) && !at_eof() && !at_line_start() {
-      report("E0122", "expected newline after declaration")
+    if !at(Kind.Newline) && !at_eof() && !at_line_start() {
+      report("E1109", "expected newline after declaration")
       skip_to_decl()
     }
     decls(seen)
@@ -900,7 +1053,7 @@ fn newlines_with_doc() -> Option[Marker] uses { State[Parser] } {
 }
 
 fn newlines_doc(doc: Option[Marker]) -> Option[Marker] uses { State[Parser] } {
-  if at(Newline) {
+  if at(Kind.Newline) {
     next = doc match {
       None    -> if at_doc_comment() { Some(start()) } else { None }
       Some(_) -> doc
@@ -915,70 +1068,77 @@ fn newlines_doc(doc: Option[Marker]) -> Option[Marker] uses { State[Parser] } {
 ## `"import" module_path [ "." "{" import_item { "," import_item } "}" ]`
 fn import_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  if at(TypeName) {
+  if at(Kind.TypeName) {
     path()
     ()
   } else {
-    err_recover("E0110", "expected module path", [Newline])
+    err_recover("E1101", "expected module path", [Kind.Newline])
   }
-  if at(Dot) && nth(1) == LBrace {
+  if at(Kind.Dot) && nth(1) == Kind.LBrace {
     list = start()
     bump()
-    delimited(LBrace, RBrace, import_item)
-    finish(list, ImportList)
+    delimited(Kind.LBrace, Kind.RBrace, import_item)
+    finish(list, NodeKind.ImportList)
   }
-  finish(m, Import)
+  finish(m, NodeKind.Import)
 }
 
 fn import_item() -> () uses { State[Parser] } {
   kind = current()
-  if kind == LowerName || kind == TypeName || kind == UpperName {
+  if kind == Kind.LowerName || kind == Kind.TypeName || kind == Kind.UpperName {
     bump()
   } else {
-    err_recover("E0110", "expected name to import", [Comma, RBrace, Newline])
+    err_recover("E1101", "expected name to import", [Kind.Comma, Kind.RBrace, Kind.Newline])
   }
 }
 
 ## `{ annotation NL } [ "pub" [ "opaque" ] ] item | impl_decl`
 fn decl(m: Marker) -> () uses { State[Parser] } {
   annotated = decl_annotations(False)
-  public = eat(PubKw)
-  if at(OpaqueKw) {
+  public = eat(Kind.PubKw)
+  if at(Kind.OpaqueKw) {
     if !public {
-      report("E0131", "`opaque` must follow `pub`")
-    } else if !(nth(1) == TypeKw || nth(1) == EnumKw) {
-      report("E0131", "`opaque` can only be used on `type` and `enum`")
+      report("E1205", "`opaque` must follow `pub`")
+    } else if !(nth(1) == Kind.TypeKw || nth(1) == Kind.EnumKw) {
+      report("E1205", "`opaque` can only be used on `type` and `enum`")
     }
     bump()
   }
-  if at(ImplKw) && (public || annotated) {
-    report("E0133", "`impl` cannot have `pub` or annotations")
+  if at(Kind.ImplKw) && (public || annotated) {
+    report("E1207", "`impl` cannot have `pub` or annotations")
+  }
+  # `pure` is a node of its own, so that the name of the fn is still the only name token of the
+  # declaration.
+  if at_pure_fn() {
+    mark = start()
+    bump()
+    finish(mark, NodeKind.PureMark)
   }
   current() match {
-    FnKw      -> fn_decl(m)
-    SuspendKw -> fn_decl(m)
-    TypeKw    -> type_decl(m)
-    ErrorKw   -> error_decl(m)
-    EnumKw    -> enum_decl(m)
-    ConstKw   -> const_decl(m)
-    EffectKw  -> effect_decl(m)
-    HandlerKw -> handler_decl(m)
-    LayerKw   -> layer_decl(m)
-    TraitKw   -> trait_decl(m)
-    ImplKw    -> impl_decl(m)
+    Kind.FnKw      -> fn_decl(m, False)
+    Kind.SuspendKw -> fn_decl(m, False)
+    Kind.TypeKw    -> type_decl(m)
+    Kind.ErrorKw   -> error_decl(m)
+    Kind.EnumKw    -> enum_decl(m)
+    Kind.ConstKw   -> const_decl(m)
+    Kind.EffectKw  -> effect_decl(m)
+    Kind.HandlerKw -> handler_decl(m)
+    Kind.LayerKw   -> layer_decl(m)
+    Kind.TraitKw   -> trait_decl(m)
+    Kind.ImplKw    -> impl_decl(m)
     _ -> {
-      report("E0126", "expected declaration")
+      report("E1102", "expected declaration")
       if !at_eof() { skip_to_decl() }
-      finish(m, Error)
+      finish(m, NodeKind.Error)
     }
   }
 }
 
 fn decl_annotations(annotated: Bool) -> Bool uses { State[Parser] } {
-  if at(At) {
+  if at(Kind.At) {
     named = annotation()
-    if named && !at_eof() && !eat(Newline) && !at_line_start() {
-      report("E0110", "expected newline after annotation")
+    if named && !at_eof() && !eat(Kind.Newline) && !at_line_start() {
+      report("E1101", "expected newline after annotation")
     }
     skip_newlines()
     decl_annotations(True)
@@ -989,7 +1149,7 @@ fn decl_annotations(annotated: Bool) -> Bool uses { State[Parser] } {
 
 ## Annotations each followed by any newlines, as before a local fn or a variant.
 fn annotations() -> () uses { State[Parser] } {
-  if at(At) {
+  if at(Kind.At) {
     annotation()
     skip_newlines()
     annotations()
@@ -1003,27 +1163,27 @@ fn annotations() -> () uses { State[Parser] } {
 fn annotation() -> Bool uses { State[Parser] } {
   m = start()
   bump()
-  named = expect(LowerName)
-  if at(LParen) {
+  named = expect(Kind.LowerName)
+  if at(Kind.LParen) {
     args = start()
-    delimited(LParen, RParen, annot_arg)
-    finish(args, AnnotArgList)
+    delimited(Kind.LParen, Kind.RParen, annot_arg)
+    finish(args, NodeKind.AnnotArgList)
   }
-  finish(m, Annotation)
+  finish(m, NodeKind.Annotation)
   named
 }
 
 fn annot_arg() -> () uses { State[Parser] } {
   arg = start()
-  if at(LowerName) {
+  if at(Kind.LowerName) {
     bump()
-    if eat(Colon) { annot_literal() }
-  } else if at(TypeName) {
+    if eat(Kind.Colon) { annot_literal() }
+  } else if at(Kind.TypeName) {
     annot_path()
   } else {
     annot_literal()
   }
-  finish(arg, AnnotArg)
+  finish(arg, NodeKind.AnnotArg)
 }
 
 ## `Http.Server.serve`: type names joined by `.`, then a lower name.
@@ -1031,18 +1191,18 @@ fn annot_path() -> () uses { State[Parser] } {
   m = start()
   bump()
   annot_path_rest()
-  finish(m, AnnotPath)
+  finish(m, NodeKind.AnnotPath)
 }
 
 fn annot_path_rest() -> () uses { State[Parser] } {
-  if !at(Dot) {
-    report("E0110", "expected `.` and a function name after the module path")
+  if !at(Kind.Dot) {
+    report("E1101", "expected `.` and a function name after the module path")
   } else {
     bump()
-    if eat(TypeName) {
+    if eat(Kind.TypeName) {
       annot_path_rest()
     } else {
-      expect(LowerName)
+      expect(Kind.LowerName)
       ()
     }
   }
@@ -1053,7 +1213,7 @@ fn annot_literal() -> () uses { State[Parser] } {
     literal(interp)
     ()
   } else {
-    err_recover("E0110", "expected name or literal", [Comma, RParen, Newline])
+    err_recover("E1101", "expected name or literal", [Kind.Comma, Kind.RParen, Kind.Newline])
   }
 }
 
@@ -1062,7 +1222,7 @@ fn annot_literal() -> () uses { State[Parser] } {
 fn skip_to_decl() -> () uses { State[Parser] } {
   m = start()
   skip_decl_tokens()
-  finish(m, Error)
+  finish(m, NodeKind.Error)
 }
 
 fn skip_decl_tokens() -> () uses { State[Parser] } {
@@ -1075,75 +1235,88 @@ fn skip_decl_tokens() -> () uses { State[Parser] } {
 ## `effect_ref { "+" effect_ref }` after the `:` of a handler or a handler member. Each effect is
 ## a HandlerEffect.
 fn handler_effects() -> () uses { State[Parser] } {
-  if at(TypeName) {
+  if at(Kind.TypeName) {
     c = start()
     path()
     effect_type_args()
-    finish(c, HandlerEffect)
-    if eat(Plus) { handler_effects() }
+    finish(c, NodeKind.HandlerEffect)
+    if eat(Kind.Plus) { handler_effects() }
   } else {
-    expect(TypeName)
+    expect(Kind.TypeName)
     ()
   }
 }
 
 ## `[ "suspend" ] "fn" lower_name [ type_params ] "(" [ params ] ")" [ signature ] [ block ]`
-fn fn_decl(m: Marker) -> () uses { State[Parser] } {
-  fn_head_and_body()
-  finish(m, FnDecl)
+##
+## With `patterns` (a fn in an impl or a handler), each parameter is a pattern with an optional type
+## (`[fn.decl]`); otherwise it is a name.
+fn fn_decl(m: Marker, patterns: Bool) -> () uses { State[Parser] } {
+  fn_head_and_body(patterns)
+  finish(m, NodeKind.FnDecl)
 }
 
 ## `local_fn = "fn" lower_name "(" [ params ] ")" [ signature ] block` (`[fn.local]`), a statement
 ## of a block. The attributes, `pub`, `suspend` and type parameters of a top-level fn are read too,
-## and validation reports them (E0150). A missing body is reported here.
+## and validation reports them (E1212). A missing body is reported here.
 fn local_fn_decl(m: Marker) -> () uses { State[Parser] } {
   annotations()
-  eat(PubKw)
-  if !fn_head_and_body() {
-    report("E0110", "expected `{` and the body of the local function")
+  eat(Kind.PubKw)
+  if !fn_head_and_body(False) {
+    report("E1101", "expected `{` and the body of the local function")
   }
-  finish(m, LocalFn)
+  finish(m, NodeKind.LocalFn)
 }
 
 ## At the start of a local fn: `fn` and a name, or the attributes, `pub` and `suspend` that a
 ## top-level fn can have before `fn`.
 fn at_local_fn_start() -> Bool uses { State[Parser] } {
   current() match {
-    FnKw      -> nth(1) == LowerName
-    SuspendKw -> nth(1) == FnKw
-    PubKw     -> nth(1) == FnKw || nth(1) == SuspendKw
-    At        -> True
-    _         -> False
+    Kind.FnKw      -> nth(1) == Kind.LowerName
+    Kind.SuspendKw -> nth(1) == Kind.FnKw
+    Kind.PubKw     -> nth(1) == Kind.FnKw || nth(1) == Kind.SuspendKw
+    Kind.At        -> True
+    _              -> False
   }
 }
 
 ## The part of a fn from `suspend` to its body, shared by top-level and local fns. Returns whether
 ## there is a body.
-fn fn_head_and_body() -> Bool uses { State[Parser] } {
-  eat(SuspendKw)
-  expect(FnKw)
-  decl_name(LowerName)
-  if at(LBrack) { type_param_list() }
-  params_or_expect()
-  if at(ThinArrow) {
-    ret_type()
-  } else if at_contextual_kw("fails") {
-    report("E0110", "expected `->` before `fails`")
-  }
-  if !effects_and_errors() { old_uses_clause_on_next_line() }
-  if at(LBrace) {
-    block()
-    True
-  } else {
+fn fn_head_and_body(patterns: Bool) -> Bool uses { State[Parser] } {
+  eat(Kind.SuspendKw)
+  expect(Kind.FnKw)
+  decl_name(Kind.LowerName)
+  if at(Kind.LBrack) { type_param_list() }
+  if patterns && at_contextual_kw("by") {
+    # `fn name by e` (`[effect.handler]`, `[trait.impl]`) is not implemented. It is read as a whole,
+    # so that validation reports only that.
+    by = start()
+    bump()
+    expr()
+    finish(by, NodeKind.Error)
     False
+  } else {
+    if patterns && at(Kind.LParen) { pattern_param_list() } else { params_or_expect() }
+    if at(Kind.ThinArrow) {
+      ret_type()
+    } else if at_contextual_kw("fails") {
+      report("E1101", "expected `->` before `fails`")
+    }
+    if !effects_and_errors() { old_uses_clause_on_next_line() }
+    if at(Kind.LBrace) {
+      block()
+      True
+    } else {
+      False
+    }
   }
 }
 
 fn params_or_expect() -> () uses { State[Parser] } {
-  if at(LParen) {
+  if at(Kind.LParen) {
     param_list()
   } else {
-    expect(LParen)
+    expect(Kind.LParen)
     ()
   }
 }
@@ -1152,84 +1325,90 @@ fn params_or_expect() -> () uses { State[Parser] } {
 ## `type_param = ( upper_name | type_name ) [ ":" bound { "+" bound } ]`
 fn type_param_list() -> () uses { State[Parser] } {
   m = start()
-  delimited(LBrack, RBrack, type_param)
-  finish(m, TypeParamList)
+  delimited(Kind.LBrack, Kind.RBrack, type_param)
+  finish(m, NodeKind.TypeParamList)
 }
 
 fn type_param() -> () uses { State[Parser] } {
   m = start()
-  if !eat(UpperName) && !eat(TypeName) {
-    err_recover("E0110", "expected type parameter name", [Colon, Comma, RBrack, Newline])
+  if !eat(Kind.UpperName) && !eat(Kind.TypeName) {
+    err_recover(
+      "E1101",
+      "expected type parameter name",
+      [Kind.Colon, Kind.Comma, Kind.RBrack, Kind.Newline],
+    )
   }
-  if eat(Colon) { bounds() }
-  finish(m, TypeParam)
+  if eat(Kind.Colon) { bounds() }
+  finish(m, NodeKind.TypeParam)
 }
 
 fn bounds() -> () uses { State[Parser] } {
   path_or_expect()
-  if eat(Plus) { bounds() }
+  if eat(Kind.Plus) { bounds() }
 }
 
 ## `"type" type_name [ type_params ] [ "(" [ fields ] ")" ] [ derive ]`
 fn type_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  decl_name(TypeName)
-  if at(LBrack) { type_param_list() }
-  if at(LParen) { field_list() }
+  decl_name(Kind.TypeName)
+  if at(Kind.LBrack) { type_param_list() }
+  if at(Kind.LParen) { field_list() }
+  bound_clause()
   derive_clause()
-  finish(m, TypeDecl)
+  finish(m, NodeKind.TypeDecl)
 }
 
 ## `"error" type_name [ "(" [ fields ] ")" ] [ derive ]`
 fn error_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  decl_name(TypeName)
-  if at(LParen) { field_list() }
+  decl_name(Kind.TypeName)
+  if at(Kind.LParen) { field_list() }
   derive_clause()
-  finish(m, ErrorDecl)
+  finish(m, NodeKind.ErrorDecl)
 }
 
 ## `"enum" type_name [ type_params ] "{" variant { sep variant } "}" [ derive ]`. `sep = "," | NL`
 fn enum_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  decl_name(TypeName)
-  if at(LBrack) { type_param_list() }
-  if at(LBrace) {
+  decl_name(Kind.TypeName)
+  if at(Kind.LBrack) { type_param_list() }
+  bound_clause()
+  if at(Kind.LBrace) {
     variant_list()
   } else {
-    expect(LBrace)
+    expect(Kind.LBrace)
     ()
   }
   derive_clause()
-  finish(m, EnumDecl)
+  finish(m, NodeKind.EnumDecl)
 }
 
 fn variant_list() -> () uses { State[Parser] } {
   list = start()
   bump()
   separated_items("variants", variant)
-  expect(RBrace)
-  finish(list, VariantList)
+  expect(Kind.RBrace)
+  finish(list, NodeKind.VariantList)
 }
 
 fn variant(m: Marker) -> () uses { State[Parser] } {
   annotations()
   kind = current()
-  if kind == LowerName || kind == UpperName {
+  if kind == Kind.LowerName || kind == Kind.UpperName {
     # Only the name class differs. Report it and read it as a variant.
-    report("E0110", "expected variant name (a type name)")
+    report("E1101", "expected variant name (a type name)")
     variant_rest(m)
-  } else if kind == TypeName {
+  } else if kind == Kind.TypeName {
     variant_rest(m)
   } else {
-    err_recover("E0110", "expected variant name", [Comma, RBrace, Newline])
+    err_recover("E1101", "expected variant name", [Kind.Comma, Kind.RBrace, Kind.Newline])
   }
 }
 
 fn variant_rest(m: Marker) -> () uses { State[Parser] } {
   bump()
-  if at(LParen) { variant_fields() }
-  finish(m, Variant)
+  if at(Kind.LParen) { variant_fields() }
+  finish(m, NodeKind.Variant)
 }
 
 ## Reads elements separated by commas or newlines, from right after `{` up to before `}`.
@@ -1239,18 +1418,18 @@ fn variant_rest(m: Marker) -> () uses { State[Parser] } {
 fn separated_items(what: String, item: fn(Marker) -> () uses { State[Parser] }) -> ()
   uses { State[Parser] } {
   doc = newlines_with_doc()
-  if !(at(RBrace) || at_eof() || (at_decl_start() && !at_annotated_variant())) {
+  if !(at(Kind.RBrace) || at_eof() || (at_decl_start() && !at_annotated_variant())) {
     m = marker_or_start(doc)
     before = position()
     item(m)
     if position() == before {
       # Not even one token was read. Skip that token to make progress.
       bump_error()
-    } else if !(eat(Comma) || at_line_end() || at_line_start()) {
-      report("E0110", "expected `,` or newline between #{what}")
+    } else if !(eat(Kind.Comma) || at_line_end() || at_line_start()) {
+      report("E1101", "expected `,` or newline between #{what}")
       e = start()
       skip_item_rest()
-      finish(e, Error)
+      finish(e, NodeKind.Error)
     }
     separated_items(what, item)
   }
@@ -1266,19 +1445,19 @@ fn skip_item_rest() -> () uses { State[Parser] } {
 ## At attributes followed, across newlines, by a type name: the start of a variant, not of the
 ## next declaration. An enum missing its `}` before `@test fn` still ends there.
 fn at_annotated_variant() -> Bool uses { State[Parser] } {
-  at(At) && annotated_variant(0)
+  at(Kind.At) && annotated_variant(0)
 }
 
 fn annotated_variant(n: Int) -> Bool uses { State[Parser] } {
-  if nth(n) == At {
-    if nth(n + 1) != LowerName {
+  if nth(n) == Kind.At {
+    if nth(n + 1) != Kind.LowerName {
       False
     } else {
-      after = if nth(n + 2) == LParen { after_parens(n + 2, 0) } else { n + 2 }
+      after = if nth(n + 2) == Kind.LParen { after_parens(n + 2, 0) } else { n + 2 }
       if after < 0 { False } else { annotated_variant(newlines_from(after)) }
     }
   } else {
-    nth(n) == TypeName
+    nth(n) == Kind.TypeName
   }
 }
 
@@ -1286,56 +1465,67 @@ fn annotated_variant(n: Int) -> Bool uses { State[Parser] } {
 ## first.
 fn after_parens(n: Int, depth: Int) -> Int uses { State[Parser] } {
   kind = nth(n)
-  if kind == Newline || kind == Eof {
+  if kind == Kind.Newline || kind == Kind.Eof {
     -1
   } else {
-    next = if kind == LParen { depth + 1 } else if kind == RParen { depth - 1 } else { depth }
+    next = if kind == Kind.LParen {
+      depth + 1
+    } else if kind == Kind.RParen {
+      depth - 1
+    } else {
+      depth
+    }
     if next == 0 { n + 1 } else { after_parens(n + 1, next) }
   }
 }
 
-## FieldList if named, TupleFieldList if unnamed; mixing them is E0128. The first field decides.
+## FieldList if named, TupleFieldList if unnamed; mixing them is E1202. The first field decides.
 fn variant_fields() -> () uses { State[Parser] } {
   m = start()
   n = newlines_from(1)
   first = nth(n)
-  named = (first == At || (first == LowerName && nth(n + 1) == Colon))
-  delimited(LParen, RParen, || {
-    is_named = at(At) || (at(LowerName) && nth(1) == Colon)
+  named = (first == Kind.At || (first == Kind.LowerName && nth(n + 1) == Kind.Colon))
+  delimited(Kind.LParen, Kind.RParen, || {
+    is_named = at(Kind.At) || (at(Kind.LowerName) && nth(1) == Kind.Colon)
     if is_named != named {
-      report("E0128", "a variant cannot mix named and positional fields")
+      report("E1202", "a variant cannot mix named and positional fields")
     }
     if is_named { field() } else { type_() }
   })
-  finish(m, if named { FieldList } else { TupleFieldList })
+  finish(m, if named { NodeKind.FieldList } else { NodeKind.TupleFieldList })
 }
 
 ## `"(" [ field { "," field } ] ")"`
 fn field_list() -> () uses { State[Parser] } {
   m = start()
-  delimited(LParen, RParen, field)
-  finish(m, FieldList)
+  delimited(Kind.LParen, Kind.RParen, field)
+  finish(m, NodeKind.FieldList)
 }
 
 ## `{ annotation } lower_name ":" type`
 fn field() -> () uses { State[Parser] } {
   m = start()
   field_annotations()
-  if !at(LowerName) {
-    err_recover("E0110", "expected field name", [Comma, RParen, Newline])
+  if !at(Kind.LowerName) {
+    err_recover("E1101", "expected field name", [Kind.Comma, Kind.RParen, Kind.Newline])
   } else {
     bump()
     # Read a type even without `:` if one follows.
-    if expect(Colon) || at_type_start() { type_() }
+    if expect(Kind.Colon) || at_type_start() { type_() }
   }
-  finish(m, Field)
+  finish(m, NodeKind.Field)
 }
 
 fn field_annotations() -> () uses { State[Parser] } {
-  if at(At) {
+  if at(Kind.At) {
     annotation()
     field_annotations()
   }
+}
+
+## `"uses" effect_ref` of a capability-bound type (`[type.rules]`), as a UsesClause.
+fn bound_clause() -> () uses { State[Parser] } {
+  if at_contextual_kw("uses") { uses_clause() }
 }
 
 ## `"derive" type_ref { "," type_ref }`. May be written on the next line. A doc comment in between
@@ -1345,68 +1535,78 @@ fn derive_clause() -> () uses { State[Parser] } {
     m = marker_or_start(newlines_with_doc())
     bump()
     derive_names()
-    finish(m, DeriveClause)
+    finish(m, NodeKind.DeriveClause)
   }
 }
 
 fn derive_names() -> () uses { State[Parser] } {
   path_or_expect()
-  if eat(Comma) { derive_names() }
+  if eat(Kind.Comma) { derive_names() }
 }
 
 ## On a different token, reports a diagnostic and, unless the declaration continues, wraps it in
 ## Error and skips it.
 fn decl_name(kind: Kind) -> () uses { State[Parser] } {
   if !eat(kind) {
-    err_recover("E0110", "expected #{describe(kind)}", [LParen, LBrack, LBrace, Newline])
+    err_recover(
+      "E1101",
+      "expected #{describe(kind)}",
+      [Kind.LParen, Kind.LBrack, Kind.LBrace, Kind.Newline],
+    )
   }
 }
 
 fn at_type_start() -> Bool uses { State[Parser] } {
   kind = current()
-  (kind == TypeName || kind == UpperName || kind == SelfTypeKw || kind == LParen || kind == FnKw)
+  (
+    kind == Kind.TypeName
+      || kind == Kind.UpperName
+      || kind == Kind.SelfTypeKw
+      || kind == Kind.LParen
+      || kind == Kind.FnKw
+  )
 }
 
 ## `"const" upper_name [ ":" type ] "=" expr`
 fn const_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  decl_name(UpperName)
-  if eat(Colon) { type_() }
-  if expect(Eq) || !(at(Newline) || at_eof()) {
+  decl_name(Kind.UpperName)
+  if eat(Kind.Colon) { type_() }
+  if expect(Kind.Eq) || !(at(Kind.Newline) || at_eof()) {
     expr()
     ()
   }
-  finish(m, ConstDecl)
+  finish(m, NodeKind.ConstDecl)
 }
 
 ## `"effect" type_name [ type_params ] "{" { effect_member NL } "}"`, or a label
 ## `"effect" type_name "of" type_ref [ "[" type { "," type } "]" ] [ "default" ]`.
 fn effect_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  decl_name(TypeName)
+  decl_name(Kind.TypeName)
   if at_contextual_kw("of") {
     c = start()
     bump()
-    if at(TypeName) {
+    if at(Kind.TypeName) {
       path()
       effect_type_args()
     } else {
-      expect(TypeName)
+      expect(Kind.TypeName)
       ()
     }
     if at_contextual_kw("default") { bump() }
-    finish(c, EffectLabel)
+    finish(c, NodeKind.EffectLabel)
   } else {
-    if at(LBrack) { type_param_list() }
+    if at(Kind.LBrack) { type_param_list() }
     item_list_in(True, effect_item)
   }
-  finish(m, EffectDecl)
+  finish(m, NodeKind.EffectDecl)
 }
 
 fn effect_item(m: Marker) -> () uses { State[Parser] } {
-  if at(HandlerKw) || (at(SuspendKw) && nth(1) == HandlerKw) {
+  if at(Kind.HandlerKw) || (at(Kind.SuspendKw) && nth(1) == Kind.HandlerKw) {
     member_sig(m)
-  } else if at(FnKw) || at(SuspendKw) {
+  } else if at(Kind.FnKw) || at(Kind.SuspendKw) {
     op_sig(m)
   } else {
     item_error(m, "expected operation (`fn`) or handler member (`handler`)")
@@ -1416,62 +1616,64 @@ fn effect_item(m: Marker) -> () uses { State[Parser] } {
 ## `[ "suspend" ] "handler" type_name "(" [ params ] ")" ":" effect_ref { "+" effect_ref }
 ## [ "fails" error_set ]`, a handler member (`[effect.decl]`).
 fn member_sig(m: Marker) -> () uses { State[Parser] } {
-  eat(SuspendKw)
-  expect(HandlerKw)
-  decl_name(TypeName)
+  eat(Kind.SuspendKw)
+  expect(Kind.HandlerKw)
+  decl_name(Kind.TypeName)
   params_or_expect()
-  if expect(Colon) || at(TypeName) { handler_effects() }
+  if expect(Kind.Colon) || at(Kind.TypeName) { handler_effects() }
   effects_and_errors()
-  finish(m, MemberSig)
+  finish(m, NodeKind.MemberSig)
 }
 
 ## `[ "suspend" ] "fn" lower_name [ type_params ] "(" [ params ] ")" "->" type [ "fails" error_set ]`
 fn op_sig(m: Marker) -> () uses { State[Parser] } {
-  eat(SuspendKw)
-  expect(FnKw)
-  decl_name(LowerName)
-  if at(LBrack) { type_param_list() }
+  eat(Kind.SuspendKw)
+  expect(Kind.FnKw)
+  decl_name(Kind.LowerName)
+  if at(Kind.LBrack) { type_param_list() }
   params_or_expect()
-  if at(ThinArrow) {
+  if at(Kind.ThinArrow) {
     ret_type()
   } else {
-    expect(ThinArrow)
+    expect(Kind.ThinArrow)
     ()
   }
   if !effects_and_errors() { old_uses_clause_on_next_line() }
-  finish(m, OpSig)
+  finish(m, NodeKind.OpSig)
 }
 
 ## `"handler" type_name [ "(" [ fields ] ")" ] ":" effect_ref { "+" effect_ref }
 ## "{" { handler_item NL } "}"`
 fn handler_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  decl_name(TypeName)
-  if at(LParen) { field_list() }
-  # Without `:`, the old `implements` (E0145, reported by validation) or a following type name is
+  decl_name(Kind.TypeName)
+  if at(Kind.LBrack) { type_param_list() }
+  if at(Kind.LParen) { field_list() }
+  # Without `:`, the old `implements` (E1403, reported by validation) or a following type name is
   # still read as the effect.
-  if at(Colon) || at_contextual_kw("implements") || at(TypeName) {
+  if at(Kind.Colon) || at_contextual_kw("implements") || at(Kind.TypeName) {
     if at_contextual_kw("implements") {
       bump()
-    } else if !eat(Colon) {
-      report("E0110", "expected `:`")
+    } else if !eat(Kind.Colon) {
+      report("E1101", "expected `:`")
     }
     handler_effects()
   } else {
-    report("E0110", "expected `:`")
+    report("E1101", "expected `:`")
   }
-  item_list_in(True, handler_item)
-  finish(m, HandlerDecl)
+  # A built-in handler (`@intrinsic`) has no body; validation reports a missing body elsewhere.
+  if !at_line_end() { item_list_in(True, handler_item) }
+  finish(m, NodeKind.HandlerDecl)
 }
 
 fn handler_item(m: Marker) -> () uses { State[Parser] } {
-  if at_contextual_kw("init") && (nth(1) == LBrace || nth(1) == LParen) {
-    handler_hook(m, HandlerInit)
-  } else if at_contextual_kw("release") && nth(1) == LBrace {
-    handler_hook(m, HandlerRelease)
-  } else if at(FnKw) || at(SuspendKw) {
-    fn_decl(m)
-  } else if at(HandlerKw) {
+  if at_contextual_kw("init") && (nth(1) == Kind.LBrace || nth(1) == Kind.LParen) {
+    handler_hook(m, NodeKind.HandlerInit)
+  } else if at_contextual_kw("release") && nth(1) == Kind.LBrace {
+    handler_hook(m, NodeKind.HandlerRelease)
+  } else if at(Kind.FnKw) || at(Kind.SuspendKw) {
+    fn_decl(m, True)
+  } else if at(Kind.HandlerKw) {
     # An inner handler, which implements a handler member (`[effect.handler]`).
     handler_decl(m)
   } else {
@@ -1481,52 +1683,60 @@ fn handler_item(m: Marker) -> () uses { State[Parser] } {
 
 fn handler_hook(m: Marker, kind: NodeKind) -> () uses { State[Parser] } {
   bump()
-  if at(LParen) { param_list() }
-  block()
+  if at(Kind.LParen) { param_list() }
+  # The init of a built-in handler declares only its parameters; validation reports a missing block
+  # elsewhere.
+  if at(Kind.LBrace) {
+    block()
+    ()
+  }
   finish(m, kind)
 }
 
 ## `"layer" type_name "{" supply { sep supply } "}"`
 fn layer_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  decl_name(TypeName)
+  decl_name(Kind.TypeName)
+  if at(Kind.LParen) { param_list() }
   list = start()
-  if expect(LBrace) {
+  if expect(Kind.LBrace) {
     separated_items("handlers", layer_item)
-    expect(RBrace)
+    expect(Kind.RBrace)
     ()
   }
-  finish(list, ItemList)
-  finish(m, LayerDecl)
+  finish(list, NodeKind.ItemList)
+  finish(m, NodeKind.LayerDecl)
 }
 
 ## The marker is left uncompleted: a supply is its own node.
 fn layer_item(_m: Marker) -> () uses { State[Parser] } {
-  if at(TypeName) {
+  if at(Kind.LowerName) && nth(1) == Kind.Dot {
+    cap_member_supply()
+  } else if at(Kind.TypeName) {
     supply()
     ()
   } else {
-    err_recover("E0110", "expected handler name", [Comma, RBrace, Newline])
+    err_recover("E1101", "expected handler name", [Kind.Comma, Kind.RBrace, Kind.Newline])
   }
 }
 
 ## `"trait" type_name [ ":" bound { "+" bound } ] "{" { trait_item NL } "}"`
 fn trait_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  decl_name(TypeName)
-  if eat(Colon) { bounds() }
+  decl_name(Kind.TypeName)
+  if eat(Kind.Colon) { bounds() }
   item_list_in(False, trait_item)
-  finish(m, TraitDecl)
+  finish(m, NodeKind.TraitDecl)
 }
 
 fn trait_item(m: Marker) -> () uses { State[Parser] } {
-  if at(FnKw) {
-    fn_decl(m)
+  if at(Kind.FnKw) {
+    fn_decl(m, False)
   } else if at_contextual_kw("derive") {
     # The syntax of derive rules is undecided (spec 18.1 #3). Report it and skip the whole thing.
-    report("E0129", "derive rules in traits are not supported yet")
+    report("E1203", "derive rules in traits are not supported yet")
     skip_braced_line(0)
-    finish(m, Error)
+    finish(m, NodeKind.Error)
   } else {
     item_error(m, "expected method (`fn`)")
   }
@@ -1535,36 +1745,36 @@ fn trait_item(m: Marker) -> () uses { State[Parser] } {
 ## `"impl" type_ref [ type_params ] ":" type_ref "{" { impl_item NL } "}"`
 ##
 ## The old forms (`impl Show for User`, `impl[A: Eq] Box[A]: Eq`) are read without a diagnostic
-## into the tree the rewritten head would give; validation reports E0144.
+## into the tree the rewritten head would give; validation reports E1402.
 fn impl_decl(m: Marker) -> () uses { State[Parser] } {
   bump()
-  if at(LBrack) { type_param_list() }
+  if at(Kind.LBrack) { type_param_list() }
   head = start()
   path_or_expect()
-  if at_contextual_kw("for") {
+  if at(Kind.ForKw) {
     # The old `impl Show for User`: the first name is the trait and the type follows `for`.
     bump()
     impl_type()
   } else {
-    if at(LBrack) { type_param_list() }
-    finish(head, ImplType)
+    if at(Kind.LBrack) { type_param_list() }
+    finish(head, NodeKind.ImplType)
     # Even without `:`, a following type name is read as the trait.
-    if expect(Colon) || at(TypeName) { path_or_expect() }
+    if expect(Kind.Colon) || at(Kind.TypeName) { path_or_expect() }
   }
   item_list_in(False, impl_item)
-  finish(m, ImplDecl)
+  finish(m, NodeKind.ImplDecl)
 }
 
 fn impl_item(m: Marker) -> () uses { State[Parser] } {
-  if at(FnKw) { fn_decl(m) } else { item_error(m, "expected method (`fn`)") }
+  if at(Kind.FnKw) { fn_decl(m, True) } else { item_error(m, "expected method (`fn`)") }
 }
 
 ## The type of an impl with its type parameters: `type_ref [ type_params ]`.
 fn impl_type() -> () uses { State[Parser] } {
   m = start()
   path_or_expect()
-  if at(LBrack) { type_param_list() }
-  finish(m, ImplType)
+  if at(Kind.LBrack) { type_param_list() }
+  finish(m, NodeKind.ImplType)
 }
 
 ## A declaration body `"{" { item NL } "}"`. With `handlers`, `handler` at the start of a line is
@@ -1574,7 +1784,7 @@ fn item_list_in(handlers: Bool, item: fn(Marker) -> () fails {} uses { State[Par
   uses { State[Parser] } {
   fn items() -> () uses { State[Parser] } {
     doc = newlines_with_doc()
-    stop = at(RBrace) || at_eof() || (at_top_decl_start() && !(handlers && at(HandlerKw)))
+    stop = at(Kind.RBrace) || at_eof() || (at_top_decl_start() && !(handlers && at(Kind.HandlerKw)))
     if !stop {
       m = marker_or_start(doc)
       before = position()
@@ -1582,29 +1792,35 @@ fn item_list_in(handlers: Bool, item: fn(Marker) -> () fails {} uses { State[Par
       if position() == before {
         bump_error()
       } else if !at_line_end() && !at_line_start() {
-        report("E0122", "expected newline or `}` after item")
+        report("E1109", "expected newline or `}` after item")
         e = start()
         skip_item_rest()
-        finish(e, Error)
+        finish(e, NodeKind.Error)
       }
       items()
     }
   }
   list = start()
-  if expect(LBrace) {
+  if expect(Kind.LBrace) {
     items()
-    expect(RBrace)
+    expect(Kind.RBrace)
     ()
   }
-  finish(list, ItemList)
+  finish(list, NodeKind.ItemList)
 }
 
 ## Reads up to a newline or the matching outer `}`. Inner `{ }` are read whole.
 fn skip_braced_line(depth: Int) -> () uses { State[Parser] } {
   if !at_eof() {
     kind = current()
-    if !((kind == Newline || kind == RBrace) && depth == 0) {
-      next = if kind == LBrace { depth + 1 } else if kind == RBrace { depth - 1 } else { depth }
+    if !((kind == Kind.Newline || kind == Kind.RBrace) && depth == 0) {
+      next = if kind == Kind.LBrace {
+        depth + 1
+      } else if kind == Kind.RBrace {
+        depth - 1
+      } else {
+        depth
+      }
       bump()
       skip_braced_line(next)
     }
@@ -1614,9 +1830,9 @@ fn skip_braced_line(depth: Int) -> () uses { State[Parser] } {
 ## An unreadable item in a body. Reports a diagnostic and wraps everything up to the end of the
 ## line or before `}` in Error.
 fn item_error(m: Marker, message: String) -> () uses { State[Parser] } {
-  report("E0110", message)
+  report("E1101", message)
   skip_item_line()
-  finish(m, Error)
+  finish(m, NodeKind.Error)
 }
 
 fn skip_item_line() -> () uses { State[Parser] } {

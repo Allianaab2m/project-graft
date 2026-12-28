@@ -1,0 +1,19 @@
+[pome]
+name = "github.com/Allianaab2m/project-graft/wasm"
+version = "0.1.0"
+emela = "0.29.3"
+module = "Wasm"
+
+[dependencies]
+"github.com/Allianaab2m/project-graft/syntax" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/check" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/core" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/lir" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/wasm-runtime" = "v0.1.0"
+
+[replace]
+"github.com/Allianaab2m/project-graft/syntax" = { path = "../syntax" }
+"github.com/Allianaab2m/project-graft/check" = { path = "../check" }
+"github.com/Allianaab2m/project-graft/core" = { path = "../core" }
+"github.com/Allianaab2m/project-graft/lir" = { path = "../lir" }
+"github.com/Allianaab2m/project-graft/wasm-runtime" = { path = "../wasm-runtime" }

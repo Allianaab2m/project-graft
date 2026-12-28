@@ -1,0 +1,224 @@
+## Patterns, and how arguments and field patterns are matched to parameters by position and label.
+## Follows `body/patterns.rs` and `assign_args` of the reference type checker.
+import IntMap
+import IntMap.{IntMap}
+import Std.State.{State}
+import BodyState.{
+  Body,
+  Env,
+  Integer,
+  Later,
+  NumConstraint,
+  NumKind,
+  Typed,
+  coerce_at,
+  set_local,
+  upd_later,
+  upd_typed,
+}
+import Facts.{Findings, name_of, pat_of, problem, report, with_help}
+import Hir.{
+  LFloat,
+  LInt,
+  LString,
+  Label,
+  ListRest,
+  Literal,
+  PBind,
+  PConst,
+  PCtor,
+  PList,
+  PLit,
+  PMissing,
+  PTuple,
+  PUnit,
+  PWild,
+  PatArg,
+  ResDef,
+  Span,
+}
+import Infer
+import Infer.{Infer, shallow_resolve}
+import Refs.{instantiate_def}
+import Signature.{sig_of}
+import Ty.{FLOAT, STRING, Ty, TyError, TyFn, TyList, UNIT, tuple}
+import Wording.{quoted_list}
+
+## Arguments (or field patterns) assigned to parameters. `extra` are those that no parameter takes.
+pub type Assigned(
+  slots: List[Option[Int]],
+  extra: List[Int],
+  ## Whether a wrong label has been reported.
+  reported: Bool,
+  too_many: Bool,
+)
+
+pub fn has_missing(a: Assigned) -> Bool {
+  a.slots.any(|s| s.is_none())
+}
+
+## Assigns arguments by position from the front, and named ones by label. `labels` are those of the
+## parameters, None for a function value. Wrong labels are reported here; wrong counts by the caller,
+## since calls and patterns differ there.
+pub fn assign_args(
+  callee: Option[String],
+  labels: Option[List[Option[String]]],
+  count: Int,
+  args: List[(Option[Label], Int)],
+) -> Assigned uses { State[Findings] } {
+  positional = args.length() == count && args.all(|(l, _)| l.is_none())
+  if positional {
+    Assigned(args.map(|(_, v)| Some(v)), [], False, False)
+  } else {
+    begin = (Assigned(List.range(0, count).map(|_| None), [], False, False), 0)
+    (done, _) = args.fold(begin, |(a, next), (label, value)| {
+      label match {
+        None where next < count -> (Assigned(slots: put(a.slots, next, value), ..a), next + 1)
+        None -> (Assigned(extra: a.extra.append([value]), too_many: True, ..a), next + 1)
+        Some(l) -> label_slot(callee, labels, a.slots, l) match {
+          Some(i) -> (Assigned(slots: put(a.slots, i, value), ..a), next)
+          None    -> (Assigned(extra: a.extra.append([value]), reported: True, ..a), next)
+        }
+      }
+    })
+    done
+  }
+}
+
+fn put(slots: List[Option[Int]], at: Int, value: Int) -> List[Option[Int]] {
+  slots.enumerate().map(|(i, s)| if i == at { Some(value) } else { s })
+}
+
+## The position of a named argument; reports why it cannot be placed.
+fn label_slot(
+  callee: Option[String],
+  labels: Option[List[Option[String]]],
+  slots: List[Option[Int]],
+  label: Label,
+) -> Option[Int] uses { State[Findings] } {
+  refuse = |code: String, text: String| {
+    report(problem(Some(label.span), code, text))
+    None
+  }
+  (labels, labels.or([]).find_index(|l| l == Some(label.name))) match {
+    (None, _) -> refuse(
+      "E3103",
+      "no parameter named `#{label.name}`: a function value has no parameter names",
+    )
+    (_, None) -> refuse("E3103", "no parameter named `#{label.name}` in `#{callee.or("")}`")
+    (_, Some(i)) -> if slots.get(i).and_then(|s| s).is_some() {
+      duplicate_arg(label)
+      None
+    } else {
+      Some(i)
+    }
+  }
+}
+
+pub fn duplicate_arg(label: Label) -> () uses { State[Findings] } {
+  report(problem(Some(label.span), "E3104", "argument `#{label.name}` given more than once"))
+}
+
+## An integer literal gets a variable that only an integer type can be put for, decided by context.
+pub fn literal_ty(lit: Literal, span: Span) -> Ty uses { State[Body], State[Infer] } {
+  lit match {
+    LInt(text) -> {
+      ty = Infer.new_int_var()
+      require_number(NumConstraint(ty, span, Integer, Some(text)))
+      ty
+    }
+    LFloat(_)  -> FLOAT
+    LString(_) -> STRING
+  }
+}
+
+pub fn require_number(c: NumConstraint) -> () uses { State[Body] } {
+  upd_later(|l| Later(numbers: [c, ..l.numbers], ..l))
+}
+
+## Checks a pattern against the type `ty` of the incoming value, and records the types of the
+## variables it binds. A mismatch reads as the pattern not fitting the value.
+pub fn bind_pat(g: Env, pat: Int, ty: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  upd_typed(|t| {
+    pats = t.pats
+    rest = Typed(pats: IntMap.empty(), ..t)
+    Typed(pats: pats.insert(pat, ty), ..rest)
+  })
+  p = pat_of(g.x, pat)
+  p.kind match {
+    PWild                          -> ()
+    PMissing                       -> ()
+    PBind(local)                   -> set_local(local, ty)
+    PUnit                          -> coerce_at(g, p.span, ty, UNIT)
+    PLit(lit)                      -> coerce_at(g, p.span, ty, literal_ty(lit, p.span))
+    PConst(ResDef(def)) -> {
+      (const_ty, _, _) = instantiate_def(g, def, p.span)
+      coerce_at(g, p.span, ty, const_ty)
+    }
+    PConst(_)                      -> ()
+    PTuple(elems) -> {
+      tys = elems.map(|_| Infer.new_var())
+      coerce_at(g, p.span, ty, tuple(tys))
+      elems.zip(tys).each(|(e, t)| bind_pat(g, e, t))
+    }
+    PList(elems, rest) -> {
+      elem_ty = Infer.new_var()
+      coerce_at(g, p.span, ty, TyList(elem_ty))
+      elems.each(|e| bind_pat(g, e, elem_ty))
+      rest match {
+        Some(ListRest(binding: Some(local), ..)) -> set_local(local, TyList(elem_ty))
+        _                                        -> ()
+      }
+    }
+    PCtor(ResDef(def), args, rest) -> bind_ctor(g, pat, p.span, def, args.or([]), rest, ty)
+    PCtor(_, _, _)                 -> ()
+  }
+}
+
+## Constructor patterns: fields are matched like call arguments; leaving fields out without `..` is
+## E3105.
+fn bind_ctor(g: Env, pat: Int, span: Span, def: Int, args: List[PatArg], rest: Bool, ty: Ty) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  (ctor_ty, _, _) = instantiate_def(g, def, span)
+  labels = sig_of(g.sigs, def).map(|s| s.labels)
+  (field_tys, made) = shallow_resolve(ctor_ty) match {
+    TyFn(f) -> (f.params, f.ret)
+    other   -> ([], other)
+  }
+  name = name_of(g.x, def)
+  a = assign_args(Some(name), labels, field_tys.length(), args.map(|arg| (arg.label, arg.pat)))
+  # Positional fields have no name.
+  unnamed = a.slots.zip(labels.or([])).filter_map(
+    |(slot, label)| if slot.is_none() { label } else { None },
+  )
+  if !a.reported && (a.too_many || (has_missing(a) && !rest)) {
+    report(
+      if a.too_many || unnamed.is_empty() {
+        problem(
+          Some(span),
+          "E3101",
+          "pattern `#{name}` has #{a.slots.length()} fields, found #{args.length()}",
+        )
+      } else {
+        with_help(
+          problem(
+            Some(span),
+            "E3105",
+            "pattern `#{name}` does not mention #{quoted_list("field", "fields", unnamed)}",
+          ),
+          "add `..` to ignore the remaining fields",
+        )
+      },
+    )
+  }
+  a.slots.zip(field_tys).each(|(slot, t)| {
+    slot match {
+      Some(p) -> bind_pat(g, p, t)
+      None    -> ()
+    }
+  })
+  a.extra.each(|p| bind_pat(g, p, TyError))
+  upd_typed(|t| Typed(pat_fields: t.pat_fields.insert(pat, a.slots), ..t))
+  coerce_at(g, span, ty, made)
+}

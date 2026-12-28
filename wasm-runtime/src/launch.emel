@@ -1,0 +1,568 @@
+## The launch: running main, what the host completes meanwhile, and how the program ends.
+##
+## The program gives `$main.entry`, `() -> word`, which calls main, `$main.counted`, whether that word is a reference,
+## `$main.cleanup`, which gives up its consts, and `$checks_leaks`.
+##
+## A wait for the host is an object: 0 the handle of its subtask, 1 the function for `Kernel.when_done` or 0, 2 the
+## next one that the host has not completed. All of them are in the waitable set `$events`, which is waited on only
+## when no code can go on. One that was cancelled stays in the set, and its event is dropped when it comes.
+import Defect.{MESSAGE}
+import Entry
+import Entry.{Entry, Text}
+import Layout
+import Layout.{EVENT}
+
+const S0 = 8
+
+const S1 = 16
+
+const S2 = 24
+
+## The exit code of a program whose standard output nobody reads any more.
+const STDOUT_LOST = 141
+
+const ERROR = "error: "
+
+const DEFECT = "defect: "
+
+const INTERRUPTED = "interrupted\n"
+
+const LEAK = "emela: leak check: objects are still live\n"
+
+## The statuses of a subtask that has ended.
+const RETURNED = 2
+
+const CANCELLED = 4
+
+pub fn entries() -> List[Entry] {
+  List.flatten([defaults(), places(), kernel(), waits(), ends()])
+}
+
+fn global(name: String) -> Entry {
+  Entry.code(name, [], "(global $#{name} (mut i32) (i32.const 0))")
+}
+
+fn constant(name: String, n: Int) -> Entry {
+  Entry.code(name, [], "(global $#{name} i32 (i32.const #{n}))")
+}
+
+## What a program that says nothing has.
+fn defaults() -> List[Entry] {
+  [
+    Entry.code("main.entry", [], "(func $main.entry (result i64) (call $main) (i64.const 0))"),
+    constant("main.counted", 0),
+    Entry.code("main.cleanup", [], "(func $main.cleanup)"),
+    constant("checks_leaks", 0),
+  ]
+}
+
+fn kernel() -> List[Entry] {
+  [
+    Entry.code(
+      "launch",
+      ["main.entry", "main_value"],
+      """
+      ;; `launch()`: runs main to its end, and leaves the defect or the error that it ended with pending.
+      (func $launch (call $main_value (call $main.entry)))
+      """,
+    ),
+    Entry.descriptor("later_desc", 0, 2, [0, 1]),
+    # The functions given to `Kernel.later`, a list: 0 the function, 1 the next.
+    global("laters"),
+    Entry.code(
+      "main_value",
+      ["main.counted", "defect", "failure", "drop"],
+      """
+      ;; `main_value(word)`: gives up the value of main, if it has one.
+      (func $main_value (param $word i64)
+        (if (i32.eqz (i32.or (global.get $defect) (global.get $failure))) (then
+          (if (global.get $main.counted)
+            (then (call $drop (i32.wrap_i64 (local.get $word))))))))
+      """,
+    ),
+    Entry.code(
+      "kernel_later",
+      ["laters", "later_desc", "alloc", "dup"],
+      """
+      ;; `kernel_later(f)`: `f` is called after a turn of the host.
+      (func $kernel_later (param $f i32)
+        (local $new i32) (local $last i32)
+        (local.set $new (call $alloc (i32.const #{Layout.size(2)}) (global.get $later_desc)))
+        (call $dup (local.get $f))
+        (i32.store offset=#{S0} (local.get $new) (local.get $f))
+        (i32.store offset=#{S1} (local.get $new) (i32.const 0))
+        (local.set $last (global.get $laters))
+        (if (i32.eqz (local.get $last)) (then
+          (global.set $laters (local.get $new))
+          (return)))
+        (loop $more
+          (if (i32.load offset=#{S1} (local.get $last)) (then
+            (local.set $last (i32.load offset=#{S1} (local.get $last)))
+            (br $more))))
+        (i32.store offset=#{S1} (local.get $last) (local.get $new)))
+      """,
+    ),
+  ]
+}
+
+## What a program has besides if its main suspends, in place of the entries with the same names.
+pub fn suspending() -> List[Entry] {
+  [
+    index("main_run", 2),
+    index("main_resume", 3),
+    index("main_done", 4),
+    global("over"),
+    global("end_defect"),
+    global("end_failure"),
+    Entry.descriptor("main_frame", 0, 3, [2]),
+    Entry.descriptor("main_fn", 0, 1, []),
+    Entry.code(
+      "main_ended",
+      ["over", "defect", "failure", "end_defect", "end_failure", "drop"],
+      """
+      ;; `main_ended()`: keeps what is pending as what the launch ended with, unless it ended before.
+      (func $main_ended
+        (if (global.get $over)
+          (then
+            (call $drop (global.get $defect))
+            (call $drop (global.get $failure)))
+          (else
+            (call $drop (global.get $end_defect))
+            (call $drop (global.get $end_failure))
+            (global.set $end_defect (global.get $defect))
+            (global.set $end_failure (global.get $failure))))
+        (global.set $defect (i32.const 0))
+        (global.set $failure (i32.const 0)))
+      """,
+    ),
+    Entry.code(
+      "main_run",
+      [
+        "main.entry",
+        "main_value",
+        "main_ended",
+        "main_frame",
+        "suspending",
+        "frame_new",
+        "frame_push",
+        "index.main_resume",
+      ],
+      """
+      ;; The main code of the launch, as a function value.
+      (func $main_run (param $self i32) (param $ev i32) (result i64)
+        (local $word i64)
+        (local.set $word (call $main.entry))
+        (if (global.get $suspending)
+          (then (call $frame_push (call $frame_new (global.get $main_frame)
+            (global.get $index.main_resume) (i32.const 0))))
+          (else
+            (call $main_value (local.get $word))
+            (call $main_ended)))
+        (i64.const 0))
+      """,
+    ),
+    Entry.code(
+      "main_resume",
+      ["frame_free", "main_value", "main_ended"],
+      """
+      (func $main_resume (param $f i32) (param $word i64) (result i64)
+        (call $frame_free (local.get $f))
+        (call $main_value (local.get $word))
+        (call $main_ended)
+        (i64.const 0))
+      """,
+    ),
+    Entry.code(
+      "main_done",
+      ["over"],
+      """
+      (func $main_done (param $self i32) (param $ev i32) (result i64)
+        (global.set $over (i32.const 1))
+        (i64.const 0))
+      """,
+    ),
+    Entry.code(
+      "function",
+      ["alloc", "main_fn"],
+      """
+      ;; `function(index) -> f`: a function value without captures.
+      (func $function (param $index i32) (result i32)
+        (local $f i32)
+        (local.set $f (call $alloc (i32.const #{Layout.size(1)}) (global.get $main_fn)))
+        (i32.store offset=#{S0} (local.get $f) (local.get $index))
+        (local.get $f))
+      """,
+    ),
+    Entry.code(
+      "launch",
+      [
+        "main.entry",
+        "main_value",
+        "sched.start",
+        "sched.stalled",
+        "function",
+        "index.main_run",
+        "index.main_done",
+        "over",
+        "laters",
+        "calls",
+        "run_laters",
+        "host_event",
+        "dup",
+        "drop",
+        "defect",
+        "failure",
+        "end_defect",
+        "end_failure",
+      ],
+      """
+      ;; `launch()`: runs main to its end, and leaves the defect or the error that it ended with pending.
+      (func $launch
+        (local $state i32)
+        (local.set $state (call $sched.start
+          (call $function (global.get $index.main_run))
+          (call $function (global.get $index.main_done))))
+        (block $done
+          (loop $more
+            (br_if $done (global.get $over))
+            (if (global.get $laters) (then (call $run_laters) (br $more)))
+            (if (global.get $calls) (then
+              (drop (call $host_event (i32.const 1)))
+              (br $more)))
+            ;; The host will complete nothing more.
+            (call $dup (local.get $state))
+            (call $sched.stalled (local.get $state))
+            (br_if $more (i32.or (global.get $laters) (global.get $calls)))))
+        (call $drop (global.get $laters))
+        (global.set $laters (i32.const 0))
+        (call $drop (global.get $calls))
+        (global.set $calls (i32.const 0))
+        (call $drop (local.get $state))
+        (global.set $defect (global.get $end_defect))
+        (global.set $failure (global.get $end_failure))
+        (global.set $end_defect (i32.const 0))
+        (global.set $end_failure (i32.const 0)))
+      """,
+    ),
+    Entry.code(
+      "run_laters",
+      ["laters", "calls", "over", "call_0", "drop", "host_turn"],
+      """
+      ;; `run_laters()`: calls what `kernel_later` got, after the host has delivered what it has.
+      (func $run_laters
+        (local $all i32) (local $l i32)
+        (local.set $all (global.get $laters))
+        (local.set $l (local.get $all))
+        (global.set $laters (i32.const 0))
+        (if (global.get $calls) (then (call $host_turn)))
+        (block $done
+          (loop $more
+            (br_if $done (i32.or (i32.eqz (local.get $l)) (global.get $over)))
+            (drop (call $call_0 (i32.load offset=#{S0} (local.get $l))))
+            (local.set $l (i32.load offset=#{S1} (local.get $l)))
+            (br $more)))
+        (call $drop (local.get $all)))
+      """,
+    ),
+  ]
+}
+
+## The table of functions that are called by their index. Those of the runtime have the first places, those of the
+## program the ones from TABLE on. The program gives a `$table` of the size that it needs.
+pub const TABLE = 8
+
+fn index(name: String, at: Int) -> Entry {
+  Entry.code(
+    "index.#{name}",
+    ["table", name],
+    "(global $index.#{name} i32 (i32.const #{at})) (elem (table $table) (i32.const #{at}) func $#{name})",
+  )
+}
+
+fn places() -> List[Entry] {
+  [Entry.code("table", [], "(table $table #{TABLE} funcref)"), index("capture_resume", 1)]
+}
+
+fn waits() -> List[Entry] {
+  [
+    global("calls"),
+    global("events"),
+    Entry.descriptor("call_desc", 0, 3, [1, 2]),
+    # Those of a program that never waits for the host (`sleeping`).
+    Entry.code("host_turn", [], "(func $host_turn)"),
+    Entry.code(
+      "host_event",
+      [],
+      "(func $host_event (param $waits i32) (result i32) (unreachable))",
+    ),
+    Entry.code(
+      "kernel_when_done",
+      ["dup"],
+      """
+      ;; `kernel_when_done(call, done)`
+      (func $kernel_when_done (param $call i32) (param $done i32)
+        (call $dup (local.get $done))
+        (i32.store offset=#{S1} (local.get $call) (local.get $done)))
+      """,
+    ),
+    Entry.code(
+      "kernel_cancel",
+      ["call_unlink", "drop"],
+      """
+      ;; `kernel_cancel(call)`: its event will find nobody.
+      (func $kernel_cancel (param $call i32)
+        (local $done i32)
+        (local.set $done (i32.load offset=#{S1} (local.get $call)))
+        (i32.store offset=#{S1} (local.get $call) (i32.const 0))
+        (call $call_unlink (local.get $call))
+        (call $drop (local.get $done)))
+      """,
+    ),
+    Entry.code(
+      "call_unlink",
+      ["calls", "drop"],
+      """
+      ;; `call_unlink(call)`: takes the call out of the list of those that the host has not completed.
+      (func $call_unlink (param $call i32)
+        (local $before i32) (local $c i32)
+        (local.set $c (global.get $calls))
+        (loop $more
+          (if (i32.eqz (local.get $c)) (then (return)))
+          (if (i32.ne (local.get $c) (local.get $call)) (then
+            (local.set $before (local.get $c))
+            (local.set $c (i32.load offset=#{S2} (local.get $c)))
+            (br $more))))
+        (if (local.get $before)
+          (then (i32.store offset=#{S2} (local.get $before)
+            (i32.load offset=#{S2} (local.get $c))))
+          (else (global.set $calls (i32.load offset=#{S2} (local.get $c)))))
+        (i32.store offset=#{S2} (local.get $c) (i32.const 0))
+        (call $drop (local.get $c)))
+      """,
+    ),
+  ]
+}
+
+## What a program that waits for the host has besides, in place of the entries with the same names.
+pub fn sleeping() -> List[Entry] {
+  [
+    Entry.string("sleep_name", "Std.Clock.sleep_milliseconds"),
+    Entry.code(
+      "sleep_start",
+      [
+        "host.wait_for",
+        "host.set_new",
+        "host.join",
+        "events",
+        "point",
+        "alloc",
+        "call_desc",
+        "calls",
+        "dup",
+        "drop",
+        "sleep_name",
+        "sched.host_wait",
+        "suspending",
+        "kernel_cancel",
+      ],
+      """
+      ;; `sleep_start(ms)`: waits for that time, or not at all if it is negative.
+      (func $sleep_start (param $ms i32)
+        (local $status i32) (local $call i32)
+        (local.set $status (call $host.wait_for (i64.mul (i64.const 1000000)
+          (i64.extend_i32_u (select (local.get $ms) (i32.const 0)
+            (i32.gt_s (local.get $ms) (i32.const 0)))))))
+        (if (i32.ge_u (i32.and (local.get $status) (i32.const 15)) (i32.const #{RETURNED})) (then
+          (call $point)
+          (return)))
+        (if (i32.eqz (global.get $events)) (then (global.set $events (call $host.set_new))))
+        (local.set $status (i32.shr_u (local.get $status) (i32.const 4)))
+        (call $host.join (local.get $status) (global.get $events))
+        (local.set $call (call $alloc (i32.const #{Layout.size(3)}) (global.get $call_desc)))
+        (i32.store offset=#{S0} (local.get $call) (local.get $status))
+        (i32.store offset=#{S1} (local.get $call) (i32.const 0))
+        (i32.store offset=#{S2} (local.get $call) (global.get $calls))
+        ;; One reference is that of the list, one that of the scheduler, and one is kept here.
+        (global.set $calls (local.get $call))
+        (call $dup (local.get $call))
+        (call $dup (local.get $call))
+        (call $sched.host_wait (local.get $call) (global.get $sleep_name))
+        ;; Interrupted before it waited.
+        (if (i32.eqz (global.get $suspending)) (then (call $kernel_cancel (local.get $call))))
+        (call $drop (local.get $call)))
+      """,
+    ),
+    Entry.code(
+      "host_turn",
+      ["host.thread_yield", "host_event"],
+      """
+      ;; `host_turn()`: calls what waits for the events that the host has.
+      (func $host_turn
+        (drop (call $host.thread_yield))
+        (loop $more (br_if $more (call $host_event (i32.const 0)))))
+      """,
+    ),
+    Entry.code(
+      "host_event",
+      [
+        "events",
+        "calls",
+        "table",
+        "call_unlink",
+        "drop",
+        "host.set_wait",
+        "host.set_poll",
+        "host.join",
+        "host.subtask_drop",
+      ],
+      """
+      ;; `host_event(waits) -> bool`: takes one event and calls what waits for it. If it does not wait, 0 if there
+      ;; is none.
+      (func $host_event (param $waits i32) (result i32)
+        (local $handle i32) (local $status i32) (local $call i32) (local $done i32)
+        ;; 1 is the event of a subtask, 0 that there is none.
+        (if (i32.ne (i32.const 1)
+              (if (result i32) (local.get $waits)
+                (then (call $host.set_wait (global.get $events) (i32.const #{EVENT})))
+                (else (call $host.set_poll (global.get $events) (i32.const #{EVENT})))))
+          (then (return (i32.const 0))))
+        (local.set $handle (i32.load offset=#{EVENT} (i32.const 0)))
+        (local.set $status (i32.load offset=#{EVENT + 4} (i32.const 0)))
+        (if (i32.and (i32.ne (local.get $status) (i32.const #{RETURNED}))
+              (i32.ne (local.get $status) (i32.const #{CANCELLED})))
+          (then (return (i32.const 1))))
+        (call $host.join (local.get $handle) (i32.const 0))
+        (call $host.subtask_drop (local.get $handle))
+        (local.set $call (global.get $calls))
+        (loop $more
+          ;; None if it was cancelled.
+          (if (i32.eqz (local.get $call)) (then (return (i32.const 1))))
+          (if (i32.ne (local.get $handle) (i32.load offset=#{S0} (local.get $call))) (then
+            (local.set $call (i32.load offset=#{S2} (local.get $call)))
+            (br $more))))
+        (local.set $done (i32.load offset=#{S1} (local.get $call)))
+        (i32.store offset=#{S1} (local.get $call) (i32.const 0))
+        (call $call_unlink (local.get $call))
+        (if (local.get $done) (then
+          ;; It did not end with an exception.
+          (drop (call_indirect $table (param i32 i32 i32) (result i64)
+            (local.get $done) (i32.const 0) (i32.const 0)
+            (i32.load offset=#{S0} (local.get $done))))
+          (call $drop (local.get $done))))
+        (i32.const 1))
+      """,
+    ),
+  ]
+}
+
+fn ends() -> List[Entry] {
+  [
+    global("exit_code"),
+    # `Std.Tcp` has no operations on wasm, but every `Process` opens its registry.
+    Entry.descriptor("tcp_registry", 0, 1, []),
+    Entry.code(
+      "tcp_open_registry",
+      ["wrap", "tcp_registry"],
+      """
+      (func $tcp_open_registry (result i32)
+        (call $wrap (i64.const 0) (global.get $tcp_registry)))
+      """,
+    ),
+    Entry.code("tcp_release_registry", [], "(func $tcp_release_registry (param $registry i32))"),
+    Entry.code(
+      "set_exit_code",
+      ["exit_code"],
+      "(func $set_exit_code (param $code i32) (global.set $exit_code (local.get $code)))",
+    ),
+    Entry.data("error_bytes", [Text(ERROR)]),
+    Entry.data("defect_bytes", [Text(DEFECT)]),
+    Entry.data("interrupted_bytes", [Text(INTERRUPTED)]),
+    Entry.data("leak_bytes", [Text(LEAK)]),
+    Entry.code(
+      "stdout_lost",
+      [
+        "has_scheduler",
+        "launch_state",
+        "dup",
+        "sched.interrupt_launch",
+        "throw",
+        "interrupted_new",
+      ],
+      """
+      ;; `stdout_lost()`: nobody reads the standard output any more. All code of the launch is interrupted, and the
+      ;; code that wrote unwinds from here.
+      (func $stdout_lost
+        (if (i32.and (global.get $has_scheduler) (i32.ne (global.get $launch_state) (i32.const 0)))
+          (then
+            (call $dup (global.get $launch_state))
+            (call $sched.interrupt_launch (global.get $launch_state))))
+        (call $throw (call $interrupted_new)))
+      """,
+    ),
+    Entry.code(
+      "finish",
+      [
+        "exit_code",
+        "stdout",
+        "defect",
+        "failure",
+        "is_interrupted",
+        "write_stderr",
+        "print_error_line",
+        "error_bytes",
+        "defect_bytes",
+        "interrupted_bytes",
+        "leak_bytes",
+        "show_failure",
+        "drop",
+        "notes",
+        "main.cleanup",
+        "launch_state",
+        "checks_leaks",
+        "live",
+        "exit",
+      ],
+      """
+      ;; `finish()`: reports how main ended, and ends the program unless that was as usual.
+      (func $finish
+        (local $code i32) (local $e i32)
+        (local.set $code (global.get $exit_code))
+        (block $told
+          ;; Nothing is written after a write that nobody read.
+          (if (i32.lt_s (global.get $stdout) (i32.const 0)) (then
+            (local.set $code (i32.const #{STDOUT_LOST}))
+            (br $told)))
+          (if (call $is_interrupted (global.get $defect)) (then
+            (call $write_stderr (global.get $interrupted_bytes)
+              (i32.const #{INTERRUPTED.byte_size()}))
+            (local.set $code (i32.const 130))
+            (br $told)))
+          (if (global.get $defect) (then
+            (call $write_stderr (global.get $defect_bytes) (i32.const #{DEFECT.byte_size()}))
+            (call $print_error_line (i32.load offset=#{MESSAGE} (global.get $defect)))
+            (local.set $code (i32.const 101))
+            (br $told)))
+          (if (local.tee $e (global.get $failure)) (then
+            (global.set $failure (i32.const 0))
+            (local.set $e (call $show_failure (local.get $e)))
+            (call $write_stderr (global.get $error_bytes) (i32.const #{ERROR.byte_size()}))
+            (call $print_error_line (local.get $e))
+            (call $drop (local.get $e))
+            (local.set $code (i32.const 1)))))
+        (call $drop (global.get $failure))
+        (global.set $failure (i32.const 0))
+        (call $drop (global.get $defect))
+        (global.set $defect (i32.const 0))
+        (call $drop (global.get $notes))
+        (global.set $notes (i32.const 0))
+        (call $main.cleanup)
+        (call $drop (global.get $launch_state))
+        (global.set $launch_state (i32.const 0))
+        (if (i32.and (global.get $checks_leaks) (i32.ne (global.get $live) (i32.const 0))) (then
+          (call $write_stderr (global.get $leak_bytes) (i32.const #{LEAK.byte_size()}))
+          (local.set $code (i32.const 99))))
+        (if (local.get $code) (then (call $exit (local.get $code)))))
+      """,
+    ),
+  ]
+}

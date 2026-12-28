@@ -1,0 +1,321 @@
+## Calls of effect operations, and the effects whose handlers are built in: Queue, Semaphore, Tasks and
+## those of `Std.Generator`. Follows `lower/builtin_handler.rs` and `lower/generator.rs` of emela-core.
+##
+## An item of a `with` that names a built-in handler makes an object of `Rootstock.Runtime` and binds a
+## handler value whose operations are calls of the functions there:
+##
+## ```text
+## with q = Queue(capacity: 1) { … }
+## ⇒ c = Runtime.queue(Scheduler.owner("q", False), 1)
+##   q = { try_offer: |v| Runtime.try_offer(c, v), …, $cell: || c }
+## ```
+##
+## An operation that waits is no part of that value. Its call takes the object with `$cell` and waits in the
+## calling task, so a task interrupted while it waits loses nothing that it was given.
+import Std.State.{State}
+import Check.Facts.{def_of, is_intrinsic_effect, item_of, name_of}
+import Check.Hir.{IOp}
+import Check.Signature.{sig_of}
+import Check.Ty.{SetParamKind, TyCap, TyFn}
+import Cx.{
+  Build,
+  Cx,
+  Frame,
+  Whole,
+  erased,
+  fresh,
+  instance,
+  is_typed,
+  known,
+  known_ctor,
+  member_suspends,
+}
+import Fiber.{call_scheduler, errors_arg, raise_exit}
+import Ir.{
+  Operation,
+  Arm,
+  Expr,
+  Interruptible,
+  MayWait,
+  NoWait,
+  QBind,
+  QCtor,
+  QWild,
+  UNIT,
+  XCall,
+  XCtor,
+  XFail,
+  XHandler,
+  XIf,
+  XLambda,
+  XLet,
+  XMatch,
+  XOp,
+  XRuntime,
+  XTuple,
+  XTyped,
+  XVar,
+  is_atomic,
+  lets,
+  text,
+  truth,
+}
+import Mono.{MSet, MTuple, Sets, Type}
+
+pub enum Builtin {
+  BQueue
+  BSemaphore
+  BGenerator
+  ## Its capability is made with a Generator.
+  BYield
+  BTasks
+  ## The effect of `Task.Background`.
+  BSpawn
+} derive Eq
+
+pub fn builtin_effect(c: Cx, eff: Int) -> Option[Builtin] {
+  if is_intrinsic_effect(c.x, eff) {
+    name_of(c.x, eff) match {
+      "Queue"     -> Some(BQueue)
+      "Semaphore" -> Some(BSemaphore)
+      "Generator" -> Some(BGenerator)
+      "Yield"     -> Some(BYield)
+      "Tasks"     -> Some(BTasks)
+      "Spawn"     -> Some(BSpawn)
+      _           -> None
+    }
+  } else {
+    None
+  }
+}
+
+## Whether an operation or a handler member is written `suspend`.
+pub fn op_suspends(c: Cx, op: Int) -> Bool {
+  item_of(c.x, op) match {
+    Some(IOp(o)) -> o.sig.is_suspend
+    _            -> member_suspends(c, op)
+  }
+}
+
+fn is_ready(e: Expr) -> Bool {
+  e match {
+    XVar(_)       -> True
+    Ir.XUse(_, _) -> True
+    _             -> False
+  }
+}
+
+## The call of the operation, or the opening of the handler member, `op` of the handler `h`, which comes before
+## the arguments. `of` are the type arguments of the effect, and `id` is that of the `Operation`.
+pub fn call_op(
+  c: Cx,
+  op: Int,
+  h: Expr,
+  args: List[Expr],
+  fails: Bool,
+  of: List[Type],
+  id: String,
+) -> Expr
+  uses { State[Build] } {
+  name = name_of(c.x, op)
+  suspends = op_suspends(c, op)
+  which = if suspends { def_of(c.x, op).parent.and_then(|e| builtin_effect(c, e)) } else { None }
+  which match {
+    Some(b) -> {
+      (target, cell) = (fresh("h"), fresh("cell"))
+      begin: (List[(String, Expr)], List[Expr]) = ([(target, h)], [])
+      (binds, given) = args.fold(begin, |(ls, vs), a| {
+        if is_atomic(a) {
+          (ls, [a, ..vs])
+        } else {
+          x = fresh("x")
+          ([(x, a), ..ls], [XVar(x), ..vs])
+        }
+      })
+      all = [(cell, take_cell(XVar(target))), ..binds].reverse()
+      made = builtin_op(c, b, name, XVar(cell), given.reverse(), fails, of)
+      lets(all, if is_typed(c) { opened(c, op, of, made) } else { made })
+    }
+    None -> {
+      wait = if suspends { Interruptible } else { NoWait }
+      if is_ready(h) || args.all(is_atomic) {
+        XCall(XOp(h, name, id), args, fails, wait)
+      } else {
+        target = fresh("h")
+        XLet(target, h, XCall(XOp(XVar(target), name, id), args, fails, wait))
+      }
+    }
+  }
+}
+
+## `made`, with its type if it is what opening the handler member `op` gives.
+fn opened(c: Cx, op: Int, of: List[Type], made: Expr) -> Expr {
+  sig_of(c.sigs, op).map(|s| s.scheme.ty) match {
+    Some(TyFn(f)) -> f.ret match {
+      TyCap(..) -> {
+        given = Cx.mono(c, Cx.Scope(op, of, None), f.ret)
+        XTyped(made, MTuple([given, Cx.release_type()]))
+      }
+      _ -> made
+    }
+    _ -> made
+  }
+}
+
+## The runtime object of a capability of a built-in handler.
+pub fn take_cell(h: Expr) -> Expr {
+  XCall(XOp(h, "$cell", ""), [], False, NoWait)
+}
+
+## A call of a function of `Rootstock.Runtime` for an effect with the type arguments `of`. It is the same for
+## every type of a value, so where the target needs no types all share one copy.
+fn runtime(c: Cx, name: String, args: List[Expr], fails: Bool, of: List[Type]) -> Expr
+  uses { State[Build] } {
+  def = known(c, "Rootstock.Runtime.#{name}")
+  values = if is_typed(c) { of.filter(|t| !is_set(t)) } else { [] }
+  tys = sig_of(c.sigs, def).map(|s| s.scheme.params).or([]).enumerate().map(|(i, p)| {
+    if p.kind == SetParamKind { errors_arg(fails) } else { values.get(i).or(erased(c)) }
+  })
+  Cx.call_made(instance(c, def, tys, Whole), args, UNIT)
+}
+
+fn is_set(ty: Type) -> Bool {
+  ty match {
+    MSet(_) -> True
+    _       -> False
+  }
+}
+
+fn fail_with(c: Cx, name: String) -> Expr uses { State[Build] } {
+  XFail(XCtor(known_ctor(c, name), []))
+}
+
+## What the operation `name` of a built-in handler does with its runtime object `cell`.
+fn builtin_op(
+  c: Cx,
+  which: Builtin,
+  name: String,
+  cell: Expr,
+  args: List[Expr],
+  fails: Bool,
+  of: List[Type],
+) -> Expr
+  uses { State[Build] } {
+  all = [cell, ..args]
+  n = args.head().or(UNIT)
+  (which, name) match {
+    (BQueue, "offer") -> XIf(
+      runtime(c, "offer", all, False, of),
+      UNIT,
+      fail_with(c, "Std.Queue.QueueClosed"),
+    )
+    (BQueue, "take") -> {
+      x = fresh("x")
+      XMatch(
+        runtime(c, "take", all, False, of),
+        [
+          Arm(QCtor(known_ctor(c, "Some"), [QBind(x)]), None, XVar(x)),
+          Arm(QWild, None, fail_with(c, "Std.Queue.QueueClosed")),
+        ],
+      )
+    }
+    (BSemaphore, "Permits") -> XLet(
+      fresh("_"),
+      runtime(c, "acquire", all, False, of),
+      permits(c, cell, n),
+    )
+    (BSemaphore, "TryPermits") -> XIf(
+      runtime(c, "try_acquire", all, False, of),
+      permits(c, cell, n),
+      fail_with(c, "Std.Semaphore.NoPermits"),
+    )
+    (BGenerator, "next") -> raise_exit(c, runtime(c, "next", all, fails, of), fails)
+    (BYield, "yield") -> runtime(c, "yield_value", all, False, of)
+    # The functions have the names of the operations.
+    _ -> runtime(c, name, all, False, of)
+  }
+}
+
+## What opening `Permits` or `TryPermits` gives once the permits are taken: a `Permit` and the function that
+## gives them back.
+fn permits(c: Cx, cell: Expr, n: Expr) -> Expr uses { State[Build] } {
+  release = XLambda([], runtime(c, "release", [cell, n], False, []), False)
+  XTuple([XHandler([Operation("count", "", XLambda([], n, False))]), release])
+}
+
+## The handler value of a built-in effect whose runtime object is `cell`.
+fn cell_handler(c: Cx, which: Builtin, cell: Expr, of: List[Type]) -> Expr uses { State[Build] } {
+  op = |name: String, n: Int| {
+    params = List.range(0, n).map(|_| fresh("x"))
+    Operation(
+      name,
+      "",
+      XLambda(params, builtin_op(c, which, name, cell, params.map(XVar), False, of), False),
+    )
+  }
+  ops = which match {
+    BQueue -> [
+      op("try_offer", 1),
+      op("try_take", 0),
+      op("size", 0),
+      op("close", 0),
+      op("is_closed", 0),
+    ]
+    BSemaphore -> [op("available", 0), op("TryPermits", 1)]
+    _ -> []
+  }
+  XHandler([Operation("$cell", "", XLambda([], cell, False)), ..ops])
+}
+
+## The handler value of Queue, Semaphore or Generator made with the arguments of its init. `shown` is what the
+## notes of an exhaustion call it, a public fn of std if `is_std`.
+pub fn builtin_handler(
+  c: Cx,
+  which: Builtin,
+  args: List[Expr],
+  fails: Bool,
+  shown: String,
+  is_std: Bool,
+  of: List[Type],
+) -> Expr uses { State[Build] } {
+  make = which match {
+    BQueue     -> "queue"
+    BSemaphore -> "semaphore"
+    _          -> "generator"
+  }
+  owner = call_scheduler(c, "owner", [], [text(shown), truth(is_std)])
+  cell = fresh(make)
+  XLet(cell, runtime(c, make, [owner, ..args], fails, of), cell_handler(c, which, XVar(cell), of))
+}
+
+## The handler value of a new state: its operations read and write a cell. State is an ordinary effect, which
+## a handler written in Emela may implement too, so every operation is called through the value, and no task
+## waits for it.
+pub fn state_handler(initial: Expr) -> Expr uses { State[Build] } {
+  (cell, value, f) = (fresh("cell"), fresh("value"), fresh("f"))
+  get = XRuntime("$cellGet", [XVar(cell)])
+  set = |v: Expr| XRuntime("$cellSet", [XVar(cell), v])
+  ops = [
+    Operation("get", "", XLambda([], get, False)),
+    Operation("set", "", XLambda([value], set(XVar(value)), False)),
+    Operation("update", "", XLambda([f], set(XCall(XVar(f), [get], False, NoWait)), False)),
+  ]
+  XLet(cell, XRuntime("$cellNew", [initial]), XHandler(ops))
+}
+
+## The function that runs the body of a Generator: it gives the body its `Yield` and the table of the
+## `with`. `sets` are those of the body.
+pub fn generator_driver(c: Cx, body: Expr, sets: Sets, ev: Expr, of: List[Type]) -> Expr
+  uses { State[Build] } {
+  (f, table, y, input) = (fresh("body"), fresh("ev"), fresh("yield"), fresh("input"))
+  given = if sets.ev { [XVar(table)] } else { [] }
+  args = [cell_handler(c, BYield, XVar(y), of), XVar(input), ..given]
+  wait = if sets.suspends { MayWait } else { NoWait }
+  run = XLambda([y, input], XCall(XVar(f), args, sets.fails, wait), sets.suspends)
+  XLet(f, body, XLet(table, ev, run))
+}
+
+## The release of a Generator.
+pub fn close_generator(c: Cx, h: Expr, of: List[Type]) -> Expr uses { State[Build] } {
+  runtime(c, "close_generator", [take_cell(h)], False, of)
+}

@@ -1,0 +1,201 @@
+## Writes what a function that suspends keeps while it waits (`Lands.saved`).
+##
+## Such a function is compiled once. Where a value may come back suspended, the function puts the variables that are
+## needed from there on into a frame of its own and returns, and its caller does the same. Later the runtime enters
+## each function again with its frame, and it goes on right after the value. Nothing is made as long as nothing
+## waits. The rules are those of `heap/suspend.rs` of emela-lir.
+##
+## The references are counted already, so what a function owns after the value is what it needs: a variable that is
+## only given up is needed by its `Drop`. The code after the value is then the same for both ways to it.
+import Std.Map
+import Std.Map.{Map}
+import Core.Ir.{NoWait}
+import Low.{
+  AVar,
+  Again,
+  Block,
+  Break,
+  Case,
+  Code,
+  Constant,
+  Drop,
+  Dup,
+  Fail,
+  Function,
+  Handled,
+  Host,
+  If,
+  Lands,
+  Let,
+  Module,
+  Operand,
+  Protect,
+  Repeat,
+  Resumable,
+  Return,
+  Seq,
+  Stmt,
+  Switch,
+  Term,
+  Unreachable,
+  Unwind,
+  VCall,
+  VRuntime,
+  Value,
+  Var,
+  Yield,
+  end_reads,
+  reads,
+}
+
+## Blocks and loops → the variables that are needed where a way to them leads.
+type Cx(labels: Map[String, Map[String, Var]])
+
+pub fn resumable(m: Module) -> Module {
+  Module(functions: m.functions.map(function), stage: Resumable, ..m)
+}
+
+## Whether the value may come back suspended.
+pub fn may_suspend(v: Value) -> Bool {
+  v match {
+    VCall(_, _, wait)    -> wait != NoWait
+    VRuntime(_, _, wait) -> wait != NoWait
+    _                    -> False
+  }
+}
+
+fn function(f: Function) -> Function {
+  start = Cx(Map.empty())
+  body = f.body match {
+    Code(s) where f.suspends -> {
+      (new, _) = sequence(start, s, none())
+      Code(new)
+    }
+    _ -> f.body
+  }
+  Function(body:, ..f)
+}
+
+fn none() -> Map[String, Var] {
+  Map.empty()
+}
+
+fn with_reads(s: Map[String, Var], os: List[Operand]) -> Map[String, Var] {
+  os.fold(s, |m, o| {
+    o match {
+      AVar(v) -> m.insert(v.name, v)
+      _       -> m
+    }
+  })
+}
+
+fn union(a: Map[String, Var], b: Map[String, Var]) -> Map[String, Var] {
+  (few, many) = if a.size() < b.size() { (a, b) } else { (b, a) }
+  few.values().fold(many, |m, v| m.insert(v.name, v))
+}
+
+fn without(s: Map[String, Var], vs: List[Var]) -> Map[String, Var] {
+  vs.fold(s, |m, v| m.remove(v.name))
+}
+
+## The sequence, and what is needed before it. `after` is needed where its `Yield` leads.
+fn sequence(c: Cx, s: Seq, after: Map[String, Var]) -> (Seq, Map[String, Var]) {
+  no_stmts: List[Stmt] = []
+  (stmts, before) = s.stmts.reverse().fold(
+    (no_stmts, ending(c, s.end, after)),
+    |(done, needed), x| {
+      (new, before) = statement(c, x, needed)
+      ([new, ..done], before)
+    },
+  )
+  (Seq(stmts, s.end), before)
+}
+
+fn ending(c: Cx, t: Term, after: Map[String, Var]) -> Map[String, Var] {
+  to = t match {
+    Yield(_)        -> after
+    Break(label, _) -> c.labels.get(label).or(none())
+    Again(label, _) -> c.labels.get(label).or(none())
+    Return(_)       -> none()
+    Fail(_)         -> none()
+    Unwind          -> none()
+    Unreachable     -> none()
+  }
+  with_reads(to, end_reads(t))
+}
+
+fn statement(c: Cx, x: Stmt, after: Map[String, Var]) -> (Stmt, Map[String, Var]) {
+  rest = |dst: Option[Var]| without(after, dst.map(|d| [d]).or([]))
+  x match {
+    Let(dst, v, lands) -> {
+      (failure, failed) = lands.failure match {
+        Handled(e, s) -> {
+          (body, n) = sequence(c, s, none())
+          (Handled(e, body), without(n, [e]))
+        }
+        other -> (other, none())
+      }
+      (defect, unwound) = lands.defect match {
+        Some(s) -> {
+          (body, n) = sequence(c, s, none())
+          (Some(body), n)
+        }
+        None -> (None, none())
+      }
+      needed = union(union(rest(dst), failed), unwound)
+      saved = if may_suspend(v) { Some(needed.values()) } else { None }
+      (Let(dst, v, Lands(failure, defect, saved)), with_reads(needed, reads(x)))
+    }
+    If(dst, cond, t, f) -> {
+      (yes, a) = sequence(c, t, rest(dst))
+      (no, b) = sequence(c, f, rest(dst))
+      (If(dst, cond, yes, no), with_reads(union(a, b), reads(x)))
+    }
+    Switch(dst, on, cases, other) -> {
+      to = rest(dst)
+      no_cases: List[Case] = []
+      (new, needed) = cases.fold((no_cases, none()), |(done, all), k| {
+        (s, n) = sequence(c, k.body, to)
+        ([Case(k.ctor, s), ..done], union(all, n))
+      })
+      (last, all) = other match {
+        Some(o) -> {
+          (s, n) = sequence(c, o, to)
+          (Some(s), union(needed, n))
+        }
+        None -> (None, needed)
+      }
+      (Switch(dst, on, new.reverse(), last), with_reads(all, reads(x)))
+    }
+    Block(dst, label, body) -> {
+      (s, needed) = sequence(Cx(c.labels.insert(label, rest(dst))), body, rest(dst))
+      (Block(dst, label, s), needed)
+    }
+    Repeat(dst, label, vars, inits, body) -> {
+      (s, needed) = settled(c, label, body, vars, rest(dst), none())
+      (Repeat(dst, label, vars, inits, s), with_reads(needed, reads(x)))
+    }
+    Protect(..) -> (x, after)
+    Dup(_)      -> (x, with_reads(after, reads(x)))
+    Drop(_)     -> (x, with_reads(after, reads(x)))
+  }
+}
+
+## The body of a loop, where each turn needs what the next one does. `head` is what is known to be needed at its
+## start, the variables of the loop aside.
+fn settled(
+  c: Cx,
+  label: String,
+  body: Seq,
+  own: List[Var],
+  after: Map[String, Var],
+  head: Map[String, Var],
+) -> (Seq, Map[String, Var]) {
+  (s, inside) = sequence(Cx(c.labels.insert(label, head)), body, after)
+  found = without(inside, own)
+  if found.size() == head.size() {
+    (s, found)
+  } else {
+    settled(c, label, body, own, after, union(found, head))
+  }
+}

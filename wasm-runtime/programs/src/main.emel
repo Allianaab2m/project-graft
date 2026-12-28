@@ -1,0 +1,443 @@
+## Programs written by hand for the runtime, which `scripts/wasm-runtime.py` runs in wasmtime. Writes
+## the component of each to `<out dir>/<name>.wat`.
+import Std.Console.{Console}
+import Std.FileSystem.{FileAccessDenied, FileNotFound, FileSystem, FileSystemFailure, IsADirectory}
+import Std.Process.{Process, Args, ExitCode, EXIT_FAILURE, EXIT_SUCCESS}
+import FloatText
+import Text
+import Wasi
+import WasmRuntime.Component
+import WasmRuntime.Defect.{MESSAGE}
+import WasmRuntime.Component.{Program}
+import WasmRuntime.Entry
+import WasmRuntime.Entry.{Entry, Text}
+import WasmRuntime.Layout
+import WasmRuntime.Layout.{BYTES, COUNT, LENGTH}
+
+fn main() -> ExitCode {
+  with Process() {
+    args <- Args
+    args.list() match {
+      [out] -> {
+        written = Some(write_all(out)) escape { _ -> None }
+        if written.is_some() { EXIT_SUCCESS } else { EXIT_FAILURE }
+      }
+      _ -> {
+        console <- Console
+        console.print_error_line("usage: <out dir>")
+        EXIT_FAILURE
+      }
+    }
+  }
+}
+
+fn write_all(out: String) -> ()
+  fails FileNotFound | FileAccessDenied | IsADirectory | FileSystemFailure {
+  fs <- FileSystem
+  programs().each(|(name, program)| {
+    fs.write_text("#{out}/#{name}.wat", Component.assemble(program))
+  })
+}
+
+fn programs() -> List[(String, Program)] {
+  [
+    ("silent", Program("(func $main)", [], [])),
+    # wasmtime validates every function of the runtime.
+    ("whole_runtime", Program("(func $main)", [], Component.runtime().map(|e| e.name))),
+    ("output", output("")),
+    ("output_exit_0", output("(call $exit (i32.const 0))")),
+    ("output_exit_42", output("(call $exit (i32.const 42))")),
+    ("long_line", long_line()),
+    ("endless", endless()),
+    ("balance", balance()),
+    ("long_list", long_list()),
+    ("reuse", reuse()),
+    ("statics", statics()),
+    ("sizes", sizes()),
+    ("churn", churn()),
+    ("out_of_memory", out_of_memory()),
+    ("defect", defect()),
+    ("defect_replaced", defect_replaced()),
+    ("defect_taken", defect_taken()),
+    ..List.flatten([Text.programs(), FloatText.programs(), Wasi.programs()]),
+  ]
+}
+
+## Writes to both outputs, then does `last`.
+fn output(last: String) -> Program {
+  Program(
+    """
+    (func $main
+      (call $print_line (global.get $t.out))
+      (call $print_error_line (global.get $t.err))
+      (call $print_line (global.get $t.empty))
+      (call $print_line (global.get $t.escapes))
+      #{last})
+    """,
+    [
+      Entry.string("t.out", "to stdout"),
+      Entry.string("t.err", "to stderr"),
+      Entry.string("t.empty", ""),
+      Entry.string("t.escapes", "\"quotes\" \\ back\ttab 日本語 \u{202E}\u{0}."),
+    ],
+    ["print_line", "print_error_line", "exit"],
+  )
+}
+
+## A line of 1,000,000 bytes, more than a pipe takes at once.
+fn long_line() -> Program {
+  printing(
+    """
+    (func $main
+      (local $line i32)
+      (local.set $line (call $alloc_sized (i32.const #{BYTES + 1000001}) (global.get $string)))
+      (i32.store offset=#{LENGTH} (local.get $line) (i32.const 1000000))
+      (memory.fill (i32.add (local.get $line) (i32.const #{BYTES}))
+        (i32.const 120) (i32.const 1000000))
+      (call $print_line (local.get $line))
+      (call $drop (local.get $line))
+      (call $t.print (global.get $live)))
+    """,
+    [],
+    ["alloc_sized", "string", "drop", "live", "print_line"],
+  )
+}
+
+## Prints for ever: ends when its standard output is closed.
+fn endless() -> Program {
+  Program(
+    """
+    (func $main
+      (loop $more
+        (call $print_line (global.get $t.line))
+        (br_if $more (i32.eqz (global.get $defect)))))
+    """,
+    [Entry.string("t.line", "line")],
+    ["print_line", "defect"],
+  )
+}
+
+## Objects that share others: `$live` after each step.
+fn balance() -> Program {
+  list_program(
+    """
+    (func $main
+      (local $text i32) (local $a i32) (local $b i32)
+      ;; Two lists with the same tail, whose head is in both.
+      (local.set $text (call $t.text (i32.const 7)))
+      (local.set $a (call $t.cons (local.get $text) (i32.const 0)))
+      (call $t.print (global.get $live))
+      (call $dup (local.get $a))
+      (call $dup (local.get $text))
+      (local.set $b (call $t.cons (local.get $text) (local.get $a)))
+      (call $t.print (global.get $live))
+      (call $drop (local.get $a))
+      (call $t.print (global.get $live))
+      (call $drop (local.get $b))
+      (call $t.print (global.get $live))
+      ;; An object that has the same reference twice, and a number that looks like one.
+      (local.set $a (call $t.text (i32.const 8)))
+      (call $dup (local.get $a))
+      (local.set $b (call $alloc (i32.const #{Layout.size(3)}) (global.get $t.triple)))
+      (i32.store offset=#{Layout.slot(0)} (local.get $b) (local.get $a))
+      (i32.store offset=#{Layout.slot(1)} (local.get $b) (local.get $b))
+      (i32.store offset=#{Layout.slot(2)} (local.get $b) (local.get $a))
+      (call $t.print (global.get $live))
+      (call $drop (local.get $b))
+      (call $t.print (global.get $live)))
+    """,
+    [Entry.descriptor("t.triple", 0, 3, [0, 2])],
+  )
+}
+
+## Makes a list of 1,000,000 cells and frees it, twice: `$live` and whether the second needed memory.
+fn long_list() -> Program {
+  list_program(
+    """
+    (func $t.build (param $n i32) (result i32)
+      (local $list i32)
+      (loop $more
+        (local.set $list (call $t.cons (global.get $t.hello) (local.get $list)))
+        (br_if $more (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+      (local.get $list))
+    (func $main
+      (local $list i32) (local $heap i32)
+      (local.set $list (call $t.build (i32.const 1000000)))
+      (call $t.print (global.get $live))
+      (call $drop (local.get $list))
+      (call $t.print (global.get $live))
+      (local.set $heap (global.get $heap))
+      (local.set $list (call $t.build (i32.const 1000000)))
+      (call $t.print (i32.sub (global.get $heap) (local.get $heap)))
+      (call $drop (local.get $list))
+      (call $t.print (global.get $live)))
+    """,
+    [Entry.string("t.hello", "hello")],
+  )
+}
+
+## Whether a freed block is used again: for its own size, not for another one, also above SMALL.
+fn reuse() -> Program {
+  printing(
+    """
+    (func $t.same (param $freed i32) (param $new i32)
+      (local $first i32)
+      (local.set $first (call $alloc_sized (local.get $freed) (global.get $string)))
+      (call $drop (local.get $first))
+      (call $t.print (i32.eq (local.get $first)
+        (call $alloc_sized (local.get $new) (global.get $string)))))
+    (func $main
+      (call $t.same (i32.const 24) (i32.const 24))
+      (call $t.same (i32.const 40) (i32.const 33))
+      (call $t.same (i32.const 48) (i32.const 40))
+      (call $t.same (i32.const 512) (i32.const 512))
+      (call $t.same (i32.const 513) (i32.const 640))
+      (call $t.same (i32.const 640) (i32.const 641))
+      (call $t.same (i32.const 100000) (i32.const 100001))
+      (call $t.same (i32.const 5000000) (i32.const 4999999)))
+    """,
+    [],
+    ["alloc_sized", "drop", "string"],
+  )
+}
+
+## Counts on static objects and the null reference: their counts, the word at 0, and `$live`.
+fn statics() -> Program {
+  list_program(
+    """
+    (func $main
+      (local $list i32)
+      (call $dup (global.get $t.text))
+      (call $dup (global.get $t.none))
+      (call $dup (i32.const 0))
+      (call $drop (i32.const 0))
+      (call $drop (global.get $t.none))
+      (call $drop (global.get $t.none))
+      (local.set $list (call $t.cons (global.get $t.text) (i32.const 0)))
+      (local.set $list (call $t.cons (global.get $t.none) (local.get $list)))
+      (local.set $list (call $t.cons (i32.const 0) (local.get $list)))
+      (call $drop (local.get $list))
+      (call $t.print (i32.load offset=#{COUNT} (global.get $t.text)))
+      (call $t.print (i32.load offset=#{COUNT} (global.get $t.none)))
+      (call $t.print (i32.load (i32.const 0)))
+      (call $t.print (global.get $live))
+      (call $print_line (global.get $t.text)))
+    """,
+    [
+      Entry.string("t.text", "text"),
+      Entry.descriptor("t.none_desc", 1, 0, []),
+      Entry.object("t.none", "t.none_desc"),
+    ],
+  )
+}
+
+## The blocks and bins of every size up to 100,000 bytes and of some up to 3.75 GiB: the number of sizes
+## whose block is too small, not a multiple of 8, of another bin than the size, more than a quarter
+## too large, or in the bin of a smaller block; and whether the last bin is within the bins.
+fn sizes() -> Program {
+  printing(
+    """
+    (global $t.wrong (mut i32) (i32.const 0))
+    (global $t.block (mut i32) (i32.const 0))
+    (global $t.bin (mut i32) (i32.const 0))
+    (func $t.expect (param $ok i32)
+      (global.set $t.wrong (i32.add (global.get $t.wrong) (i32.eqz (local.get $ok)))))
+    (func $t.check (param $size i32)
+      (local $block i32) (local $bin i32)
+      (local.set $block (call $block_size (local.get $size)))
+      (local.set $bin (call $bin (local.get $block)))
+      (call $t.expect (i32.ge_u (local.get $block) (local.get $size)))
+      (call $t.expect (i32.eqz (i32.and (local.get $block) (i32.const 7))))
+      (call $t.expect (i32.eq (local.get $block) (call $block_size (local.get $block))))
+      (call $t.expect (i32.eq (local.get $bin)
+        (call $bin (i32.and (i32.add (local.get $size) (i32.const 7)) (i32.const -8)))))
+      (call $t.expect (i32.le_u (i32.sub (local.get $block) (local.get $size))
+        (i32.add (i32.const 7) (i32.div_u (local.get $size) (i32.const 4)))))
+      (call $t.expect (i32.eq
+        (i32.gt_u (local.get $block) (global.get $t.block))
+        (i32.gt_u (local.get $bin) (global.get $t.bin))))
+      (global.set $t.block (local.get $block))
+      (global.set $t.bin (local.get $bin)))
+    (func $main
+      (local $size i32)
+      (local.set $size (i32.const 8))
+      (loop $more
+        (call $t.check (local.get $size))
+        (local.set $size (i32.add (local.get $size) (i32.const 1)))
+        (br_if $more (i32.le_u (local.get $size) (i32.const 100000))))
+      (loop $more
+        (call $t.check (local.get $size))
+        (local.set $size
+          (i32.add (local.get $size) (i32.shr_u (local.get $size) (i32.const 6))))
+        (br_if $more (i32.le_u (local.get $size) (i32.const 0xe0000000))))
+      (call $t.check (i32.const 0xe0000000))
+      (call $t.print (global.get $t.wrong))
+      (call $t.print (i32.eq (global.get $t.bin) (i32.const #{Layout.bins_end() - 8}))))
+    """,
+    [],
+    ["block_size", "bin"],
+  )
+}
+
+## Allocates and frees 2,000,000 objects of random sizes, 1,024 at a time, each filled with a byte of its
+## own: the bytes that changed, `$live`, and whether the heap stayed below 64 MiB.
+fn churn() -> Program {
+  printing(
+    """
+    (func $main
+      (local $left i32) (local $random i32) (local $place i32) (local $object i32)
+      (local $wrong i32) (local $size i32)
+      (local.set $random (i32.const 1))
+      (local.set $left (i32.const 2000000))
+      (loop $more
+        ;; xorshift
+        (local.set $random
+          (i32.xor (local.get $random) (i32.shl (local.get $random) (i32.const 13))))
+        (local.set $random
+          (i32.xor (local.get $random) (i32.shr_u (local.get $random) (i32.const 17))))
+        (local.set $random
+          (i32.xor (local.get $random) (i32.shl (local.get $random) (i32.const 5))))
+        (local.set $place (i32.add (global.get $t.objects)
+          (i32.shl (i32.and (local.get $random) (i32.const 1023)) (i32.const 2))))
+        (if (local.tee $object (i32.load (local.get $place))) (then
+          (local.set $wrong (i32.add (local.get $wrong) (call $t.wrong (local.get $object))))
+          (call $drop (local.get $object))))
+        ;; Up to 63 bytes, and up to 4095 for one in 16.
+        (local.set $size (i32.shr_u (local.get $random) (i32.const 20)))
+        (if (i32.and (local.get $random) (i32.const 0xf000)) (then
+          (local.set $size (i32.and (local.get $size) (i32.const 63)))))
+        (local.set $object (call $alloc_sized
+          (i32.add (i32.const #{BYTES}) (local.get $size)) (global.get $string)))
+        (i32.store offset=#{LENGTH} (local.get $object) (local.get $size))
+        (memory.fill (i32.add (local.get $object) (i32.const #{BYTES}))
+          (local.get $object) (local.get $size))
+        (i32.store (local.get $place) (local.get $object))
+        (br_if $more (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+      (call $t.print (local.get $wrong))
+      (local.set $left (i32.const 1024))
+      (loop $more
+        (call $drop (i32.load (i32.add (global.get $t.objects)
+          (i32.shl (i32.sub (local.get $left) (i32.const 1)) (i32.const 2)))))
+        (br_if $more (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+      (call $t.print (global.get $live))
+      (call $t.print (i32.lt_u (global.get $heap) (i32.const 0x4000000))))
+    ;; The bytes of the object that are not the low byte of its address, as it was filled, looking at
+    ;; the first and the last.
+    (func $t.wrong (param $object i32) (result i32)
+      (local $size i32)
+      (if (i32.eqz (local.tee $size (i32.load offset=#{LENGTH} (local.get $object))))
+        (then (return (i32.const 0))))
+      (i32.add
+        (i32.ne (i32.load8_u offset=#{BYTES} (local.get $object))
+          (i32.and (local.get $object) (i32.const 255)))
+        (i32.ne
+          (i32.load8_u offset=#{BYTES - 1} (i32.add (local.get $object) (local.get $size)))
+          (i32.and (local.get $object) (i32.const 255)))))
+    """,
+    [Entry.data("t.objects", List.range(0, 1024).map(|_| Entry.Word(0)))],
+    ["alloc_sized", "drop", "string", "live"],
+  )
+}
+
+fn out_of_memory() -> Program {
+  Program(
+    """
+    (func $main
+      (loop $more
+        (drop (call $alloc_sized (i32.const 0x40000000) (global.get $string)))
+        (br $more)))
+    """,
+    [],
+    ["alloc_sized", "string"],
+  )
+}
+
+## Ends with a defect whose message is on the heap.
+fn defect() -> Program {
+  list_program(
+    """
+    (func $main
+      (call $print_line (global.get $t.before))
+      (call $raise (call $t.text (i32.const 12345))))
+    """,
+    [Entry.string("t.before", "before")],
+  )
+}
+
+fn defect_replaced() -> Program {
+  list_program(
+    """
+    (func $main
+      (call $raise (call $t.text (i32.const 1)))
+      (call $raise (global.get $t.last))
+      (call $t.print (global.get $live)))
+    """,
+    [Entry.string("t.last", "the last one")],
+  )
+}
+
+## Takes the defect: the program ends as if there had been none.
+fn defect_taken() -> Program {
+  list_program(
+    """
+    (func $main
+      (local $taken i32)
+      (call $raise (call $t.text (i32.const 99)))
+      (local.set $taken (call $defect_take))
+      (call $print_line (i32.load offset=#{MESSAGE} (local.get $taken)))
+      (call $drop (local.get $taken))
+      (call $t.print (global.get $defect))
+      (call $t.print (global.get $live)))
+    """,
+    [],
+  )
+}
+
+## A program with `$t.cons`, which takes the references to the head and the tail.
+fn list_program(code: String, data: List[Entry]) -> Program {
+  printing(
+    """
+    #{code}
+    (func $t.cons (param $head i32) (param $tail i32) (result i32)
+      (local $cell i32)
+      (local.set $cell (call $alloc (i32.const #{Layout.size(2)}) (global.get $t.cell)))
+      (i32.store offset=#{Layout.slot(0)} (local.get $cell) (local.get $head))
+      (i32.store offset=#{Layout.slot(1)} (local.get $cell) (local.get $tail))
+      (local.get $cell))
+    """,
+    [Entry.descriptor("t.cell", 0, 2, [0, 1]), ..data],
+    ["alloc", "dup", "raise", "defect_take"],
+  )
+}
+
+## A program with `$t.text`, which makes the String of a number that is not negative, and `$t.print`,
+## which prints one.
+fn printing(code: String, data: List[Entry], needs: List[String]) -> Program {
+  Program(
+    """
+    #{code}
+    (func $t.text (param $n i32) (result i32)
+      (local $string i32) (local $length i32) (local $rest i32)
+      (local.set $rest (local.get $n))
+      (loop $count
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))
+        (br_if $count (local.tee $rest (i32.div_u (local.get $rest) (i32.const 10)))))
+      (local.set $string (call $alloc_sized
+        (i32.add (i32.const #{BYTES + 1}) (local.get $length)) (global.get $string)))
+      (i32.store offset=#{LENGTH} (local.get $string) (local.get $length))
+      (loop $digit
+        (i32.store8 offset=#{BYTES - 1} (i32.add (local.get $string) (local.get $length))
+          (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+        (local.set $n (i32.div_u (local.get $n) (i32.const 10)))
+        (br_if $digit (local.tee $length (i32.sub (local.get $length) (i32.const 1)))))
+      (local.get $string))
+    (func $t.print (param $n i32)
+      (local $string i32)
+      (local.set $string (call $t.text (local.get $n)))
+      (call $print_line (local.get $string))
+      (call $drop (local.get $string)))
+    """,
+    data,
+    ["alloc_sized", "string", "drop", "live", "print_line", ..needs],
+  )
+}

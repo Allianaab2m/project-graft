@@ -1,0 +1,528 @@
+## `x.f`: fields, the operations and handler members of capability values, and the functions that a
+## method call finds (`[type.rules]`). Follows `body/{methods,members}.rs` of the reference type
+## checker.
+##
+## The callee `x.f` of a method call is typed as a reference to the function it finds, and the
+## arguments recorded for the call have x first, as for a pipe.
+import IntMap
+import IntMap.{IntMap}
+import Std.State.{State}
+import BodyState.{
+  Body,
+  Env,
+  Typed,
+  broken,
+  broken_with,
+  def_params,
+  def_ty,
+  effects_name,
+  here,
+  in_handler,
+  record,
+  type_of,
+  typed,
+  upd_typed,
+}
+import Facts.{
+  trait_fns,
+  Facts,
+  Findings,
+  bound_effect,
+  con_def,
+  def_of,
+  effect_member,
+  effect_ops,
+  expr_of,
+  is_intrinsic_effect,
+  item_of,
+  kind_of,
+  local_of,
+  name_of,
+  show,
+  type_ref,
+}
+import Hir.{
+  EPath,
+  FnKind,
+  IError,
+  IFn,
+  IHandler,
+  IOp,
+  IType,
+  Label,
+  ResDef,
+  ResLocal,
+  SelfLocal,
+  SourceModule,
+  TPath,
+  TraitFnKind,
+  TypeParamKind,
+  hides_experimental,
+}
+import Infer
+import Infer.{Infer, Lambda, add_subset_of, fresh_args, shallow_resolve}
+import Refs.{open_member, set_arg}
+import Signature.{base_of, provides, sig_of}
+import Traits.{candidate_traits, defining_module, erase_args, head_def, takes_self, unsatisfied}
+import Ty.{
+  CapElem,
+  Caps,
+  EMPTY_ROW,
+  NamedCap,
+  RBound,
+  RCap,
+  RTag,
+  Row,
+  SelfCap,
+  Tag,
+  Ty,
+  TyCap,
+  TyError,
+  TyFn,
+  TyNamed,
+  TyNever,
+  TyVar,
+  cap,
+  func,
+  row_of,
+  substitute,
+  substitute_bound,
+  tag_row,
+  union,
+}
+import Wording.{and_list, or_list}
+
+pub enum Dot {
+  ## A field, an operation of a capability, or `TyError` once a diagnostic is reported.
+  Value(ty: Ty)
+  ## The function that a method call calls. Only for a callee.
+  Method(def: Int)
+}
+
+enum Field {
+  Found(index: Int, ty: Ty)
+  ## An opaque type outside its module (E2105).
+  Opaque
+  Missing
+  NotARecord
+}
+
+## Looks up `x.f` (`expr`), where x is `base` of type `base_ty`; `call` tells whether it is the callee
+## of a call. In order: a field; the fns of the module that defines the type, whose first parameter
+## has that type at its head; the functions that take `self` of the traits that the type implements,
+## among those visible by name. More than one candidate is E3110; a function not called is E3106.
+pub fn infer_dot(g: Env, expr: Int, base: Int, base_ty: Ty, name: Label, call: Bool) -> Dot
+  uses { State[Body], State[Infer], State[Findings] } {
+  shallow_resolve(base_ty) match {
+    TyCap(tags, _) -> Value(infer_op(g, expr, base, tags, name))
+    TyError        -> Value(TyError)
+    TyNever        -> Value(TyError)
+    TyVar(_) -> {
+      what = if call { "call `#{name.name}`" } else { "access field `#{name.name}`" }
+      Value(
+        broken_with(
+          name,
+          "E3005",
+          "the type of this value must be known to #{what}",
+          "add a type annotation",
+        ),
+      )
+    }
+    ty -> lookup_field(g, ty, name.name) match {
+      Found(index, field) -> {
+        # E3109 keeps the fns of the module apart from the fields, so only traits can also be found.
+        also = if call { trait_methods(g, ty, name.name) } else { [] }
+        if also.is_empty() {
+          upd_typed(|t| Typed(fields: t.fields.insert(expr, index), ..t))
+          Value(field)
+        } else {
+          Value(ambiguous(g, base, ty, name, True, also))
+        }
+      }
+      field -> {
+        found = module_methods(g, ty, name.name).append(trait_methods(g, ty, name.name))
+        shown = || "`#{show(g.x, [], Infer.resolve(ty))}`"
+        found match {
+          [def] where call -> Method(def)
+          [_] -> Value(
+            broken_with(
+              name,
+              "E3106",
+              "no field `#{name.name}` for type #{shown()}",
+              "call it as `#{receiver(g.x, base)}.#{name.name}(...)`",
+            ),
+          )
+          [] -> {
+            (code, text) = field match {
+              Opaque -> (
+                "E2105",
+                "cannot access field `#{name.name}` of opaque type #{shown()} outside its module",
+              )
+              Missing -> ("E3106", "no field or function `#{name.name}` for type #{shown()}")
+              _ -> ("E3107", "type #{shown()} has no field or function `#{name.name}`")
+            }
+            Value(broken(name, code, text))
+          }
+          _ -> Value(ambiguous(g, base, ty, name, False, found))
+        }
+      }
+    }
+  }
+}
+
+## The name of x in `x.f`, for the help of a diagnostic.
+fn receiver(x: Facts, base: Int) -> String {
+  expr_of(x, base).kind match {
+    EPath(ResLocal(l)) -> local_of(x, l).name
+    _                  -> "x"
+  }
+}
+
+## Reports more than one candidate for a method call (E3110). `field` tells whether a field is among
+## them, besides the functions `fns`.
+fn ambiguous(g: Env, base: Int, ty: Ty, name: Label, field: Bool, fns: List[Int]) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  at = receiver(x, base)
+  qualified = fns.map(|f| {
+    data = def_of(x, f)
+    owner = (data.kind, data.parent, data.module) match {
+      (TraitFnKind, Some(t), _) -> name_of(x, t)
+      (_, _, SourceModule(m))   -> x.program.modules.get(m).and_then(|i| i.name.last()).or("")
+      _                         -> ""
+    }
+    "#{owner}.#{data.name}"
+  })
+  own = if field { ["the field `#{name.name}`"] } else { [] }
+  candidates = own.append(qualified.map(Wording.quoted))
+  calls = or_list(qualified.map(|q| "`#{q}(#{at})`"))
+  more = if field { ", or take the field out first (`f = #{at}.#{name.name}`)" } else { "" }
+  broken_with(
+    name,
+    "E3110",
+    "ambiguous method `#{name.name}` for `#{show(x, [], Infer.resolve(ty))}`: #{and_list(candidates)}",
+    "write #{calls}#{more}",
+  )
+}
+
+# ---------------------------------------------------------------------------------------------
+# Fields
+
+## The field `name` of `ty`, if it has fields that can be accessed here.
+fn lookup_field(g: Env, ty: Ty, name: String) -> Field uses { State[Body] } {
+  ty match {
+    TyNamed(con, args) -> {
+      type_def = con_def(g.x, con)
+      data = def_of(g.x, type_def)
+      field_ty(g, type_def, args, name) match {
+        NotARecord                                             -> NotARecord
+        _ where data.is_opaque && data.module != here().module -> Opaque
+        found                                                  -> found
+      }
+    }
+    _ -> NotARecord
+  }
+}
+
+## The type of a field of the type definition `type_def` applied to `args`, from the declared type of
+## its constructor.
+fn field_ty(g: Env, type_def: Int, args: List[Ty], name: String) -> Field {
+  ctor = item_of(g.x, type_def) match {
+    Some(IType(t))    -> t.ctor.map(|c| Some(c))
+    Some(IError(_))   -> Some(Some(type_def))
+    # A handler value's fields (`self.conn`).
+    Some(IHandler(h)) -> Some(h.ctor)
+    _                 -> None
+  }
+  ctor match {
+    None       -> NotARecord
+    Some(None) -> Missing
+    Some(Some(c)) -> sig_of(g.sigs, c) match {
+      None -> NotARecord
+      Some(sig) -> (sig.scheme.ty, sig.labels.find_index(|l| l == Some(name))) match {
+        (TyFn(f), Some(i)) -> f.params.get(i).map(|p| Found(i, substitute_bound(p, args))).or(
+          Missing,
+        )
+        _ -> Missing
+      }
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Functions called as methods
+
+## The fns `name` of the module that defines the head of `ty`, whose first parameter has that head.
+## Outside that module, only pub fns, without those of an experimental feature that the calling module
+## does not enable. The scope of the calling module is not looked at.
+fn module_methods(g: Env, ty: Ty, name: String) -> List[Int] uses { State[Body], State[Infer] } {
+  x = g.x
+  head = head_def(x, ty)
+  head.and_then(|h| defining_module(x, h)) match {
+    None -> []
+    Some(module) -> {
+      at = here().module
+      inside = at == SourceModule(module)
+      x.program.modules.get(module).map(|m| m.items).or([]).filter(|def| {
+        data = def_of(x, def)
+        (data.name == name
+          && data.kind == FnKind
+          && (data.is_pub || inside)
+          && !hidden_from(x, at, def)
+          && first_param_head(g, def) == head)
+      })
+    }
+  }
+}
+
+fn hidden_from(x: Facts, at: Hir.DefModule, def: Int) -> Bool {
+  at match {
+    SourceModule(from) -> (!x.program.experimental.is_empty()
+      && hides_experimental(x.program, from, def))
+    _ -> False
+  }
+}
+
+## The head of the type of the first parameter of a fn. For one whose type is not known yet, the type
+## written in its declaration: only `x.f` without a call meets such a fn, since a method call orders
+## the inference of the fns without a declared type.
+fn first_param_head(g: Env, def: Int) -> Option[Int] uses { State[Body], State[Infer] } {
+  def_ty(g, def) match {
+    None -> written_first_param(g.x, def)
+    Some(ty) -> shallow_resolve(ty) match {
+      TyFn(f) -> f.params.head() match {
+        Some(p) -> head_def(g.x, shallow_resolve(p))
+        None    -> None
+      }
+      _ -> None
+    }
+  }
+}
+
+fn written_first_param(x: Facts, def: Int) -> Option[Int] {
+  item_of(x, def) match {
+    Some(IFn(f)) -> f.sig.params.head().and_then(|p| p.ty).and_then(|t| {
+      type_ref(x, t).kind match {
+        TPath(ResDef(d), _) where kind_of(x, d) != TypeParamKind -> Some(d)
+        _                                                        -> None
+      }
+    })
+    _ -> None
+  }
+}
+
+## The functions `name` that take `self` of the traits that `ty` implements.
+fn trait_methods(g: Env, ty: Ty, name: String) -> List[Int] uses { State[Body], State[Findings] } {
+  here().module match {
+    SourceModule(module) -> {
+      env = def_params(g, here().def)
+      head = erase_args(ty)
+      # The trait function is looked for before the impl: checking the impl marks a derived impl as
+      # used (W3301).
+      candidate_traits(g.x, g.traits, module, ty, env).filter_map(|t| {
+        f = trait_fns(g.x, t).find(|f| name_of(g.x, f) == name).and_then(
+          |f| if takes_self(g.sigs, f) { Some(f) } else { None },
+        )
+        if f.is_some() && unsatisfied(g.x, g.traits, head, t, env, None).is_none() {
+          f
+        } else {
+          None
+        }
+      })
+    }
+    _ -> []
+  }
+}
+
+## The definition a callee refers to: that of a path, or the function that a method call calls.
+pub fn callee_def(x: Facts, callee: Int) -> Option[Int] uses { State[Body] } {
+  expr_of(x, callee).kind match {
+    EPath(ResDef(def)) -> Some(def)
+    _                  -> typed().methods.get(callee)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Capabilities
+
+fn starts_uppercase(name: String) -> Bool {
+  name.code_points().head().map(|c| c >= 65 && c <= 90).or(False)
+}
+
+## The type of the operation `log.info` of a capability of `tags`: the type declared, with the type
+## parameters of the effect replaced by the type arguments of the capability, and the capability added
+## to R.
+fn infer_op(g: Env, expr: Int, base: Int, tags: List[Tag], name: Label) -> Ty
+  uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  # A label has the operations of its base.
+  find = |wanted: String| first_of(
+    tags,
+    |t| effect_ops(x, t.def).find(|op| name_of(x, op) == wanted),
+  )
+  unknown = || broken(
+    name,
+    "E4401",
+    "effect `#{effects_name(x, tags)}` has no operation `#{name.name}`",
+  )
+  if starts_uppercase(name.name) {
+    # `fs.Open(p)` opens a handler member of the handler that provides `fs`.
+    first_of(tags, |t| effect_member(x, t.def, name.name)) match {
+      None -> unknown()
+      Some((tag, member)) -> open_member(
+        g,
+        expr,
+        member,
+        Some(base),
+        name.span,
+        cap_member_ty(g, base, tag, member),
+      )
+    }
+  } else {
+    found = find(name.name) match {
+      # `poll` of Queue is now `try_take`.
+      None where name.name == "poll" -> find("try_take") match {
+        Some((tag, op)) where is_intrinsic_effect(x, base_of(g.sigs, tag).def) -> {
+          now = name_of(x, op)
+          _ = broken_with(name, "E2115", "`#{name.name}` was renamed `#{now}`", "write `#{now}`")
+          Some((tag, op))
+        }
+        _ -> None
+      }
+      other -> other
+    }
+    found match {
+      None -> unknown()
+      Some((tag, op)) -> bound_receiver(x, op) match {
+        # `tasks.join(t)`: the task and the capability would be two independent sets, so the operation
+        # is called only through the function `join` of the task, which records its capability.
+        Some(bound) -> {
+          ty = name_of(x, bound)
+          broken_with(
+            name,
+            "E4409",
+            "`#{name.name}` is called on a `#{ty}`, not through a capability",
+            "call it as `#{ty.to_ascii_lowercase()}.#{name.name}()`",
+          )
+        }
+        None -> op_ty(g, expr, base, tag, op)
+      }
+    }
+  }
+}
+
+fn first_of(tags: List[Tag], of: fn(Tag) -> Option[Int]) -> Option[(Tag, Int)] {
+  tags.filter_map(|t| of(t).map(|d| (t, d))).head()
+}
+
+fn op_ty(g: Env, expr: Int, base: Int, tag: Tag, op: Int) -> Ty uses { State[Body], State[Infer] } {
+  upd_typed(|t| Typed(ops: t.ops.insert(expr, op), ..t))
+  sig_of(g.sigs, op) match {
+    None -> TyError
+    Some(sig) -> {
+      # The effect's type parameters come first in the scheme, followed by the operation's own, which
+      # are instantiated per reference.
+      given = base_of(g.sigs, tag).args.take(sig.scheme.params.length())
+      own = sig.scheme.params.drop(given.length())
+      (tys, rows) = fresh_args(own)
+      if !tys.is_empty() {
+        upd_typed(|t| Typed(type_args: t.type_args.insert(expr, tys), ..t))
+      }
+      # The set of the receiver: the capability the operation is called on.
+      if own.last().map(|p| p.name == "C(self)").or(False) {
+        (shallow_resolve(type_of(base)), rows.last()) match {
+          (TyCap(_, caps), Some(row)) -> add_subset_of(Caps, caps, row, Lambda)
+          _                           -> ()
+        }
+      }
+      sets = given.enumerate().map(|(i, a)| {
+        a match {
+          Ty.TySet(_, row) -> row
+          _                -> Row([RBound(i)])
+        }
+      })
+      substitute(sig.scheme.ty, given.append(tys), sets.append(rows)) match {
+        # The capabilities passed to the capability parameters of the operation are in R too.
+        TyFn(f) -> {
+          uses_ = union(receiver_uses(base, tag), f.uses)
+          func(f.params, f.ret, f.fails, uses_)
+        }
+        _ -> TyError
+      }
+    }
+  }
+}
+
+## The capability-bound type through whose function the operation `op` of a built-in effect is called:
+## the type of its first parameter, bound to that effect (`join(task: Task[A])` of Tasks).
+fn bound_receiver(x: Facts, op: Int) -> Option[Int] {
+  (def_of(x, op).parent, item_of(x, op)) match {
+    (Some(eff), Some(IOp(item))) where is_intrinsic_effect(x, eff) -> {
+      item.sig.params.head().and_then(|p| p.ty).and_then(|t| {
+        type_ref(x, t).kind match {
+          TPath(ResDef(ty), _) where bound_effect(x, ty) == Some(eff) -> Some(ty)
+          _                                                           -> None
+        }
+      })
+    }
+    _ -> None
+  }
+}
+
+## The type of opening `member` through the capability `base` of `tag`. The set type parameters after
+## those of the effect, those of the capabilities in the parameters of the init, get fresh sets at each
+## opening.
+pub fn cap_member_ty(g: Env, base: Int, tag: Tag, member: Int) -> Ty
+  uses { State[Body], State[Infer] } {
+  sig_of(g.sigs, member) match {
+    None -> TyError
+    Some(sig) -> {
+      given = base_of(g.sigs, tag).args.take(sig.scheme.params.length())
+      (tys, rows) = fresh_args(sig.scheme.params.drop(given.length()))
+      substitute(sig.scheme.ty, given.append(tys), given.map(set_arg).append(rows)) match {
+        TyFn(f) -> func(f.params, f.ret, f.fails, receiver_uses(base, tag))
+        _       -> TyError
+      }
+    }
+  }
+}
+
+## What calling an operation of `tag` on the capability `base` adds to R: the capabilities it may be,
+## each counting as `tag` for whether the call may suspend. The name of an effect is the effect itself.
+fn receiver_uses(base: Int, tag: Tag) -> Row uses { State[Body], State[Infer] } {
+  shallow_resolve(type_of(base)) match {
+    TyCap(_, caps) -> row_of(
+      caps.elems.map(|e| {
+        e match {
+          RCap(CapElem(NamedCap(_, _), _, own)) -> RTag(own)
+          RCap(c)                               -> RCap(CapElem(tag:, ..c))
+          _                                     -> e
+        }
+      }),
+    )
+    _ -> Row([RTag(tag)])
+  }
+}
+
+## `self` in an operation body or in release, passed to a parameter of type `use E`, is the capability
+## of the handler: its type is recorded as such.
+pub fn self_as_capability(g: Env, arg: Int, actual: Ty) -> Ty uses { State[Body] } {
+  expr_of(g.x, arg).kind match {
+    EPath(ResLocal(l)) where local_of(g.x, l).kind == SelfLocal
+      && here().in_init.is_none()
+      && in_handler(g) -> {
+      h = here().def
+      tags = provides(g.sigs, h)
+      tags match {
+        [] -> actual
+        [first, ..] -> {
+          ty = cap(tags, Row([RCap(CapElem(SelfCap(h), "self", first))]))
+          record(arg, ty)
+          upd_typed(|t| Typed(self_caps: t.self_caps.insert(arg, True), ..t))
+          ty
+        }
+      }
+    }
+    _ -> actual
+  }
+}

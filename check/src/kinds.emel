@@ -1,0 +1,319 @@
+## Decides which type parameters are sets, from where they are written (spec 9.2). One written only
+## in `fails` or `uses` clauses, or as a set type argument, is a set; one written as a value type
+## too is an ordinary type.
+import IntMap
+import IntMap.{IntMap}
+import Facts.{Facts, handler_type_params, is_intrinsic_effect, item_of, kind_of, res_def, type_ref}
+import Hir.{
+  TypeKind,
+  EnumKind,
+  Res,
+  ResDef,
+  TPath,
+  TTuple,
+  TFn,
+  TCap,
+  TErrorSet,
+  TEffectSet,
+  EffectRef,
+  Fields,
+  NoFields,
+  NamedFields,
+  PositionalFields,
+  IType,
+  IEnum,
+  ICtor,
+  IError,
+  IEffect,
+  IOp,
+  IMember,
+  IHandler,
+}
+import Ty.{SetKind, Errors, Effects, ParamKind, TypeParamKind, SetParamKind}
+
+pub fn param_kind(set: Option[SetKind]) -> ParamKind {
+  if set.is_some() { SetParamKind } else { TypeParamKind }
+}
+
+## For each of `params`, whether it is written in `types` as an ordinary type, and the kind of set it
+## is written as, the first one found. The set type arguments of built-in effects in a fn's own
+## `uses` count too.
+pub fn mark_all(
+  x: Facts,
+  decls: IntMap[List[Option[SetKind]]],
+  params: List[Int],
+  types: List[Int],
+  uses: List[EffectRef],
+) -> List[(Bool, Option[SetKind])] {
+  if params.is_empty() {
+    []
+  } else {
+    look = Look(x, decls, params)
+    typed = types.fold(Marks([], []), |m, t| mark_type(look, t, m))
+    marks = uses.fold(typed, |m, item| {
+      set_args(look, item).fold(m, |acc, (kind, a)| mark_set_arg(look, kind, a, acc))
+    })
+    params.enumerate().map(|(i, _)| {
+      (marks.in_type.any(|j| j == i), marks.in_set.find(|(j, _)| j == i).map(|(_, k)| k))
+    })
+  }
+}
+
+## The set kind of each of `params`, None for ordinary types.
+pub fn classify(
+  x: Facts,
+  decls: IntMap[List[Option[SetKind]]],
+  params: List[Int],
+  types: List[Int],
+  uses: List[EffectRef],
+) -> List[Option[SetKind]] {
+  mark_all(x, decls, params, types, uses).map(|(in_type, set)| if in_type { None } else { set })
+}
+
+type Look(x: Facts, decls: IntMap[List[Option[SetKind]]], params: List[Int])
+
+## The parameters written as types, and as sets, by index; of the sets, the first found of each.
+type Marks(in_type: List[Int], in_set: List[(Int, SetKind)])
+
+fn position(look: Look, res: Res) -> Option[Int] {
+  res_def(res).and_then(|d| look.params.find_index(|p| p == d))
+}
+
+fn mark_set(look: Look, res: Res, kind: SetKind, m: Marks) -> Marks {
+  position(look, res) match {
+    Some(i) where !m.in_set.any(|(j, _)| j == i) -> Marks(m.in_type, [(i, kind), ..m.in_set])
+    _                                            -> m
+  }
+}
+
+fn kind_at(look: Look, res: Res, i: Int) -> Option[SetKind] {
+  res_def(res).and_then(|d| look.decls.get(d)).and_then(|s| s.get(i)).and_then(|k| k)
+}
+
+fn mark_type(look: Look, ty: Int, m: Marks) -> Marks {
+  type_ref(look.x, ty).kind match {
+    TPath(res, args) -> {
+      here = position(look, res) match {
+        Some(i) -> Marks([i, ..m.in_type], m.in_set)
+        None    -> m
+      }
+      args.enumerate().fold(here, |acc, (j, a)| {
+        # A type parameter written as a set type argument is a set.
+        (kind_at(look, res, j), type_ref(look.x, a).kind) match {
+          (Some(kind), TPath(r, [])) where position(look, r).is_some() -> {
+            mark_set(look, r, kind, acc)
+          }
+          _ -> mark_type(look, a, acc)
+        }
+      })
+    }
+    TTuple(elems)   -> elems.fold(m, |acc, e| mark_type(look, e, acc))
+    TFn(params, ret, fails, uses) -> {
+      in_params = params.fold(m, |acc, p| mark_type(look, p, acc))
+      in_ret = ret.map(|r| mark_type(look, r, in_params)).or(in_params)
+      in_fails = fails.map(|f| f.items).or([]).fold(
+        in_ret,
+        |acc, (res, _)| mark_set(look, res, Errors, acc),
+      )
+      uses.map(|u| u.items).or([]).fold(in_fails, |acc, item| mark_effect(look, item, acc))
+    }
+    TErrorSet(set)  -> set.items.fold(m, |acc, (res, _)| mark_set(look, res, Errors, acc))
+    TEffectSet(set) -> set.items.fold(m, |acc, item| mark_effect(look, item, acc))
+    TCap(effects)   -> effects.fold(m, |acc, item| mark_effect(look, item, acc))
+    _               -> m
+  }
+}
+
+## An element of an effect set: a type parameter itself is a set; the type arguments of an effect are
+## ordinary types, except at the set type parameters of a built-in effect.
+fn mark_effect(look: Look, item: EffectRef, m: Marks) -> Marks {
+  here = mark_set(look, item.res, Effects, m)
+  item.args.enumerate().fold(here, |acc, (j, a)| {
+    kind_at(look, item.res, j) match {
+      Some(kind) -> mark_set_arg(look, kind, a, acc)
+      None       -> mark_type(look, a, acc)
+    }
+  })
+}
+
+fn set_args(look: Look, item: EffectRef) -> List[(SetKind, Int)] {
+  item.args.enumerate().filter_map(|(j, a)| kind_at(look, item.res, j).map(|k| (k, a)))
+}
+
+## Type parameters written in a set type argument of a built-in effect are sets of that kind.
+fn mark_set_arg(look: Look, kind: SetKind, arg: Int, m: Marks) -> Marks {
+  type_ref(look.x, arg).kind match {
+    TPath(res, [])  -> mark_set(look, res, kind, m)
+    TErrorSet(set)  -> set.items.fold(m, |acc, (res, _)| mark_set(look, res, kind, acc))
+    TEffectSet(set) -> set.items.fold(m, |acc, item| mark_set(look, item.res, kind, acc))
+    _               -> m
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Declarations
+
+## Type parameter definitions of a type, enum, effect or handler.
+pub fn type_param_defs(x: Facts, def: Int) -> List[Int] {
+  params = item_of(x, def) match {
+    Some(IType(t))    -> t.type_params
+    Some(IEnum(e))    -> e.type_params
+    Some(IEffect(e))  -> e.type_params
+    Some(IHandler(_)) -> handler_type_params(x, def)
+    _                 -> []
+  }
+  params.map(|tp| tp.def)
+}
+
+## The fields of the constructors of a type, enum, error or handler, each with its constructor and
+## its name (the index for an unnamed one).
+pub fn decl_fields(x: Facts, def: Int) -> List[(Int, String, Int)] {
+  fields = |ctor: Int, f: Fields| f match {
+    NoFields             -> []
+    PositionalFields(ts) -> ts.enumerate().map(|(i, t)| (ctor, "#{i}", t))
+    NamedFields(fs)      -> fs.map(|fd| (ctor, fd.name, fd.ty))
+  }
+  of_ctor = |ctor: Int| item_of(x, ctor) match {
+    Some(ICtor(c)) -> fields(ctor, c.fields)
+    _              -> []
+  }
+  item_of(x, def) match {
+    Some(IType(t))    -> t.ctor.map(of_ctor).or([])
+    Some(IEnum(e))    -> e.variants.flat_map(of_ctor)
+    Some(IError(e))   -> fields(def, e.fields)
+    Some(IHandler(h)) -> h.ctor.map(of_ctor).or([])
+    _                 -> []
+  }
+}
+
+## The set kinds of the type parameters of types and enums, built-in effects and built-in handlers.
+pub fn decl_sets(x: Facts) -> IntMap[List[Option[SetKind]]] {
+  # A built-in effect decides them from the signatures of its operations and handler members. Other
+  # effects take ordinary types only (E4009).
+  effects = x.program.items.fold(IntMap.empty(), |sets, def, item| {
+    item match {
+      IEffect(e) where e.is_intrinsic -> {
+        params = type_param_defs(x, def)
+        marks = mark_all(x, sets, params, effect_param_types(x, def), [])
+        kinds = marks.zip(params).map(|((in_type, set), p)| {
+          if in_type {
+            None
+          } else if set.is_none() && fails_with(x, e.ops, p) {
+            # The `E` of `Generator` is an error set that only the `fails` of its operation mentions.
+            Some(Errors)
+          } else {
+            set
+          }
+        })
+        sets.insert(def, kinds)
+      }
+      _ -> sets
+    }
+  })
+  decls = x.program.items.fold([], |acc, def, _| {
+    if [TypeKind, EnumKind].any(|k| k == kind_of(x, def)) {
+      params = type_param_defs(x, def)
+      if params.is_empty() {
+        acc
+      } else {
+        [(def, params, decl_fields(x, def).map(|(_, _, t)| t)), ..acc]
+      }
+    } else {
+      acc
+    }
+  }).reverse()
+  settled = settle(x, decls, effects)
+  # Built-in handlers decide them from the effects they implement and the parameters of their init.
+  x.program.items.fold(settled, |sets, def, item| {
+    item match {
+      IHandler(h) where h.is_intrinsic && !h.type_params.is_empty() -> {
+        types = h.fields.map(|f| f.ty).append(h.init_params.filter_map(|p| p.ty))
+        kinds = classify(x, sets, h.type_params.map(|tp| tp.def), types, h.effects)
+        if kinds.any(|k| k.is_some()) { sets.insert(def, kinds) } else { sets }
+      }
+      _ -> sets
+    }
+  })
+}
+
+## A parameter passed as a set type argument of a named type is a set too, so this repeats until
+## nothing changes.
+fn settle(
+  x: Facts,
+  decls: List[(Int, List[Int], List[Int])],
+  sets: IntMap[List[Option[SetKind]]],
+) -> IntMap[List[Option[SetKind]]] {
+  (next, changed) = decls.fold((sets, False), |(s, changed), (def, params, types)| {
+    kinds = classify(x, s, params, types, [])
+    old = s.get(def)
+    if old == Some(kinds) || (old.is_none() && kinds.all(|k| k.is_none())) {
+      (s, changed)
+    } else {
+      (s.insert(def, kinds), True)
+    }
+  })
+  if changed { settle(x, decls, next) } else { next }
+}
+
+fn fails_with(x: Facts, ops: List[Int], param: Int) -> Bool {
+  ops.any(|op| {
+    item_of(x, op) match {
+      Some(IOp(o)) -> o.sig.fails.map(|f| f.items).or([]).any(|(res, _)| res == ResDef(param))
+      _            -> False
+    }
+  })
+}
+
+## The type expressions of an effect where its type parameters are written: the signatures of its
+## operations, the parameters of its handler members, and the type arguments of the effects after the
+## `:` of its members.
+pub fn effect_param_types(x: Facts, eff: Int) -> List[Int] {
+  item_of(x, eff) match {
+    Some(IEffect(e)) -> e.ops.append(e.members).flat_map(|def| {
+      item_of(x, def) match {
+        Some(IOp(o)) -> {
+          o.sig.params.filter_map(|p| p.ty).append(o.sig.ret.map(|r| [r]).or([]))
+        }
+        Some(IMember(m)) -> {
+          m.sig.params.filter_map(|p| p.ty).append(m.effects.flat_map(|f| f.args))
+        }
+        _ -> []
+      }
+    })
+    _ -> []
+  }
+}
+
+## The kinds of the type parameters of an effect, decided from the whole effect so that all its
+## operations and members read them the same way.
+pub fn effect_param_kinds(
+  x: Facts,
+  decls: IntMap[List[Option[SetKind]]],
+  eff: Int,
+) -> List[ParamKind] {
+  params = type_param_defs(x, eff)
+  if params.is_empty() {
+    []
+  } else if is_intrinsic_effect(x, eff) {
+    sets = decls.get(eff).or([])
+    params.enumerate().map(|(i, _)| param_kind(sets.get(i).and_then(|k| k)))
+  } else {
+    classify(x, decls, params, effect_param_types(x, eff), []).map(param_kind)
+  }
+}
+
+## Whether the type expression contains a function type with `fails` (`uses` with `effects`) omitted.
+## If the return type does, its E (R) is inferred from the body.
+pub fn has_omitted(x: Facts, ty: Int, effects: Bool) -> Bool {
+  again = |t: Int| has_omitted(x, t, effects)
+  type_ref(x, ty).kind match {
+    TPath(_, args) -> args.any(again)
+    TTuple(elems)  -> elems.any(again)
+    TCap(es)       -> es.any(|e| e.args.any(again))
+    TFn(params, ret, fails, uses) -> {
+      omitted = if effects { uses.is_none() } else { fails.is_none() }
+      omitted || params.any(again) || ret.map(again).or(False)
+    }
+    _              -> False
+  }
+}

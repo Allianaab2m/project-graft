@@ -1,0 +1,500 @@
+## Writes out where control goes when a value comes back with a defect or a failure, and the cleanups on every way
+## out of what they protect. Follows `heap/defects.rs` of emela-lir.
+##
+## The runtime holds the pending defect. A call that may leave one has a sequence (`Lands.defect`) that is run
+## instead of the rest and ends with `Unwind`. The functions of the runtime used for it:
+##
+## - `$point()`: before an operation that waits, where a pending interruption takes effect;
+## - `$raise(message)`: makes the message the pending defect;
+## - `$defectTake()`: takes the pending defect out, so that a cleanup runs without one;
+## - `$defectResume(d)`: puts `d` back; one raised since becomes a note of it;
+## - `$hold()`, `$unhold()`: around a release that may suspend, which is not interrupted;
+## - `$released(d, name)`: the end of such a release, which ran with `d` taken out;
+## - `$releaseFailed(d, name)`: the pending defect is that of the release of the handler `name`, which ran with `d`
+##   taken out. Leaves the one that the `with` ends with;
+## - `$releaseRaised(name)`: the same for a release that ran after a value or an error.
+import Std.Map
+import Std.Map.{Map}
+import Std.State
+import Std.State.{State}
+import Core.Ir.{
+  BDiv,
+  BEq,
+  BRem,
+  BinOp,
+  Interruptible,
+  NoWait,
+  OpInt,
+  OpInt64,
+  OpTy,
+  OpUInt,
+  OpUInt64,
+  OpUInt8,
+  VInt,
+  VString,
+  VWide,
+}
+import Core.Mono.{MAny, MBOOL, MEvidence, MSTRING}
+import Low.{
+  ALit,
+  AVar,
+  Again,
+  Block,
+  Break,
+  Case,
+  Code,
+  Constant,
+  Direct,
+  Edge,
+  Explicit,
+  Fail,
+  Function,
+  Handled,
+  Host,
+  If,
+  Lands,
+  Let,
+  Module,
+  Never,
+  Operand,
+  Protect,
+  Repeat,
+  Return,
+  STRAIGHT,
+  Seq,
+  Stmt,
+  Switch,
+  Term,
+  ToBlock,
+  ToCaller,
+  Unreachable,
+  Unwind,
+  VCall,
+  VPrim,
+  VRuntime,
+  Value,
+  Var,
+  Yield,
+  inner,
+  map_operands,
+  type_of,
+}
+
+## The functions of the runtime that may leave a defect. A shift does for a negative amount.
+const RAISING = [
+  "$causeRaise",
+  "$point",
+  "$panic",
+  "$todo",
+  "$assertFail",
+  "$assertCmp",
+  "$arraySet",
+  "$ffloor",
+  "$fceil",
+  "$fround",
+  "$ftrunc",
+]
+
+const SHIFTS = [
+  "$ishl",
+  "$ishr",
+  "$iushr",
+  "$lshl",
+  "$lshr",
+  "$lushr",
+  "$u8shl",
+  "$u8shr",
+  "$ushl",
+  "$ushr",
+  "$ulshl",
+  "$ulshr",
+]
+
+pub fn explicit(m: Module) -> Module {
+  flags = defects(m)
+  functions = m.functions.map(|f| {
+    c = Cx(flags, [], Map.empty(), Map.empty(), False)
+    (body, _) = State.run(
+      1,
+      || f.body match {
+        Code(s)     -> Code(sequence(c, s, False))
+        Constant(s) -> Constant(sequence(c, s, False))
+        Host(..)    -> f.body
+      },
+    )
+    Function(body:, defects: flags.contains(f.name), ..f)
+  })
+  Module(functions:, stage: Explicit, ..m)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Which functions may leave a defect
+
+type Found(raises: Bool, calls: List[String])
+
+fn defects(m: Module) -> Map[String, Bool] {
+  none: Map[String, Bool] = Map.empty()
+  no_callers: Map[String, List[String]] = Map.empty()
+  (own, callers) = m.functions.fold(([], no_callers), |(own, callers), f| {
+    found = f.body match {
+      Host(..)    -> Found(True, [])
+      # The value may refer to itself, and a defect of the first use is remembered.
+      Constant(_) -> Found(True, [])
+      Code(s) -> {
+        ((), found) = State.run(Found(f.suspends, []), || scan(s))
+        found
+      }
+    }
+    (
+      if found.raises { [f.name, ..own] } else { own },
+      found.calls.fold(callers, |m, g| m.insert(g, [f.name, ..m.get(g).or([])])),
+    )
+  })
+  spread(own, callers, none)
+}
+
+fn spread(
+  ready: List[String],
+  callers: Map[String, List[String]],
+  done: Map[String, Bool],
+) -> Map[String, Bool] {
+  ready match {
+    [] -> done
+    [f, ..rest] -> if done.contains(f) {
+      spread(rest, callers, done)
+    } else {
+      more = callers.get(f).or([]).fold(rest, |l, g| [g, ..l])
+      spread(more, callers, done.insert(f, True))
+    }
+  }
+}
+
+fn scan(s: Seq) -> () uses { State[Found] } {
+  state <- State[Found]
+  s.stmts.each(|x| {
+    x match {
+      Let(value:, ..) -> value match {
+        VCall(Direct(g), _, _) -> {
+          f = state.get()
+          state.set(Found(calls: [g, ..f.calls], ..f))
+        }
+        _ -> if raises(Map.empty(), value) || divisor(value).is_some() {
+          state.set(Found(raises: True, ..state.get()))
+        }
+      }
+      _ -> ()
+    }
+    inner(x).each(scan)
+  })
+}
+
+## Whether the value may come back with a pending defect. `flags` has the functions that may.
+pub fn raises(flags: Map[String, Bool], v: Value) -> Bool {
+  v match {
+    VCall(Direct(f), _, _) -> flags.contains(f)
+    VCall(..)              -> True
+    VRuntime(name, args, _) -> {
+      (
+        RAISING.any(|r| r == name)
+          || SHIFTS.any(|r| r == name) && args.get(1).map(is_negative).or(True)
+      )
+    }
+    _                      -> False
+  }
+}
+
+## Whether the amount of a shift may be negative.
+fn is_negative(o: Operand) -> Bool {
+  o match {
+    ALit(VInt(d), _)  -> d.starts_with("-")
+    ALit(VWide(d), _) -> d.starts_with("-")
+    _                 -> True
+  }
+}
+
+## The divisor of a division of integers that may be 0.
+fn divisor(v: Value) -> Option[(OpTy, Operand)] {
+  v match {
+    VPrim(op, ty, _, r) where (op == BDiv || op == BRem) && is_integer(ty) -> {
+      zero = r match {
+        ALit(VInt(d), _)  -> d == "0"
+        ALit(VWide(d), _) -> d == "0"
+        _                 -> True
+      }
+      if zero { Some((ty, r)) } else { None }
+    }
+    _ -> None
+  }
+}
+
+fn is_integer(ty: OpTy) -> Bool {
+  [OpInt, OpInt64, OpUInt8, OpUInt, OpUInt64].any(|t| t == ty)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Ways out
+
+## What is around the code being written, innermost first.
+enum Around {
+  Target(label: String)
+  ## What `cleanup` protects, with the names that the variables around it had.
+  Guard(cleanup: Seq, name: String, names: Map[String, Var])
+  ## The release of the handler `name`, run with the defect `taken` if one was pending.
+  Releasing(name: String, taken: Option[Var], holds: Bool)
+}
+
+type Cx(
+  flags: Map[String, Bool],
+  around: List[Around],
+  ## The variables and labels that were given new names, in a copy of a cleanup.
+  names: Map[String, Var],
+  labels: Map[String, String],
+  copies: Bool,
+)
+
+fn count() -> Int uses { State[Int] } {
+  state <- State[Int]
+  n = state.get()
+  state.set(n + 1)
+  n
+}
+
+fn operand(c: Cx, o: Operand) -> Operand {
+  o match {
+    AVar(v) -> AVar(c.names.get(v.name).or(v))
+    _       -> o
+  }
+}
+
+fn define(c: Cx, v: Var) -> (Cx, Var) uses { State[Int] } {
+  if c.copies {
+    new = Var("#{v.name}'#{count()}", v.ty)
+    (Cx(names: c.names.insert(v.name, new), ..c), new)
+  } else {
+    (c, v)
+  }
+}
+
+fn define_some(c: Cx, dst: Option[Var]) -> (Cx, Option[Var]) uses { State[Int] } {
+  dst match {
+    Some(v) -> {
+      (c2, new) = define(c, v)
+      (c2, Some(new))
+    }
+    None -> (c, None)
+  }
+}
+
+fn target(c: Cx, label: String) -> (Cx, String) uses { State[Int] } {
+  new = if c.copies { "#{label}'#{count()}" } else { label }
+  (Cx(labels: c.labels.insert(label, new), around: [Target(new), ..c.around], ..c), new)
+}
+
+fn runtime(name: String, args: List[Operand]) -> Stmt {
+  Let(None, VRuntime(name, args, NoWait), STRAIGHT)
+}
+
+fn text(s: String) -> Operand {
+  ALit(VString(s), MSTRING)
+}
+
+enum Way {
+  ## To a block or a loop.
+  To(label: String)
+  ## Out of the function with a value or an error.
+  Out
+  ## Out of the function with a defect.
+  Unwinding
+} derive Eq
+
+## The statements on the way out, innermost first.
+fn leaving(c: Cx, way: Way) -> List[Stmt] uses { State[Int] } {
+  c.around match {
+    [] -> []
+    [first, ..rest] -> {
+      outer = Cx(around: rest, ..c)
+      first match {
+        Target(label) -> if way == To(label) { [] } else { leaving(outer, way) }
+        Guard(cleanup, name, names) -> {
+          run = released(Cx(names:, ..outer), cleanup, name, way == Unwinding)
+          run.append(leaving(outer, way))
+        }
+        Releasing(name, taken, holds) -> {
+          ended = taken match {
+            Some(d) -> runtime("$releaseFailed", [AVar(d), text(name)])
+            None    -> runtime("$releaseRaised", [text(name)])
+          }
+          after = if holds { [runtime("$unhold", [])] } else { [] }
+          [ended, ..after.append(leaving(outer, way))]
+        }
+      }
+    }
+  }
+}
+
+## A copy of a cleanup, and what the runtime is told around it.
+fn released(c: Cx, cleanup: Seq, name: String, unwinds: Bool) -> List[Stmt] uses { State[Int] } {
+  holds = may_wait(cleanup)
+  hold = if holds { [runtime("$hold", [])] } else { [] }
+  copy = |taken: Option[Var]| {
+    label = "cleanup%#{count()}"
+    # Whatever is around, its names are new, as the cleanup may be copied more than once.
+    inside = Cx(around: [Releasing(name, taken, holds), ..c.around], copies: True, ..c)
+    Block(None, label, sequence(inside, cleanup, False))
+  }
+  if unwinds {
+    d = Var("defect%#{count()}", MAny)
+    take = Let(Some(d), VRuntime("$defectTake", [], NoWait), STRAIGHT)
+    told = if holds { [runtime("$released", [AVar(d), text(name)])] } else { [] }
+    end = told.append([runtime("$defectResume", [AVar(d)])])
+    [take, ..hold.append([copy(Some(d))]).append(end)]
+  } else {
+    hold.append([copy(None)]).append(if holds { [runtime("$unhold", [])] } else { [] })
+  }
+}
+
+fn may_wait(s: Seq) -> Bool {
+  s.stmts.any(|x| {
+    waits = x match {
+      Let(value: VCall(wait:, ..), ..)    -> wait != NoWait
+      Let(value: VRuntime(wait:, ..), ..) -> wait != NoWait
+      _                                   -> False
+    }
+    waits || inner(x).any(may_wait)
+  })
+}
+
+fn unwinding(c: Cx) -> Seq uses { State[Int] } {
+  Seq(leaving(c, Unwinding), Unwind)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Statements
+
+## `guarded` when a normal end of `s` leaves what the innermost `Guard` protects.
+fn sequence(c: Cx, s: Seq, guarded: Bool) -> Seq uses { State[Int] } {
+  none: List[Stmt] = []
+  (inside, stmts) = s.stmts.fold((c, none), |(c, done), x| {
+    (next, new) = statement(c, x)
+    (next, new.fold(done, |l, y| [y, ..l]))
+  })
+  (out, end) = ending(inside, s.end, guarded)
+  Seq(stmts.reverse().append(out), end)
+}
+
+fn ending(c: Cx, t: Term, guarded: Bool) -> (List[Stmt], Term) uses { State[Int] } {
+  give = |v: Option[Operand]| v.map(|o| operand(c, o))
+  t match {
+    Yield(v) -> {
+      out = c.around match {
+        [Guard(cleanup, name, names), ..rest] where guarded -> {
+          released(Cx(around: rest, names:, ..c), cleanup, name, False)
+        }
+        _ -> []
+      }
+      (out, Yield(give(v)))
+    }
+    Return(v)   -> (leaving(c, Out), Return(give(v)))
+    Fail(e)     -> (leaving(c, Out), Fail(operand(c, e)))
+    Break(label, v) -> {
+      to = c.labels.get(label).or(label)
+      (leaving(c, To(to)), Break(to, give(v)))
+    }
+    Again(label, args) -> {
+      to = c.labels.get(label).or(label)
+      (leaving(c, To(to)), Again(to, args.map(|o| operand(c, o))))
+    }
+    Unwind      -> (leaving(c, Unwinding), Unwind)
+    Unreachable -> ([], Unreachable)
+  }
+}
+
+fn landing(c: Cx, e: Edge) -> Edge uses { State[Int] } {
+  err = || Var("e%#{count()}", MAny)
+  e match {
+    ToBlock(label) -> {
+      v = err()
+      to = c.labels.get(label).or(label)
+      Handled(v, Seq(leaving(c, To(to)), Break(to, Some(AVar(v)))))
+    }
+    ToCaller -> {
+      v = err()
+      Handled(v, Seq(leaving(c, Out), Fail(AVar(v))))
+    }
+    _ -> e
+  }
+}
+
+## What a statement becomes, and the context for those after it.
+fn statement(c: Cx, s: Stmt) -> (Cx, List[Stmt]) uses { State[Int] } {
+  s match {
+    Let(dst, value, lands) -> {
+      v = map_operands(value, |o| operand(c, o))
+      before = divisor(v) match {
+        Some((ty, d)) -> {
+          zero = Var("zero%#{count()}", MBOOL)
+          lit = ty match {
+            OpInt64  -> VWide("0")
+            OpUInt64 -> VWide("0")
+            _        -> VInt("0")
+          }
+          raise = runtime("$raise", [text("division by zero")])
+          failed = Seq([raise, ..leaving(c, Unwinding)], Unwind)
+          [
+            Let(Some(zero), VPrim(BEq, ty, d, ALit(lit, type_of(d))), STRAIGHT),
+            If(None, AVar(zero), failed, Seq([], Yield(None))),
+          ]
+        }
+        None -> []
+      }
+      to = Lands(
+        landing(c, lands.failure),
+        if raises(c.flags, v) { Some(unwinding(c)) } else { None },
+        None,
+      )
+      point = v match {
+        VCall(_, _, wait) where wait == Interruptible -> {
+          [Let(None, VRuntime("$point", [], NoWait), Lands(Never, Some(unwinding(c)), None))]
+        }
+        _ -> []
+      }
+      (next, new) = define_some(c, dst)
+      (next, before.append(point).append([Let(new, v, to)]))
+    }
+    If(dst, cond, t, f) -> {
+      (yes, no) = (sequence(c, t, False), sequence(c, f, False))
+      (next, new) = define_some(c, dst)
+      (next, [If(new, operand(c, cond), yes, no)])
+    }
+    Switch(dst, on, cases, other) -> {
+      all = cases.map(|k| Case(k.ctor, sequence(c, k.body, False)))
+      rest = other.map(|o| sequence(c, o, False))
+      (next, new) = define_some(c, dst)
+      (next, [Switch(new, operand(c, on), all, rest)])
+    }
+    Repeat(dst, label, vars, inits, body) -> {
+      none: List[Var] = []
+      (named, own) = vars.fold((c, none), |(c, done), v| {
+        (next, new) = define(c, v)
+        (next, [new, ..done])
+      })
+      (inside, to) = target(named, label)
+      run = sequence(inside, body, False)
+      (next, new) = define_some(c, dst)
+      (next, [Repeat(new, to, own.reverse(), inits.map(|o| operand(c, o)), run)])
+    }
+    Block(dst, label, body) -> {
+      (inside, to) = target(c, label)
+      run = sequence(inside, body, False)
+      (next, new) = define_some(c, dst)
+      (next, [Block(new, to, run)])
+    }
+    Protect(dst, body, cleanup, name) -> {
+      guard = Guard(cleanup, name, c.names)
+      run = sequence(Cx(around: [guard, ..c.around], ..c), body, True)
+      (next, new) = define_some(c, dst)
+      (next, [Block(new, "protect%#{count()}", run)])
+    }
+    _ -> (c, [s])
+  }
+}

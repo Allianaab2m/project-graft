@@ -1,0 +1,484 @@
+## What type checking knows about the whole program before it looks at any body: the program, the
+## table of named types, and what is found in them often. Also the diagnostics of type checking.
+import IntMap
+import IntMap.{IntMap}
+import Std.Map
+import Std.Map.{Map}
+import Std.State.{State}
+import Display
+import Hir.{
+  EMissing,
+  Expr,
+  PMissing,
+  Pat,
+  Program,
+  DefData,
+  DefKind,
+  FnKind,
+  EffectKind,
+  HandlerKind,
+  BuiltinPrelude,
+  DefModule,
+  SourceModule,
+  Res,
+  ResDef,
+  Span,
+  TypeRef,
+  TMissing,
+  LocalData,
+  BindingLocal,
+  TypeParam,
+  Item,
+  IEffect,
+  IFn,
+  IOp,
+  IHandler,
+  ILayer,
+  IMember,
+  ITrait,
+  FnItem,
+  HOST_EFFECTS,
+}
+import Table
+import Table.{Table}
+import Ty.{Ty, Row, Tag, SetKind, TyCon, TyCons, TyParam, ConType}
+
+## A diagnostic of type checking. `code` is empty for what is not supported yet; `help` and `note`
+## are empty without one.
+pub type TyDiag(
+  span: Option[Span],
+  code: String,
+  message: String,
+  help: String,
+  label: Option[(Span, String)],
+  note: String,
+  is_warning: Bool,
+)
+
+pub fn problem(span: Option[Span], code: String, message: String) -> TyDiag {
+  TyDiag(span, code, message, "", None, "", False)
+}
+
+pub fn warning(span: Option[Span], code: String, message: String) -> TyDiag {
+  TyDiag(is_warning: True, ..problem(span, code, message))
+}
+
+pub fn unsupported(span: Option[Span], what: String) -> TyDiag {
+  problem(span, "", "not supported yet: #{what}")
+}
+
+pub fn with_help(d: TyDiag, help: String) -> TyDiag {
+  TyDiag(help:, ..d)
+}
+
+pub fn with_note(d: TyDiag, note: String) -> TyDiag {
+  TyDiag(note:, ..d)
+}
+
+pub fn with_label(d: TyDiag, at: Span, text: String) -> TyDiag {
+  TyDiag(label: Some((at, text)), ..d)
+}
+
+## What checking finds: the diagnostics, newest first, and the derived impls that something
+## required, as (trait, type) (W3301).
+pub type Findings(diags: List[TyDiag], used: Map[(Int, Int), Bool])
+
+pub const NO_FINDINGS = Findings([], Map.empty())
+
+pub fn report(d: TyDiag) -> () uses { State[Findings] } {
+  found <- State[Findings]
+  old = found.get()
+  found.set(Findings(diags: [d, ..old.diags], ..old))
+}
+
+pub fn report_all(ds: List[TyDiag]) -> () uses { State[Findings] } {
+  ds.each(report)
+}
+
+pub fn use_derived(trait_def: Int, ty_def: Int) -> () uses { State[Findings] } {
+  found <- State[Findings]
+  old = found.get()
+  if !old.used.contains((trait_def, ty_def)) {
+    found.set(Findings(used: old.used.insert((trait_def, ty_def), True), ..old))
+  }
+}
+
+## The hidden capability set type parameters of a type, enum or error declaration
+## (`[type.rules]`), after its written type parameters: first the set of a capability-bound type
+## (`uses E`), then one for each place where a capability type, or a type with hidden sets of its
+## own, is written in the fields.
+pub type DeclCaps(
+  ## The number of written type parameters.
+  visible: Int,
+  ## The effect of a capability-bound type.
+  bound: Option[Int],
+  ## The effects of each hidden set.
+  effects: List[List[Tag]],
+)
+
+## Built from type, enum, error and handler definitions.
+pub type TyTable(
+  cons: TyCons,
+  ## Definition → named type, and back.
+  by_def: IntMap[Int],
+  defs: Table[Int],
+  ## The Prelude's Bool enum. Not registered; it is the primitive Bool.
+  bool_def: Option[Int],
+  ## The set kinds of the type parameters of types, enums, built-in effects and handlers.
+  sets: IntMap[List[Option[SetKind]]],
+  caps: IntMap[DeclCaps],
+  ## The order in which the hidden sets were found: a declaration whose fields refer to another
+  ## comes after it, unless they refer to each other.
+  caps_order: IntMap[Int],
+)
+
+pub type Facts(
+  program: Program,
+  prelude: Map[String, Int],
+  ## `Option.Missing` (Experimental `option-error-operators`).
+  missing: Option[Int],
+  ## External → its module (`[effect.external]`).
+  external_of: IntMap[Int],
+  ## The core modules with a name of one part, by it (`List`, `Option`).
+  core_modules: Map[String, Int],
+  table: TyTable,
+)
+
+const NO_TABLE = TyTable(
+  TyCons(Table.empty(), IntMap.empty(), None),
+  IntMap.empty(),
+  Table.empty(),
+  None,
+  IntMap.empty(),
+  IntMap.empty(),
+  IntMap.empty(),
+)
+
+## The facts without the table of named types, which `Tylower.with_table` adds.
+pub fn facts_of(program: Program) -> Facts {
+  prelude = program.prelude.reverse().fold(
+    Map.empty(),
+    |m, d| m.insert(program.defs.get(d).map(|x| x.name).or(""), d),
+  )
+  external_of = program.externals.fold(IntMap.empty(), |m, module, def| m.insert(def, module))
+  no_modules: Map[String, Int] = Map.empty()
+  core_modules = program.modules.fold(no_modules, |found, m, items| {
+    items.name match {
+      [name] where items.is_core -> found.insert(name, m)
+      _                          -> found
+    }
+  })
+  start = Facts(program, prelude, None, external_of, core_modules, NO_TABLE)
+  Facts(missing: core_def(start, ["Option"], "Missing"), ..start)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Definitions
+
+const NO_DEF = DefData("", FnKind, BuiltinPrelude, None, None, False, False)
+
+pub fn def_of(x: Facts, id: Int) -> DefData {
+  x.program.defs.get(id).or(NO_DEF)
+}
+
+pub fn name_of(x: Facts, id: Int) -> String {
+  def_of(x, id).name
+}
+
+pub fn kind_of(x: Facts, id: Int) -> DefKind {
+  def_of(x, id).kind
+}
+
+pub fn item_of(x: Facts, id: Int) -> Option[Item] {
+  x.program.items.get(id)
+}
+
+pub fn type_ref(x: Facts, id: Int) -> TypeRef {
+  x.program.types.get(id).or(TypeRef(TMissing, None))
+}
+
+const NO_EXPR = Expr(EMissing, Span(0, 0, 0))
+
+pub fn expr_of(x: Facts, id: Int) -> Expr {
+  x.program.exprs.get(id).or(NO_EXPR)
+}
+
+const NO_PAT = Pat(PMissing, Span(0, 0, 0))
+
+pub fn pat_of(x: Facts, id: Int) -> Pat {
+  x.program.pats.get(id).or(NO_PAT)
+}
+
+const NO_LOCAL = LocalData("", BindingLocal, Span(0, 0, 0))
+
+pub fn local_of(x: Facts, id: Int) -> LocalData {
+  x.program.locals.get(id).or(NO_LOCAL)
+}
+
+## A definition of the Prelude by name (`Bool`, `Some`, `Immediate`).
+pub fn prelude_def(x: Facts, name: String) -> Option[Int] {
+  x.prelude.get(name)
+}
+
+pub fn is_prelude(x: Facts, def: Int, name: String) -> Bool {
+  x.prelude.get(name) == Some(def)
+}
+
+## The definition `name` of the bundled module `module` (`["Option"]`, `["Std", "Dynamic"]`).
+pub fn core_def(x: Facts, module: List[String], name: String) -> Option[Int] {
+  x.program.modules.values().find(|m| m.is_core && m.name == module).and_then(
+    |m| m.items.find(|d| name_of(x, d) == name),
+  )
+}
+
+pub fn is_core_module(x: Facts, module: Int) -> Bool {
+  x.program.modules.get(module).map(|m| m.is_core).or(False)
+}
+
+## `Tasks.Tasks`: the last segment of the module and the definition's name.
+pub fn qualified_name(x: Facts, def: Int) -> String {
+  data = def_of(x, def)
+  owner = data.module match {
+    SourceModule(m) -> x.program.modules.get(m).and_then(|items| items.name.last())
+    _               -> None
+  }
+  owner.map(|m| "#{m}.#{data.name}").or(data.name)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Effects
+
+pub fn external_module(x: Facts, def: Int) -> Option[Int] {
+  x.external_of.get(def)
+}
+
+pub fn is_external_effect(x: Facts, def: Int) -> Bool {
+  x.external_of.contains(def)
+}
+
+## Whether `def` is an effect of the Prelude that only the entry of a launch provides
+## (`[effect.host]`).
+pub fn is_host_effect(x: Facts, def: Int) -> Bool {
+  data = def_of(x, def)
+  data.kind == EffectKind && data.module == BuiltinPrelude && HOST_EFFECTS.any(|n| n == data.name)
+}
+
+## `ProcessHost` and `PageHost` (`[effect.host-kind]`).
+pub fn is_host_kind(x: Facts, def: Int) -> Bool {
+  is_host_effect(x, def) && !["Async", "Io"].any(|n| n == name_of(x, def))
+}
+
+## Whether no handler of the program provides the effect `def`: a host effect, or the External of a
+## module.
+pub fn is_provided_by_host(x: Facts, def: Int) -> Bool {
+  is_external_effect(x, def) || is_host_effect(x, def)
+}
+
+## Whether an effect is a built-in effect of the bundled sources (`@intrinsic effect Tasks`).
+pub fn is_intrinsic_effect(x: Facts, eff: Int) -> Bool {
+  item_of(x, eff) match {
+    Some(IEffect(e)) -> e.is_intrinsic
+    _                -> False
+  }
+}
+
+pub fn effect_params(x: Facts, eff: Int) -> List[TypeParam] {
+  item_of(x, eff) match {
+    Some(IEffect(e)) -> e.type_params
+    _                -> []
+  }
+}
+
+## Whether `eff` is declared as a label (`effect AuditLog of Console`).
+pub fn is_label(x: Facts, eff: Int) -> Bool {
+  item_of(x, eff) match {
+    Some(IEffect(e)) -> e.label.is_some()
+    _                -> False
+  }
+}
+
+## The effect a label stands for, if it resolved.
+pub fn label_target(x: Facts, eff: Int) -> Option[Int] {
+  item_of(x, eff) match {
+    Some(IEffect(e)) -> e.label.and_then(|l| res_def(l.base))
+    _                -> None
+  }
+}
+
+pub fn res_def(res: Res) -> Option[Int] {
+  res match {
+    ResDef(d) -> Some(d)
+    _         -> None
+  }
+}
+
+## The operations of an effect. A label has those of its base.
+pub fn effect_ops(x: Facts, eff: Int) -> List[Int] {
+  item_of(x, label_target(x, eff).or(eff)) match {
+    Some(IEffect(e)) -> e.ops
+    _                -> []
+  }
+}
+
+## The functions of a trait, in declaration order.
+pub fn trait_fns(x: Facts, trait_def: Int) -> List[Int] {
+  item_of(x, trait_def) match {
+    Some(ITrait(t)) -> t.fns
+    _               -> []
+  }
+}
+
+## The handler members of an effect. A label has those of its base.
+pub fn effect_members(x: Facts, eff: Int) -> List[Int] {
+  item_of(x, label_target(x, eff).or(eff)) match {
+    Some(IEffect(e)) -> e.members
+    _                -> []
+  }
+}
+
+pub fn effect_member(x: Facts, eff: Int, name: String) -> Option[Int] {
+  effect_members(x, eff).find(|m| name_of(x, m) == name)
+}
+
+## Whether an effect is Immediate (spec 9.5): it has no suspend fn, no suspend handler member, and
+## is not Async. An effect whose declaration is unknown counts as Immediate, so that no further
+## error follows from it.
+pub fn is_immediate_effect(x: Facts, eff: Int) -> Bool {
+  suspends = |def: Int| item_of(x, def) match {
+    Some(IOp(o))     -> o.sig.is_suspend
+    Some(IMember(m)) -> m.sig.is_suspend
+    _                -> False
+  }
+  !is_prelude(x, eff, "Async")
+    && !effect_ops(x, eff).any(suspends)
+    && !effect_members(x, eff).any(suspends)
+}
+
+# ---------------------------------------------------------------------------------------------
+# Handlers and functions
+
+pub fn is_inner_handler(x: Facts, handler_def: Int) -> Bool {
+  data = def_of(x, handler_def)
+  data.kind == HandlerKind && data.parent.map(|p| kind_of(x, p) == HandlerKind).or(False)
+}
+
+## The top-level handler that an inner handler is inside, or the handler itself.
+pub fn outermost_handler(x: Facts, handler_def: Int) -> Int {
+  def_of(x, handler_def).parent match {
+    Some(p) where kind_of(x, p) == HandlerKind -> outermost_handler(x, p)
+    _                                          -> handler_def
+  }
+}
+
+## The type parameters a handler's declaration is read with: its own, or for an inner handler,
+## those of its outer handler.
+pub fn handler_type_params(x: Facts, handler_def: Int) -> List[TypeParam] {
+  item_of(x, outermost_handler(x, handler_def)) match {
+    Some(IHandler(h)) -> h.type_params
+    _                 -> []
+  }
+}
+
+## How an external function is declared to have no host side effect (`[ext.decl]`).
+pub enum PureForm {
+  ## `pure fn`.
+  ByKeyword
+  ## `uses {}`, which is deprecated (W5001).
+  ByEmptyUses
+} derive Eq
+
+pub fn pure_form(f: FnItem) -> Option[PureForm] {
+  if !f.is_external || f.sig.is_suspend {
+    None
+  } else if f.is_pure {
+    Some(ByKeyword)
+  } else if f.sig.uses.map(|u| u.items.is_empty()).or(False) {
+    Some(ByEmptyUses)
+  } else {
+    None
+  }
+}
+
+## How to declare the external function `function` as one that is not pure.
+pub fn without_pure(function: String, form: PureForm) -> String {
+  form match {
+    ByKeyword   -> "declare `#{function}` without `pure`"
+    ByEmptyUses -> "remove `uses {}` from `#{function}`"
+  }
+}
+
+## Whether an item that names the handler `def` has parentheses: something is made or run for a handler
+## with an init, fields or a release, and for a built-in handler.
+pub fn handler_has_parens(x: Facts, def: Int) -> Bool {
+  item_of(x, def) match {
+    Some(IHandler(h)) -> (
+      h.is_intrinsic || h.init.is_some() || !h.fields.is_empty() || h.release.is_some()
+    )
+    _ -> False
+  }
+}
+
+## How an item that opens the handler, layer or handler member `def` is written, as the helps of
+## diagnostics show it: `Quiet`, `Loud()`, or `Remote(...)` when it takes arguments. `name` is how
+## `def` is named (`Files.Open` for a handler member).
+pub fn item_as_opened(x: Facts, def: Int, name: String) -> String {
+  takes_args = item_of(x, def) match {
+    # The fields of a built-in handler without a written init are the parameters of its init.
+    Some(IHandler(h)) where h.is_intrinsic && h.init_params.is_empty() -> !h.fields.is_empty()
+    Some(IHandler(h))                                                  -> !h.init_params.is_empty()
+    Some(ILayer(l))                                                    -> !l.params.is_empty()
+    Some(IMember(m))                                                   -> !m.sig.params.is_empty()
+    _                                                                  -> False
+  }
+  if takes_args {
+    "#{name}(...)"
+  } else if kind_of(x, def) == HandlerKind && !handler_has_parens(x, def) {
+    name
+  } else {
+    "#{name}()"
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Named types
+
+pub fn con_id(x: Facts, def: Int) -> Option[Int] {
+  x.table.by_def.get(def)
+}
+
+pub fn con_def(x: Facts, con: Int) -> Int {
+  x.table.defs.get(con).or(-1)
+}
+
+pub fn con_data(x: Facts, con: Int) -> TyCon {
+  x.table.cons.cons.get(con).or(TyCon("", ConType, []))
+}
+
+pub fn decl_caps(x: Facts, def: Int) -> Option[DeclCaps] {
+  x.table.caps.get(def)
+}
+
+## The effect of a capability-bound type (`[type.rules]`).
+pub fn bound_effect(x: Facts, def: Int) -> Option[Int] {
+  x.table.caps.get(def).and_then(|c| c.bound)
+}
+
+pub fn show(x: Facts, params: List[TyParam], ty: Ty) -> String {
+  Display.show_ty(x.table.cons, params, ty)
+}
+
+pub fn show_errors(x: Facts, params: List[TyParam], row: Row) -> String {
+  Display.show_errors(x.table.cons, params, row)
+}
+
+pub fn show_effects(x: Facts, params: List[TyParam], row: Row) -> String {
+  Display.show_effects(x.table.cons, params, row)
+}
+
+pub fn show_uses(x: Facts, params: List[TyParam], row: Row) -> String {
+  Display.show_uses(x.table.cons, params, row)
+}
+
+pub fn show_tag(x: Facts, params: List[TyParam], tag: Tag) -> String {
+  Display.show_tag(x.table.cons, params, tag)
+}

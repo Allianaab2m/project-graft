@@ -1,0 +1,47 @@
+## Random numbers, from the 64 random bits that the host gives.
+import Entry
+import Entry.{Entry}
+
+pub fn entries() -> List[Entry] {
+  [
+    Entry.outer(
+      "wasi.random",
+      [],
+      """
+      (import "wasi:random/random@0.3.0" (instance $wasi.random
+        (export "get-random-u64" (func (result u64)))))
+      """,
+    ),
+    Entry.host(
+      "host.random",
+      ["wasi.random"],
+      "(result i64)",
+      "(canon lower (func $wasi.random \"get-random-u64\"))",
+    ),
+    random_int(),
+    random_float(),
+  ]
+}
+
+## `random_int() -> int`: any Int.
+fn random_int() -> Entry {
+  Entry.code(
+    "random_int",
+    ["host.random"],
+    "(func $random_int (result i32) (i32.wrap_i64 (call $host.random)))",
+  )
+}
+
+## `random_float() -> float`: 53 random bits below 2^53, times 2^-53, so from 0 up to 1 without it.
+fn random_float() -> Entry {
+  Entry.code(
+    "random_float",
+    ["host.random"],
+    """
+    (func $random_float (result f64)
+      (f64.mul
+        (f64.convert_i64_u (i64.shr_u (call $host.random) (i64.const 11)))
+        (f64.const 0x1p-53)))
+    """,
+  )
+}

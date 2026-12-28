@@ -1,0 +1,97 @@
+## Cycles and strongly connected components of a directed graph, whose vertices are numbers from 0.
+import IntMap
+import IntMap.{IntMap}
+
+## One cycle, as the vertices along it (the first appears once).
+pub fn find_cycle(n: Int, edges: fn(Int) -> List[Int]) -> Option[List[Int]] {
+  start: (Option[List[Int]], IntMap[Bool]) = (None, IntMap.empty())
+  (found, _) = List.range(0, n).fold(start, |(found, done), v| {
+    if found.is_some() || done.contains(v) { (found, done) } else { visit(v, edges, [], done) }
+  })
+  found
+}
+
+## Looks for a cycle from `v`. `path` is the vertices being visited, innermost first; `done` those
+## that lead to none.
+fn visit(
+  v: Int,
+  edges: fn(Int) -> List[Int],
+  path: List[Int],
+  done: IntMap[Bool],
+) -> (Option[List[Int]], IntMap[Bool]) {
+  here = [v, ..path]
+  start: (Option[List[Int]], IntMap[Bool]) = (None, done)
+  (found, after) = edges(v).fold(start, |(found, seen), w| {
+    if found.is_some() || seen.contains(w) {
+      (found, seen)
+    } else {
+      here.find_index(|p| p == w) match {
+        Some(i) -> (Some(here.take(i + 1).reverse()), seen)
+        None    -> visit(w, edges, here, seen)
+      }
+    }
+  })
+  (found, if found.is_some() { after } else { after.insert(v, True) })
+}
+
+type Scc(
+  next: Int,
+  ## The order in which each vertex was reached, and the earliest one reachable from it.
+  index: IntMap[Int],
+  low: IntMap[Int],
+  stack: List[Int],
+  on_stack: IntMap[Bool],
+  ## Newest first.
+  groups: List[List[Int]],
+)
+
+## The strongly connected components, each after the ones it leads to. The vertices of one are in
+## ascending order.
+pub fn components(n: Int, edges: fn(Int) -> List[Int]) -> List[List[Int]] {
+  start = Scc(0, IntMap.empty(), IntMap.empty(), [], IntMap.empty(), [])
+  last = List.range(0, n).fold(
+    start,
+    |s, v| if s.index.contains(v) { s } else { connect(v, edges, s) },
+  )
+  last.groups.reverse()
+}
+
+fn connect(v: Int, edges: fn(Int) -> List[Int], s: Scc) -> Scc {
+  entered = Scc(
+    next: s.next + 1,
+    index: s.index.insert(v, s.next),
+    low: s.low.insert(v, s.next),
+    stack: [v, ..s.stack],
+    on_stack: s.on_stack.insert(v, True),
+    ..s,
+  )
+  lower = |t: Scc, at: Option[Int]| {
+    old = t.low.get(v).or(0)
+    at match {
+      Some(i) where i < old -> Scc(low: t.low.insert(v, i), ..t)
+      _                     -> t
+    }
+  }
+  after = edges(v).fold(entered, |t, w| {
+    if !t.index.contains(w) {
+      next = connect(w, edges, t)
+      lower(next, next.low.get(w))
+    } else if t.on_stack.contains(w) {
+      lower(t, t.index.get(w))
+    } else {
+      t
+    }
+  })
+  if after.low.get(v) == after.index.get(v) {
+    count = after.stack.find_index(|w| w == v).or(0) + 1
+    group = after.stack.take(count)
+    Scc(
+      stack: after.stack.drop(count),
+      on_stack: group.fold(after.on_stack, |m, w| m.remove(w)),
+      groups: [List.sort(group), ..after.groups],
+      ..after,
+    )
+  } else {
+    after
+  }
+}

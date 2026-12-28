@@ -1,157 +1,192 @@
-## The parts of `Pome.toml` that finding the modules of a project needs (spec 4.7): the Pome's
-## name and root name, its `[dependencies]`, and the directories of `[replace]`.
-##
-## Reads the subset of TOML these use: `[section]` headers, and `key = value` lines whose key is
-## bare or a basic string, and whose value is a basic string or an inline table of those. Other
-## lines are skipped.
+## The parts of `Pome.toml` that finding the modules of a project needs (`[pome.manifest]`), and of
+## `Pome.lock`.
 import Std.Map.{Map}
+import License
+import Toml
+import Toml.{Array, Entry, Flag, Str, Table, Value}
 
-## A dependency: its source path and the root name the depending side gives it (`module`).
-pub type Dependency(path: String, module: Option[String])
+## A dependency: its source path, the least version it needs, and the root name the depending side gives it
+## (`module`).
+pub type Dependency(path: String, version: Version, module: Option[String])
+
+## A version (`v1.2.3-rc.1`): as written, its numbers and the part after `-`.
+pub type Version(text: String, numbers: (Int, Int, Int), pre: String)
 
 pub type Manifest(
   name: String,
   ## `[pome].module`: the root name its author chose.
   module: Option[String],
+  ## `[pome].emela`: the least compiler version it needs, as written.
+  emela: String,
   dependencies: List[Dependency],
+  ## `[dev-dependencies]`, which only the test root sees.
+  dev_dependencies: List[Dependency],
   ## `[replace]`: source path to a directory, relative to the manifest's directory.
   replace: Map[String, String],
+  ## The names set to `true` in `[experimental]`.
+  experimental: List[String],
+  ## `[external] allow`: the source paths of the Pomes that may use `@external`.
+  external: List[String],
 )
 
-## A value: a string, an inline table, or something not read.
-enum Value {
-  Str(text: String)
-  Table(entries: List[(String, String)])
-  Other
-}
-
 pub fn parse(text: String) -> Manifest {
-  start = (Manifest("", None, [], Map.empty()), "")
-  (manifest, _) = text.split("\n").fold(start, |(m, section), raw| {
-    line = strip_comment(raw).trim()
-    if line.starts_with("[") && line.ends_with("]") && !line.starts_with("[[") {
-      (
-        m,
-        String.concat(
-          line.code_points().drop(1).take(line.code_points().length() - 2).filter_map(
-            String.from_code_point,
-          ),
-        ).trim(),
-      )
-    } else {
-      entry(line) match {
-        None               -> (m, section)
-        Some((key, value)) -> (add(m, section, key, value), section)
-      }
-    }
-  })
-  Manifest(dependencies: manifest.dependencies.reverse(), ..manifest)
+  start = Manifest("", None, "", [], [], Map.empty(), [], [])
+  m = Toml.read(text).fold(start, add)
+  Manifest(
+    dependencies: m.dependencies.reverse(),
+    dev_dependencies: m.dev_dependencies.reverse(),
+    ..m,
+  )
 }
 
-fn add(m: Manifest, section: String, key: String, value: Value) -> Manifest {
-  (section, key, value) match {
-    ("pome", "name", Str(s))   -> Manifest(name: s, ..m)
+fn add(m: Manifest, e: Entry) -> Manifest {
+  (e.section, e.key, e.value) match {
+    ("pome", "name", Str(s)) -> Manifest(name: s, ..m)
     ("pome", "module", Str(s)) -> Manifest(module: Some(s), ..m)
-    ("dependencies", _, Str(_)) -> Manifest(
-      dependencies: [Dependency(key, None), ..m.dependencies],
+    ("pome", "emela", Str(s)) -> Manifest(emela: s, ..m)
+    ("dependencies", _, _)   -> Manifest(dependencies: dependency(e).append(m.dependencies), ..m)
+    ("dev-dependencies", _, _) -> Manifest(
+      dev_dependencies: dependency(e).append(m.dev_dependencies),
       ..m,
     )
-    ("dependencies", _, Table(entries)) -> {
-      module = entries.find(|(k, _)| k == "module").map(|(_, v)| v)
-      Manifest(dependencies: [Dependency(key, module), ..m.dependencies], ..m)
-    }
-    ("replace", _, Table(entries)) -> entries.find(|(k, _)| k == "path") match {
-      Some((_, path)) -> Manifest(replace: m.replace.insert(key, path), ..m)
-      None            -> m
-    }
-    _                          -> m
+    ("replace", path, value) -> field(value, "path").map(
+      |dir| Manifest(replace: m.replace.insert(path, dir), ..m),
+    ).or(m)
+    ("external", "allow", Array(items)) -> Manifest(external: items.filter_map(text_of), ..m)
+    ("experimental", name, Flag(True)) -> Manifest(experimental: [name, ..m.experimental], ..m)
+    _                        -> m
   }
 }
 
-## The line up to a `#` outside a string.
-fn strip_comment(line: String) -> String {
-  cs = line.code_points()
-  (_, end) = cs.enumerate().fold((False, None), |(in_string, found), (i, c)| {
-    found match {
-      Some(_)                         -> (in_string, found)
-      None if c == 0x22               -> (!in_string, None)
-      None if c == 0x23 && !in_string -> (in_string, Some(i))
-      None                            -> (in_string, None)
+fn text_of(value: Value) -> Option[String] {
+  value match {
+    Str(s) -> Some(s)
+    _      -> None
+  }
+}
+
+## The text of `name` in an inline table.
+fn field(value: Value, name: String) -> Option[String] {
+  value match {
+    Table(entries) -> entries.find(|(k, _)| k == name).and_then(|(_, v)| text_of(v))
+    _              -> None
+  }
+}
+
+fn dependency(e: Entry) -> List[Dependency] {
+  e.value match {
+    Str(text) -> [Dependency(e.key, version_of(text), None)]
+    Table(_) -> [
+      Dependency(e.key, version_of(field(e.value, "version").or("")), field(e.value, "module")),
+    ]
+    _ -> []
+  }
+}
+
+## The versions `Pome.lock` names, by source path.
+pub fn parse_lock(text: String) -> Map[String, Version] {
+  (versions, _) = Toml.read(text).fold((Map.empty(), ""), |(all, path), e| {
+    (e.key, e.value) match {
+      ("path", Str(s))                     -> (all, s)
+      ("version", Str(s)) where path != "" -> (all.insert(path, version_of(s)), "")
+      _                                    -> (all, path)
     }
   })
-  end match {
-    Some(n) -> String.concat(cs.take(n).filter_map(String.from_code_point))
-    None    -> line
+  versions
+}
+
+fn version_of(text: String) -> Version {
+  bare = if text.starts_with("v") { String.join(text.split("v").drop(1), "v") } else { text }
+  (core, pre) = bare.split("-") match {
+    [one]           -> (one, "")
+    [first, ..rest] -> (first, String.join(rest, "-"))
+    []              -> ("", "")
+  }
+  Version(text, numbers(core).or((0, 0, 0)), pre)
+}
+
+## `major[.minor[.patch]]`, with 0 for what is missing.
+pub fn numbers(text: String) -> Option[(Int, Int, Int)] {
+  part = |s: String| Some(Int.parse(s)) escape { _ -> None }
+  text.split(".").map(part) match {
+    [Some(a)]                       -> Some((a, 0, 0))
+    [Some(a), Some(b)]              -> Some((a, b, 0))
+    [Some(a), Some(b), Some(c), ..] -> Some((a, b, c))
+    _                               -> None
   }
 }
 
-## `key = value`.
-fn entry(line: String) -> Option[(String, Value)] {
-  cs = line.code_points()
-  (key, rest) = read_key(cs)
-  rest_text = String.concat(rest.filter_map(String.from_code_point)).trim()
-  if key == "" || !rest_text.starts_with("=") {
-    None
+## Negative, 0 or positive. A version with a part after `-` comes before the one without.
+pub fn compare_versions(a: Version, b: Version) -> Int {
+  sign = |o: Ordering| o match {
+    Less    -> -1
+    Equal   -> 0
+    Greater -> 1
+  }
+  by_numbers = sign(Ord.compare(a.numbers, b.numbers))
+  if by_numbers != 0 || a.pre == b.pre {
+    by_numbers
+  } else if a.pre == "" {
+    1
+  } else if b.pre == "" {
+    -1
   } else {
-    value = String.concat(rest_text.code_points().drop(1).filter_map(String.from_code_point)).trim()
-    Some((key, read_value(value)))
+    sign(Ord.compare(a.pre, b.pre))
   }
 }
 
-## A bare or quoted key, and the code points after it.
-fn read_key(cs: List[Int]) -> (String, List[Int]) {
-  trimmed = drop_while(cs, |c| c == 0x20 || c == 0x09)
-  trimmed match {
-    [0x22, ..rest] -> {
-      inside = take_while(rest, |c| c != 0x22)
-      (String.concat(inside.filter_map(String.from_code_point)), rest.drop(inside.length() + 1))
+# ---------------------------------------------------------------------------------------------
+# Warnings about the `Pome.toml` being built. Those of its dependencies are not reported.
+
+## A warning at the bytes `start` to `end` of the manifest.
+pub type Warning(code: String, start: Int, end: Int, message: String, help: String)
+
+## Where an experimental feature is in its life (`[intro.experimental]`).
+enum Stage {
+  Experimental
+  ## Always on.
+  Stable
+  Removed
+}
+
+const FEATURES = [
+  ("capture-checking", Removed),
+  ("option-error-operators", Experimental),
+  ("unsigned-int", Stable),
+  ("ensure", Experimental),
+]
+
+const LICENSE_HELP = "write an SPDX license expression, combining license identifiers with `AND`, `OR` and `WITH`, as in `MIT OR Apache-2.0`"
+
+## W2304 for a name in `[experimental]` that is no experimental feature now, and W2305 for a value that is not a
+## boolean, in the order of the file.
+pub fn experimental_warnings(text: String) -> List[Warning] {
+  Toml.read(text).filter(|e| e.section == "experimental").flat_map(|e| {
+    about = |message: String| [Warning("W2304", e.key_start, e.key_end, message, "")]
+    name = FEATURES.find(|(f, _)| f == e.key) match {
+      Some((_, Experimental)) -> []
+      Some((_, Stable))  -> about("experimental feature `#{e.key}` is now stable and always on")
+      Some((_, Removed)) -> about("experimental feature `#{e.key}` was removed")
+      None               -> about("unknown experimental feature `#{e.key}`")
     }
-    _ -> {
-      bare = take_while(trimmed, |c| {
-        (
-          (c >= 0x61 && c <= 0x7A)
-            || (c >= 0x41 && c <= 0x5A)
-            || (c >= 0x30 && c <= 0x39)
-            || c == 0x5F
-            || c == 0x2D
-        )
-      })
-      (String.concat(bare.filter_map(String.from_code_point)), trimmed.drop(bare.length()))
+    value = e.value match {
+      Flag(_) -> []
+      _ -> [
+        Warning("W2305", e.start, e.end, "`[experimental].#{e.key}` must be `true` or `false`", ""),
+      ]
     }
-  }
+    name.append(value)
+  })
 }
 
-fn read_value(text: String) -> Value {
-  cs = text.code_points()
-  cs match {
-    [0x22, ..rest] -> Str(
-      String.concat(take_while(rest, |c| c != 0x22).filter_map(String.from_code_point)),
-    )
-    [0x7B, ..rest] -> {
-      inner = String.concat(take_while(rest, |c| c != 0x7D).filter_map(String.from_code_point))
-      Table(
-        inner.split(",").filter_map(|part| {
-          entry(part.trim()) match {
-            Some((k, Str(v))) -> Some((k, v))
-            _                 -> None
-          }
-        }),
-      )
+## W2303 for a `[pome].license` that is not an SPDX license expression.
+pub fn license_warnings(text: String) -> List[Warning] {
+  Toml.read(text).filter(|e| e.section == "pome" && e.key == "license").flat_map(|e| {
+    about = |message: String| [Warning("W2303", e.start, e.end, message, LICENSE_HELP)]
+    e.value match {
+      Str(s) where License.is_expression(s) -> []
+      Str(s)                                -> about("`#{s}` is not an SPDX license expression")
+      _                                     -> about("`[pome].license` is not a string")
     }
-    _ -> Other
-  }
-}
-
-fn take_while(cs: List[Int], keep: fn(Int) -> Bool) -> List[Int] {
-  cs match {
-    [c, ..rest] if keep(c) -> [c, ..take_while(rest, keep)]
-    _                      -> []
-  }
-}
-
-fn drop_while(cs: List[Int], skip: fn(Int) -> Bool) -> List[Int] {
-  cs match {
-    [c, ..rest] if skip(c) -> drop_while(rest, skip)
-    _                      -> cs
-  }
+  })
 }

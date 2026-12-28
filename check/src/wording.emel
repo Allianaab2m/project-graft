@@ -1,0 +1,44 @@
+## Lists of names in messages.
+
+## `` error `a` `` or `` errors `a`, `b` ``. Four or more show the first three and `and N more`.
+pub fn quoted_list(one: String, many: String, names: List[String]) -> String {
+  names match {
+    [only] -> "#{one} `#{only}`"
+    _ -> {
+      shown = String.join(names.take(3).map(quoted), ", ")
+      count = names.length()
+      more = if count > 3 { " and #{count - 3} more" } else { "" }
+      "#{many} #{shown}#{more}"
+    }
+  }
+}
+
+pub fn quoted(name: String) -> String {
+  "`#{name}`"
+}
+
+## `a`, `a and b`, `a, b and c`.
+pub fn and_list(items: List[String]) -> String {
+  joined(items, "and")
+}
+
+## `a`, `a or b`, `a, b or c`.
+pub fn or_list(items: List[String]) -> String {
+  joined(items, "or")
+}
+
+fn joined(items: List[String], word: String) -> String {
+  items match {
+    []    -> ""
+    [one] -> one
+    _ -> {
+      last = items.last().or("")
+      "#{String.join(items.take(items.length() - 1), ", ")} #{word} #{last}"
+    }
+  }
+}
+
+## `` `a` -> `b` ``.
+pub fn path(names: List[String]) -> String {
+  String.join(names.map(quoted), " -> ")
+}

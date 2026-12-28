@@ -1,0 +1,134 @@
+## The functions of the runtime in the low IR as those of `emela_runtime.h`.
+import Std.Map
+import Std.Map.{Map}
+
+## Those that are called with their arguments as they are.
+const CALLS = [
+  ("$strlen", "em_string_length"),
+  ("$strbytes", "em_string_byte_size"),
+  ("$strcat", "em_string_append"),
+  ("$strhas", "em_string_contains"),
+  ("$strstarts", "em_string_starts_with"),
+  ("$strends", "em_string_ends_with"),
+  ("$strsplit", "em_string_split"),
+  ("$strchars", "em_string_chars"),
+  ("$strjoin", "em_string_join"),
+  ("$strtrim", "em_string_trim"),
+  ("$strcodepoints", "em_string_code_points"),
+  ("$strfromcodepoint", "em_string_from_code_point"),
+  ("$strAsciiLower", "em_string_ascii_lower"),
+  ("$strAsciiUpper", "em_string_ascii_upper"),
+  ("$iparse", "em_int_parse"),
+  ("$icheckedAdd", "em_int_checked_add"),
+  ("$icheckedSub", "em_int_checked_sub"),
+  ("$ishl", "em_ishl"),
+  ("$ishr", "em_ishr"),
+  ("$iushr", "em_iushr"),
+  ("$lshl", "em_lshl"),
+  ("$lshr", "em_lshr"),
+  ("$lushr", "em_lushr"),
+  ("$lcheckedAdd", "em_int64_checked_add"),
+  ("$lcheckedSub", "em_int64_checked_sub"),
+  ("$u8checkedAdd", "em_uint8_checked_add"),
+  ("$u8shr", "em_iushr"),
+  ("$ucheckedAdd", "em_uint_checked_add"),
+  ("$ucheckedSub", "em_uint_checked_sub"),
+  ("$ushl", "em_ishl"),
+  ("$ushr", "em_iushr"),
+  ("$ulToUInt", "em_uint64_to_uint"),
+  ("$ulFromInt64", "em_int64_if_nonnegative"),
+  ("$ulToInt64", "em_int64_if_nonnegative"),
+  ("$ulparse", "em_uint64_parse"),
+  ("$ulcheckedAdd", "em_uint64_checked_add"),
+  ("$ulcheckedSub", "em_uint64_checked_sub"),
+  ("$ulshl", "em_lshl"),
+  ("$ulshr", "em_lushr"),
+  ("$showFloat", "em_float_to_string"),
+  ("$showString", "em_show_string"),
+  ("$fparse", "em_float_parse"),
+  ("$ffloor", "em_float_floor"),
+  ("$fceil", "em_float_ceil"),
+  ("$fround", "em_float_round"),
+  ("$ftrunc", "em_float_truncate"),
+  ("$bytesFromList", "em_bytes_from_list"),
+  ("$bytesToList", "em_bytes_to_list"),
+  ("$bytesSize", "em_string_byte_size"),
+  ("$bytesGet", "em_bytes_get"),
+  ("$bytesSlice", "em_bytes_slice"),
+  ("$bytesConcat", "em_bytes_concat"),
+  ("$bytesEncodeUtf8", "em_bytes_same"),
+  ("$bytesDecodeValidUtf8", "em_bytes_same"),
+  ("$arrayToList", "em_array_to_list"),
+  ("$arraySize", "em_array_size"),
+  ("$arrayGet", "em_array_get"),
+  ("$arraySlice", "em_array_slice"),
+  ("$debugPrint", "em_debug_print"),
+  ("$panic", "em_raise"),
+  ("$raise", "em_raise"),
+  ("$defectTake", "em_defect_take"),
+  ("$defectResume", "em_defect_resume"),
+  ("$point", "em_point"),
+  ("$hold", "em_hold"),
+  ("$unhold", "em_unhold"),
+  ("$released", "em_released"),
+  ("$causeToString", "em_cause_to_string"),
+  ("$causeRaise", "em_cause_raise"),
+  ("$code", "em_kernel_code"),
+  ("$runCode", "em_kernel_run_code"),
+  ("$stop", "em_kernel_stop"),
+  ("$launchState", "em_kernel_launch"),
+  ("$enter", "em_kernel_enter"),
+  ("$interruption", "em_kernel_interruption"),
+  ("$isInterruption", "em_kernel_is_interruption"),
+  ("$addNote", "em_kernel_add_note"),
+  ("$marks", "em_kernel_marks"),
+  ("$whenDone", "em_kernel_when_done"),
+  ("$cancel", "em_kernel_cancel"),
+  ("$later", "em_kernel_later"),
+  ("$releaseFailed", "em_release_failed"),
+  ("$releaseRaised", "em_release_raised"),
+]
+
+const BY_NAME: Map[String, String] = Map.from_list(CALLS)
+
+pub fn call(name: String) -> Option[String] {
+  BY_NAME.get(name)
+}
+
+## Those that call a function value that they get. They pass no evidence table.
+pub fn calls_back(name: String) -> Bool {
+  ["$code", "$capture", "$launchState", "$marks", "$whenDone", "$later"].any(|n| n == name)
+}
+
+## Those that C has an expression for, on the arguments `x` and `y`.
+pub fn expression(name: String, x: String, y: String) -> Option[String] {
+  name match {
+    "$iand"            -> Some("(#{x} & #{y})")
+    "$uand"            -> Some("(#{x} & #{y})")
+    "$land"            -> Some("(#{x} & #{y})")
+    "$ior"             -> Some("(#{x} | #{y})")
+    "$uor"             -> Some("(#{x} | #{y})")
+    "$lor"             -> Some("(#{x} | #{y})")
+    "$ixor"            -> Some("(#{x} ^ #{y})")
+    "$uxor"            -> Some("(#{x} ^ #{y})")
+    "$lxor"            -> Some("(#{x} ^ #{y})")
+    "$inot"            -> Some("(~#{x})")
+    "$unot"            -> Some("(~#{x})")
+    "$lnot"            -> Some("(~#{x})")
+    "$ulnot"           -> Some("(~#{x})")
+    "$u8not"           -> Some("(~#{x} & 0xFF)")
+    "$u8shl"           -> Some("(em_ishl(#{x}, #{y}) & 0xFF)")
+    "$u8FromInt"       -> Some("em_int_in_range(#{x}, 0, 255)")
+    "$u8FromIntBits"   -> Some("(#{x} & 0xFF)")
+    "$u8parse"         -> Some("em_uint_parse(#{x}, 255)")
+    "$uparse"          -> Some("em_uint_parse(#{x}, 4294967295u)")
+    "$uFromInt64"      -> Some("em_int64_to_uint_in_range(#{x}, 0, INT64_C(4294967295))")
+    "$uFromIntBits"    -> Some(x)
+    "$uToIntBits"      -> Some(x)
+    "$ulFromInt64Bits" -> Some(x)
+    "$ulToInt64Bits"   -> Some(x)
+    "$ltoi"            -> Some("(int32_t)(uint32_t)(uint64_t)#{x}")
+    "$todo"            -> Some("em_raise_cstr(\"not yet implemented\")")
+    _                  -> None
+  }
+}

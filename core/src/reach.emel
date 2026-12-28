@@ -1,0 +1,87 @@
+## The functions that the host lacks and that the program may call (`[ext.decl]`). Follows
+## `unannotated_reachable` of emela-core: what a handler does for an operation counts only where the operation is
+## called or used as a value, so `with Platform()` runs on a target without Http.
+import Std.Map
+import Std.Map.{Map}
+import Std.State.{State}
+import Cx.{Problem}
+import Ir.{Code, Constant, Expr, Function, Host, Module, XHandler, XOp, XVar, children}
+
+type Walk(
+  ## The functions and the operations that were reached.
+  seen: Map[String, Bool],
+  used: Map[String, Bool],
+  ## What handlers do for operations that nothing has used yet, by `Operation.id`.
+  pending: Map[String, List[Expr]],
+  ## What is left to look at.
+  ready: List[Expr],
+)
+
+## The problems of those of `missing` that are reached from `main`, the exports and the scheduler.
+pub fn reached(module: Module, missing: List[(String, Problem)]) -> List[Problem] {
+  if missing.is_empty() {
+    []
+  } else {
+    none: Map[String, Function] = Map.empty()
+    functions = module.functions.fold(none, |m, f| m.insert(f.name, f))
+    exported = module.exports.map(|e| e.function)
+    called = module.scheduler.map(|(_, f)| f)
+    roots = module.main.map(|m| [m]).or([]).append(exported).append(called)
+    (_, done) = State.run(
+      Walk(Map.empty(), Map.empty(), Map.empty(), roots.map(XVar)),
+      || walk(functions),
+    )
+    missing.filter(|(name, _)| done.seen.contains(name)).map(|(_, p)| p)
+  }
+}
+
+fn walk(functions: Map[String, Function]) -> () uses { State[Walk] } {
+  state <- State[Walk]
+  s = state.get()
+  s.ready match {
+    [] -> ()
+    [e, ..rest] -> {
+      state.set(Walk(ready: rest, ..s))
+      look(functions, e)
+      walk(functions)
+    }
+  }
+}
+
+fn look(functions: Map[String, Function], e: Expr) -> () uses { State[Walk] } {
+  state <- State[Walk]
+  e match {
+    XVar(name) -> functions.get(name) match {
+      Some(f) -> {
+        s = state.get()
+        if !s.seen.contains(name) {
+          ready = f.body match {
+            Code(v)     -> [v, ..s.ready]
+            Constant(v) -> [v, ..s.ready]
+            Host(..)    -> s.ready
+          }
+          state.set(Walk(seen: s.seen.insert(name, True), ready:, ..s))
+        }
+      }
+      None -> ()
+    }
+    XHandler(ops) -> ops.each(|o| {
+      s = state.get()
+      if o.id == "" || s.used.contains(o.id) {
+        state.set(Walk(ready: [o.value, ..s.ready], ..s))
+      } else {
+        held = s.pending.get(o.id).or([])
+        state.set(Walk(pending: s.pending.insert(o.id, [o.value, ..held]), ..s))
+      }
+    })
+    XOp(target, _, id) -> {
+      s = state.get()
+      if !s.used.contains(id) {
+        held = s.pending.get(id).or([])
+        state.set(Walk(used: s.used.insert(id, True), ready: held.append(s.ready), ..s))
+      }
+      look(functions, target)
+    }
+    _ -> children(e).each(|k| look(functions, k))
+  }
+}

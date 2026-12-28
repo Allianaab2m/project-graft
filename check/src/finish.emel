@@ -1,0 +1,487 @@
+## The end of inferring a group of definitions: what waits for the types to be settled, the solving of E and
+## R, the checks that need the solution, and the tables that lowering reads. Follows `finish` in `body.rs`
+## of the reference type checker.
+import IntMap
+import IntMap.{IntMap}
+import Std.State.{State}
+import Blame.{solved}
+import Body.{finish_diverts}
+import BodyState
+import BodyState.{
+  Body,
+  DeferredRef,
+  Env,
+  Integer,
+  ItemInst,
+  Later,
+  Negate,
+  NonSuspending,
+  Numeric,
+  Pending,
+  PendingHandler,
+  PendingWith,
+  Typed,
+  WaitingPart,
+  coerce_at,
+  group,
+  items,
+  later,
+  pending_of,
+  rows,
+  span_of,
+  type_of,
+  typed,
+  upd_group,
+  upd_later,
+}
+import Coverage.{check_coverage}
+import Facts.{
+  Facts,
+  Findings,
+  expr_of,
+  item_of,
+  local_of,
+  name_of,
+  problem,
+  report,
+  show,
+  warning,
+  with_help,
+  with_note,
+}
+import Hir.{EBinary, ECall, EPath, IFn, OpPipe, ResDef, Span}
+import Infer
+import Infer.{Infer, resolve, resolve_row, shallow_resolve}
+import Items.{check_determined}
+import Layer
+import Layer.{
+  EffectProvider,
+  Entry,
+  FromEffect,
+  FromMember,
+  LayerInst,
+  LayerMemberOpened,
+  MemberNeeds,
+  MemberProvider,
+  Source,
+  WithBind,
+  WithInfo,
+  cycle_diagnostic,
+  init_order,
+  same_inner_layer,
+}
+import Leaks.{check_infinite_sets, check_leaks}
+import Limits.{check_immediates, check_pures, check_suspending, find_redirects}
+import Numbers
+import Refs.{check_known_selves, check_traits}
+import Rows.{infer_fails, infer_uses, may_be_error}
+import Signature.{Signature, label_base, param_labels, sig_of}
+import Solve.{solve}
+import Ty.{
+  FLOAT,
+  INT,
+  PFloat,
+  PInt,
+  PInt64,
+  PUInt,
+  PUInt64,
+  PUInt8,
+  Prim,
+  RTag,
+  RVar,
+  Row,
+  Tag,
+  Ty,
+  TyBound,
+  TyError,
+  TyFn,
+  TyNamed,
+  TyNever,
+  TyPrim,
+  TyVar,
+  child_types,
+  contains,
+  is_integer,
+  is_unsigned,
+  map_args,
+  row_vars,
+  substitute,
+  tags,
+  var_row,
+  vars_to_error,
+}
+import Tylower.{OPERATORS_NOTE}
+
+## What inference finds about a group, as lowering and the checks of the whole program need it. Every type
+## and set has its variables replaced; a variable left in the body of a definition without a declared type is
+## one that became its type parameter.
+pub type GroupTypes(
+  typed: Typed,
+  ## The E and the R of each expression.
+  fails: IntMap[Row],
+  uses_: IntMap[Row],
+  ## The types of the definitions without a declared one, and the set and type variables of their bodies that
+  ## became type parameters, with the index of each.
+  inferred: List[(Int, Signature)],
+  generalized_rows: List[(Int, List[(Int, Int)])],
+  generalized_tys: List[(Int, List[(Int, Int)])],
+  ## Handlers → requires(H), and the E of the init.
+  handler_uses: List[(Int, Row)],
+  handler_fails: List[(Int, Row)],
+  withs: List[(Int, WithInfo)],
+  ## `with`s → per item, the type arguments of its handler.
+  with_ty_args: IntMap[List[List[Ty]]],
+  layers: IntMap[LayerInst],
+  redirects: List[Span],
+  waiting: List[WaitingPart],
+  non_suspending: List[NonSuspending],
+)
+
+pub fn finish(g: Env) -> GroupTypes uses { State[Body], State[Infer], State[Findings] } {
+  group().deferred.reverse().each(|r| check_deferred(g, r))
+  check_numbers(g)
+  # After the literals take their default types: `0!` is an Int.
+  finish_diverts(g)
+  first = later()
+  check_known_selves(g, first.selves.reverse())
+  check_traits(g, first.traits.reverse())
+  infer_fails(g)
+  infer_uses(g)
+  check_traits(g, later().item_traits.reverse())
+  solve(g)
+  check_rejoins(g)
+  check_result_errors(g)
+  check_leaks(g)
+  check_infinite_sets(g)
+  check_immediates(g)
+  check_pures(g)
+  check_suspending(g)
+  withs = later().withs.reverse().map(|w| (w.expr, order_with(g, w)))
+  find_redirects(g)
+  check_coverage(g)
+  generalized = group().pending.reverse().map(|p| (p.def, generalize(g, p)))
+  check_determined(g, IntMap.from_list(generalized.map(|(def, (_, found))| (def, found.tys))))
+  s = group()
+  r = rows()
+  at = items()
+  args_of = |insts: List[ItemInst]| insts.map(|i| i.args.map(resolve))
+  GroupTypes(
+    resolve_typed(typed()),
+    r.fails.map_values(resolve_row),
+    r.uses_.map_values(resolve_row),
+    generalized.map(|(def, (sig, _))| (def, sig)),
+    generalized.map(|(def, (_, found))| (def, found.rows)),
+    generalized.map(|(def, (_, found))| (def, found.tys)),
+    s.handlers.reverse().map(|h| (h.def, resolve_row(var_row(h.uses)))),
+    s.handlers.reverse().map(|h| (h.def, resolve_row(var_row(h.fails)))),
+    withs.map(|(expr, info)| (expr, WithInfo(binds: info.binds.map(settle_bind), ..info))),
+    at.insts.map_values(args_of),
+    at.layer_insts.fold(IntMap.empty(), |m, def, insts| {
+      members = at.layers.get(def).map(|l| l.members).or([])
+      m.insert(
+        def,
+        LayerInst(
+          # The groups after this one read them. The variables left are already E4107.
+          insts.map(|i| i.args.map(|t| vars_to_error(resolve(t)))),
+          members.map(|o| o.map(settle_member)),
+          at.layers.get(def).map(|l| l.cap_args).or([]).map(|per_item| per_item.map(resolve_row)),
+        ),
+      )
+    }),
+    r.redirects.reverse(),
+    r.waiting.reverse(),
+    r.non_suspending.reverse(),
+  )
+}
+
+fn resolve_typed(t: Typed) -> Typed uses { State[Infer] } {
+  Typed(
+    exprs: t.exprs.map_values(resolve),
+    pats: t.pats.map_values(resolve),
+    locals: t.locals.map_values(resolve),
+    type_args: t.type_args.map_values(|args| args.map(resolve)),
+    type_rows: t.type_rows.map_values(|sets| sets.map(resolve_row)),
+    ..t,
+  )
+}
+
+## The final type of a definition without a declared one. Definitions are at the top level, so every variable
+## left in the type becomes a type parameter.
+fn generalize(g: Env, p: Pending) -> (Signature, Infer.Generalized)
+  uses { State[Body], State[Infer] } {
+  labels = item_of(g.x, p.def) match {
+    Some(IFn(f)) -> param_labels(g.x, f.sig.params)
+    _            -> []
+  }
+  r = rows()
+  found = Infer.generalize(p.ty, p.params, r.immediate, r.pures)
+  (Signature(found.scheme, labels), found)
+}
+
+## Compares a reference in the group to a definition with type parameters with what its type turned out to
+## be. The E and R that are still variables are related once solved (`InstanceSet`).
+fn check_deferred(g: Env, r: DeferredRef) -> ()
+  uses { State[Body], State[Infer], State[Findings] } {
+  pending_of(r.def) match {
+    Some(p) -> {
+      placed = substitute(resolve(p.ty), r.args, r.rows)
+      actual = (placed, r.instance) match {
+        (TyFn(a), TyFn(i)) -> {
+          pick = |own: Row, of_ref: Row| if row_vars(own).is_empty() { own } else { of_ref }
+          TyFn(Ty.FnTy(a.params, a.ret, pick(a.fails, i.fails), pick(a.uses, i.uses)))
+        }
+        _ -> placed
+      }
+      coerce_at(g, r.span, r.instance, actual)
+    }
+    None -> ()
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Numbers
+
+## Checks the number constraints. A number that nothing decides is an Int.
+fn check_numbers(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  later().numbers.reverse().each(|c| {
+    ty = shallow_resolve(c.ty) match {
+      TyVar(_) -> {
+        _ = Infer.unify(INT, c.ty)
+        INT
+      }
+      t -> t
+    }
+    wrong = |code: String, message: String| report(problem(Some(c.span), code, message))
+    shown = |t: Ty| "`#{show(g.x, [], t)}`"
+    ty match {
+      TyError                                -> ()
+      TyNever                                -> ()
+      TyPrim(p) where c.kind == Negate && is_unsigned(p) -> wrong(
+        "E3003",
+        "unary minus cannot be applied to #{shown(ty)}",
+      )
+      TyPrim(p) where is_integer(p) -> c.literal match {
+        Some(text) where !fits(text, p) -> wrong(
+          "E3004",
+          "integer literal `#{text}` is out of range for #{shown(ty)}",
+        )
+        _ -> ()
+      }
+      TyPrim(PFloat) where c.kind != Integer -> ()
+      _ -> {
+        expected = if c.kind == Integer {
+          "an integer (`Int`, `Int64`, `UInt8`, `UInt` or `UInt64`)"
+        } else {
+          "a number (`Int`, `Int64` or `Float`)"
+        }
+        wrong("E3003", "expected #{expected}, found #{shown(resolve(ty))}")
+      }
+    }
+  })
+}
+
+fn fits(literal: String, p: Prim) -> Bool {
+  # The text of nearly every literal, without a prefix or a sign.
+  if literal.byte_size() < 3 && !literal.starts_with("-") {
+    True
+  } else {
+    (least, most) = p match {
+      PInt    -> ("-2147483648", "2147483647")
+      PInt64  -> ("-9223372036854775808", "9223372036854775807")
+      PUInt8  -> ("0", "255")
+      PUInt   -> ("0", "4294967295")
+      PUInt64 -> ("0", "18446744073709551615")
+      _       -> ("0", "0")
+    }
+    Numbers.in_range(Numbers.value_of(literal, False), least, most)
+  }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Option and Result
+
+## Checks each `e?` against the E of `e`: `Option.Missing` has to be in it (E3205).
+fn check_rejoins(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  later().rejoins.reverse().each(|(expr, operand)| {
+    raised = tags(solved(operand, False)).map(|t| t.def)
+    if !raised.any(|d| Some(d) == g.x.missing) {
+      # A `break` in the operand is no error.
+      names = raised.filter(|d| Some(d) != g.known.breaks).map(
+        |d| Facts.show_errors(g.x, [], Row([RTag(Tag(d, []))])),
+      )
+      set = if names.is_empty() { "{}" } else { String.join(names, " | ") }
+      help = names.head().map(|e| "to convert `#{e}` into `Result`, write `?#{e}?`").or("")
+      found = problem(
+        Some(span_of(g, expr)),
+        "E3205",
+        "no error in `fails #{set}` can be escaped with `?`",
+      )
+      report(with_help(with_note(found, OPERATORS_NOTE), help))
+    }
+  })
+}
+
+## Reports a call that puts a type that is not an error for a type parameter written as the second type
+## argument of `Result` in the type of the callee (E3202): `Err(5)`.
+fn check_result_errors(g: Env) -> () uses { State[Body], State[Infer], State[Findings] } {
+  x = g.x
+  t = typed()
+  # Only a reference with type arguments can.
+  t.type_args.each(|callee, args| {
+    expr_of(x, callee).kind match {
+      EPath(ResDef(def)) -> {
+        slots = sig_of(g.sigs, def).map(|s| result_slots(g, s.scheme.ty)).or([])
+        wrong = slots.filter_map(|i| args.get(i)).map(resolve).find(|ty| !may_be_error(ty))
+        wrong match {
+          Some(ty) -> call_of(g, callee) match {
+            Some(span) -> report(
+              with_note(
+                problem(
+                  Some(span),
+                  "E3202",
+                  "expected an error type as the second type argument of `Result`, found `#{show(x, [], ty)}`",
+                ),
+                OPERATORS_NOTE,
+              ),
+            )
+            None -> ()
+          }
+          None -> ()
+        }
+      }
+      _ -> ()
+    }
+  })
+}
+
+## The type parameters written as the second type argument of `Result` in `ty`.
+fn result_slots(g: Env, ty: Ty) -> List[Int] {
+  own = ty match {
+    TyNamed(con, [_, TyBound(i)]) where Some(con) == g.known.result -> [i]
+    _                                                               -> []
+  }
+  own.append(child_types(ty).flat_map(|t| result_slots(g, t)))
+}
+
+## The place of the call, or the pipe, whose callee is `callee`.
+fn call_of(g: Env, callee: Int) -> Option[Span] uses { State[Body] } {
+  begin: Option[Span] = None
+  typed().exprs.fold(begin, |found, expr, _| {
+    if found.is_some() {
+      found
+    } else {
+      e = expr_of(g.x, expr)
+      is_call = |kind: Hir.ExprKind| kind match {
+        ECall(c, _) -> c == callee
+        _           -> False
+      }
+      is_it = e.kind match {
+        EBinary(OpPipe, _, rhs) -> rhs == callee || is_call(expr_of(g.x, rhs).kind)
+        kind                    -> is_call(kind)
+      }
+      if is_it { Some(e.span) } else { None }
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------------------------
+# Providers of a `with`
+
+## The initialization order of the handlers of a `with` (E4101 for a cycle), found with the solved
+## dependencies. A cycle inside one layer is reported at the layer.
+fn order_with(g: Env, w: PendingWith) -> WithInfo
+  uses { State[Body], State[Infer], State[Findings] } {
+  deps = w.deps.map(resolve_row)
+  # The effects of items whose type arguments are inferred are compared once solved.
+  entries = w.entries.map(
+    |e| if e.eff.args.is_empty() && e.own.length() < 2 {
+      e
+    } else {
+      Entry(eff: settle_tag(e.eff), own: e.own.map(settle_tag), ..e)
+    },
+  )
+  found = init_order(entries, deps, Some(w.expr))
+  if !found.cycle.is_empty() && !same_inner_layer(entries, found.cycle) {
+    report(cycle_diagnostic(g.x, entries, found.cycle))
+  }
+  # Only the labels in the solved R of the body are bound. One left in a set that the body cannot see is
+  # provided from outside, as the type says.
+  body = solved(w.body, True)
+  unused_labels(g, entries, deps, body)
+  defaults = w.defaults.filter(|(t, _)| contains(body, RTag(t))).filter_map(
+    |(t, i)| found.order.find_index(|j| j == i).map(|at| (t, at)),
+  )
+  binds = found.order.filter_map(|i| entries.get(i)).map(
+    |e| WithBind(e.eff, e.source, e.ty_args, e.args, e.named, e.origin, e.layer_path),
+  )
+  WithInfo(binds, defaults, w.initialized)
+}
+
+fn settle_tag(t: Tag) -> Tag uses { State[Infer] } {
+  if t.args.is_empty() { t } else { map_args(t, resolve) }
+}
+
+fn settle_provider(p: MemberProvider) -> MemberProvider uses { State[Infer] } {
+  p match {
+    EffectProvider(tag) -> EffectProvider(settle_tag(tag))
+    _                   -> p
+  }
+}
+
+## Replaces the variables that checking the items afterwards may still have decided.
+fn settle_bind(b: WithBind) -> WithBind uses { State[Infer] } {
+  source = b.source match {
+    FromMember(member, provider, item) -> FromMember(member, settle_provider(provider), item)
+    other                              -> other
+  }
+  WithBind(source:, eff: settle_tag(b.eff), ty_args: b.ty_args.map(resolve), ..b)
+}
+
+fn settle_member(m: LayerMemberOpened) -> LayerMemberOpened uses { State[Infer] } {
+  n = m.needs
+  LayerMemberOpened(
+    provider: settle_provider(m.provider),
+    effects: m.effects.map(settle_tag),
+    needs: MemberNeeds(resolve_row(n.uses), resolve_row(n.arg_caps), resolve_row(n.fails)),
+    ..m,
+  )
+}
+
+## W4201 for the label items of a `with` whose effect neither the body nor another provider uses. Nothing is
+## said if the R of the body has a set with unknown contents.
+fn unused_labels(g: Env, entries: List[Entry], deps: List[Row], body: Row) -> ()
+  uses { State[Body], State[Findings] } {
+  if tags(body).length() == body.elems.length() {
+    entries.enumerate().each(|(i, e)| {
+      label = (e.source, label_base(g.sigs, e.eff.def)) match {
+        # `L by P` provides L.
+        (_, Some(_))          -> Some(e.eff.def)
+        # `with L` provides the base from L.
+        (FromEffect(t), None) -> Some(t.def)
+        _                     -> None
+      }
+      label match {
+        # A bound item provides nothing by name; it is used through its capability.
+        Some(l) where !e.from_layer && e.named -> {
+          elem = RTag(e.eff)
+          is_used = (
+            contains(body, elem)
+              || entries.zip(deps).enumerate().any(
+                |(j, (other, dep))| j != i && other.eff != e.eff && contains(dep, elem),
+              )
+          )
+          if !is_used {
+            report(
+              warning(
+                Some(e.span),
+                "W4201",
+                "label `#{name_of(g.x, l)}` is listed here but never used",
+              ),
+            )
+          }
+        }
+        _ -> ()
+      }
+    })
+  }
+}

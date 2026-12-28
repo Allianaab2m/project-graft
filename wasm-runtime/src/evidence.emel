@@ -1,0 +1,150 @@
+## Evidence tables and constants.
+import Defect.{MESSAGE, SELF}
+import Entry
+import Entry.{Address, Entry, Word}
+import Layout
+
+## A const: what is known of its value, and its name in the messages. Static data that changes.
+##
+## ```text
+## STATE    0  0 not evaluated, 1 being evaluated, 2 its value is known, 3 its defect is
+## DEFECT   4  the defect
+## VALUE    8  the value, a word
+## PREFIX  16  the String `while evaluating const NAME: `
+## CIRCLE  20  the String of the defect of a const that refers to itself
+## COUNTED 24  whether the value is a reference
+## ```
+const STATE = 0
+
+const DEFECT = 4
+
+pub const VALUE = 8
+
+const PREFIX = 16
+
+const CIRCLE = 20
+
+const COUNTED = 24
+
+## The data of the const `shown`, whose cell has the name `name`.
+pub fn constant(name: String, shown: String, counted: Bool) -> List[Entry] {
+  (prefix, circle) = ("#{name}.prefix", "#{name}.circle")
+  [
+    Entry.string(prefix, "while evaluating const #{shown}: "),
+    Entry.string(circle, "const #{shown} refers to itself while being evaluated"),
+    Entry.data(
+      name,
+      [
+        Word(0),
+        Word(0),
+        Word(0),
+        Word(0),
+        Address(prefix),
+        Address(circle),
+        Word(if counted { 1 } else { 0 }),
+      ],
+    ),
+  ]
+}
+
+pub fn entries() -> List[Entry] {
+  [
+    Entry.descriptor("evidence", 0, 3, [1, 2]),
+    Entry.code(
+      "ev_new",
+      ["alloc", "evidence"],
+      """
+      ;; `ev_new(base, key, handler) -> table`: `base` with one more handler. Takes both references.
+      (func $ev_new (param $base i32) (param $key i32) (param $handler i32) (result i32)
+        (local $ev i32)
+        (local.set $ev (call $alloc (i32.const #{Layout.size(3)}) (global.get $evidence)))
+        (i32.store offset=#{Layout.slot(0)} (local.get $ev) (local.get $key))
+        (i32.store offset=#{Layout.slot(1)} (local.get $ev) (local.get $handler))
+        (i32.store offset=#{Layout.slot(2)} (local.get $ev) (local.get $base))
+        (local.get $ev))
+      """,
+    ),
+    Entry.code(
+      "ev_lookup",
+      [],
+      """
+      ;; `ev_lookup(table, key) -> handler`: the innermost one. The table goes on holding it.
+      (func $ev_lookup (param $ev i32) (param $key i32) (result i32)
+        (loop $more
+          (if (i32.eqz (local.get $ev)) (then (unreachable)))
+          (if (i32.eq (i32.load offset=#{Layout.slot(0)} (local.get $ev)) (local.get $key))
+            (then (return (i32.load offset=#{Layout.slot(1)} (local.get $ev)))))
+          (local.set $ev (i32.load offset=#{Layout.slot(2)} (local.get $ev)))
+          (br $more))
+        (unreachable))
+      """,
+    ),
+    Entry.code(
+      "const_enter",
+      ["dup", "raise", "defect"],
+      """
+      ;; `const_enter(cell) -> bool`: whether the const has to be evaluated. If not, its value is in the cell, a
+      ;; reference counted once more, or its defect is pending and the value is 0.
+      (func $const_enter (param $c i32) (result i32)
+        (local $state i32)
+        (local.set $state (i32.load offset=#{STATE} (local.get $c)))
+        (if (i32.eqz (local.get $state)) (then
+          (i32.store offset=#{STATE} (local.get $c) (i32.const 1))
+          (return (i32.const 1))))
+        (if (i32.eq (local.get $state) (i32.const 1)) (then
+          (call $raise (i32.load offset=#{CIRCLE} (local.get $c)))
+          (i32.store offset=#{SELF} (global.get $defect) (i32.const 1))))
+        (if (i32.eq (local.get $state) (i32.const 2)) (then
+          (if (i32.load offset=#{COUNTED} (local.get $c))
+            (then (call $dup (i32.load offset=#{VALUE} (local.get $c)))))))
+        (if (i32.eq (local.get $state) (i32.const 3)) (then
+          (local.set $state
+            (i32.load offset=#{MESSAGE} (i32.load offset=#{DEFECT} (local.get $c))))
+          (call $dup (local.get $state))
+          (call $raise (local.get $state))))
+        (i32.const 0))
+      """,
+    ),
+    Entry.code(
+      "const_leave",
+      ["defect", "is_interrupted", "defect_extend", "defect_new", "dup", "empty_text"],
+      """
+      ;; `const_leave(cell, value)`: keeps how the evaluation ended.
+      (func $const_leave (param $c i32) (param $value i64)
+        (local $message i32)
+        (if (i32.eqz (global.get $defect)) (then
+          (i64.store offset=#{VALUE} (local.get $c) (local.get $value))
+          (if (i32.load offset=#{COUNTED} (local.get $c))
+            (then (call $dup (i32.wrap_i64 (local.get $value)))))
+          (i32.store offset=#{STATE} (local.get $c) (i32.const 2))
+          (return)))
+        (if (i32.or (call $is_interrupted (global.get $defect))
+              (i32.load offset=#{SELF} (global.get $defect)))
+          (then
+            (i32.store offset=#{STATE} (local.get $c) (i32.const 0))
+            (return)))
+        (call $defect_extend (global.get $defect) (i32.load offset=#{PREFIX} (local.get $c))
+          (global.get $empty_text) (global.get $empty_text))
+        ;; Not the raised one, which may get notes.
+        (local.set $message (i32.load offset=#{MESSAGE} (global.get $defect)))
+        (call $dup (local.get $message))
+        (i32.store offset=#{DEFECT} (local.get $c) (call $defect_new (local.get $message)))
+        (i32.store offset=#{STATE} (local.get $c) (i32.const 3)))
+      """,
+    ),
+    Entry.code(
+      "const_release",
+      ["drop"],
+      """
+      ;; `const_release(cell)`: gives up what the const holds, at the end of the program.
+      (func $const_release (param $c i32)
+        (if (i32.and (i32.eq (i32.load offset=#{STATE} (local.get $c)) (i32.const 2))
+              (i32.load offset=#{COUNTED} (local.get $c)))
+          (then (call $drop (i32.load offset=#{VALUE} (local.get $c)))))
+        (call $drop (i32.load offset=#{DEFECT} (local.get $c)))
+        (i32.store offset=#{DEFECT} (local.get $c) (i32.const 0))
+        (i32.store offset=#{STATE} (local.get $c) (i32.const 0)))
+      """,
+    ),
+  ]
+}

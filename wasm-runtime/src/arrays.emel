@@ -1,0 +1,324 @@
+## The functions of `Array`. An element is a word. The descriptor of an array is `array_ref` or
+## `array_val`, and says whether the elements are references.
+import Entry
+import Entry.{Entry}
+import Layout
+import Layout.{ALL_REFS, BYTES, COUNT, DESC, DESC_REFS, LENGTH}
+
+## The most elements for which the size in bytes is less than 2^32.
+const MOST = (0x7FFFFFFF - BYTES) / 4
+
+pub fn entries() -> List[Entry] {
+  [
+    new(),
+    holds_refs(),
+    dup_elements(),
+    copy(),
+    from_list(),
+    to_list(),
+    fill(),
+    size(),
+    get(),
+    Entry.string("array_set_text", "Array.set was given position "),
+    Entry.string("array_size_text", " in an array of size "),
+    outside(),
+    set(),
+    slice(),
+    concat(),
+  ]
+}
+
+## `array_new(length: i64, descriptor) -> array`: a new array whose elements are not set.
+fn new() -> Entry {
+  Entry.code(
+    "array_new",
+    ["alloc_sized", "out_of_memory"],
+    """
+    (func $array_new (param $length i64) (param $desc i32) (result i32)
+      (local $array i32)
+      (if (i64.gt_u (local.get $length) (i64.const #{MOST})) (then (call $out_of_memory)))
+      (local.set $array (call $alloc_sized
+        (i32.add (i32.const #{BYTES})
+          (i32.shl (i32.wrap_i64 (local.get $length)) (i32.const 3)))
+        (local.get $desc)))
+      (i32.store offset=#{LENGTH} (local.get $array) (i32.wrap_i64 (local.get $length)))
+      (local.get $array))
+    """,
+  )
+}
+
+## `holds_refs(descriptor) -> bool`: whether the elements of an array are references.
+fn holds_refs() -> Entry {
+  Entry.code(
+    "holds_refs",
+    [],
+    """
+    (func $holds_refs (param $desc i32) (result i32)
+      (i32.eq (i32.load offset=#{DESC_REFS} (local.get $desc)) (i32.const #{ALL_REFS})))
+    """,
+  )
+}
+
+## `dup_elements(array)`: counts one more reference to each element, if they are references.
+fn dup_elements() -> Entry {
+  Entry.code(
+    "dup_elements",
+    ["holds_refs", "dup"],
+    """
+    (func $dup_elements (param $array i32)
+      (local $at i32) (local $end i32)
+      (if (i32.eqz (call $holds_refs (i32.load offset=#{DESC} (local.get $array))))
+        (then (return)))
+      (local.set $at (i32.add (local.get $array) (i32.const #{BYTES})))
+      (local.set $end (i32.add (local.get $at)
+        (i32.shl (i32.load offset=#{LENGTH} (local.get $array)) (i32.const 3))))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $at) (local.get $end)))
+          (call $dup (i32.load (local.get $at)))
+          (local.set $at (i32.add (local.get $at) (i32.const 8)))
+          (br $more))))
+    """,
+  )
+}
+
+## `array_copy(array, from, to) -> array`: a new array of the elements from `from` up to `to`.
+fn copy() -> Entry {
+  Entry.code(
+    "array_copy",
+    ["array_new", "dup_elements"],
+    """
+    (func $array_copy (param $array i32) (param $from i32) (param $to i32) (result i32)
+      (local $length i32) (local $new i32)
+      (local.set $length (i32.sub (local.get $to) (local.get $from)))
+      (local.set $new (call $array_new
+        (i64.extend_i32_u (local.get $length)) (i32.load offset=#{DESC} (local.get $array))))
+      (memory.copy
+        (i32.add (local.get $new) (i32.const #{BYTES}))
+        (i32.add (i32.add (local.get $array) (i32.const #{BYTES}))
+          (i32.shl (local.get $from) (i32.const 3)))
+        (i32.shl (local.get $length) (i32.const 3)))
+      (call $dup_elements (local.get $new))
+      (local.get $new))
+    """,
+  )
+}
+
+## `array_from_list(list, descriptor) -> array`
+fn from_list() -> Entry {
+  Entry.code(
+    "array_from_list",
+    ["array_new", "dup_elements"],
+    """
+    (func $array_from_list (param $list i32) (param $desc i32) (result i32)
+      (local $cell i32) (local $length i64) (local $array i32) (local $to i32)
+      (local.set $cell (local.get $list))
+      (block $end
+        (loop $more
+          (br_if $end (i32.eqz (local.get $cell)))
+          (local.set $length (i64.add (local.get $length) (i64.const 1)))
+          (local.set $cell (i32.load offset=#{Layout.slot(1)} (local.get $cell)))
+          (br $more)))
+      (local.set $array (call $array_new (local.get $length) (local.get $desc)))
+      (local.set $to (local.get $array))
+      (block $end
+        (loop $more
+          (br_if $end (i32.eqz (local.get $list)))
+          (i64.store offset=#{BYTES} (local.get $to)
+            (i64.load offset=#{Layout.slot(0)} (local.get $list)))
+          (local.set $to (i32.add (local.get $to) (i32.const 8)))
+          (local.set $list (i32.load offset=#{Layout.slot(1)} (local.get $list)))
+          (br $more)))
+      (call $dup_elements (local.get $array))
+      (local.get $array))
+    """,
+  )
+}
+
+## `array_to_list(array) -> list`: made from the end.
+fn to_list() -> Entry {
+  Entry.code(
+    "array_to_list",
+    ["dup_elements", "cons", "cons_ref", "cons_val", "holds_refs"],
+    """
+    (func $array_to_list (param $array i32) (result i32)
+      (local $at i32) (local $list i32) (local $desc i32)
+      (call $dup_elements (local.get $array))
+      (local.set $desc (select (global.get $cons_ref) (global.get $cons_val)
+        (call $holds_refs (i32.load offset=#{DESC} (local.get $array)))))
+      (local.set $at (i32.add (local.get $array)
+        (i32.shl (i32.load offset=#{LENGTH} (local.get $array)) (i32.const 3))))
+      (block $end
+        (loop $more
+          (br_if $end (i32.eq (local.get $at) (local.get $array)))
+          (local.set $at (i32.sub (local.get $at) (i32.const 8)))
+          (local.set $list (call $cons
+            (i64.load offset=#{BYTES} (local.get $at)) (local.get $list) (local.get $desc)))
+          (br $more)))
+      (local.get $list))
+    """,
+  )
+}
+
+## `array_fill(value, count, descriptor) -> array`: no elements if `count` is negative. `value` is a
+## word.
+fn fill() -> Entry {
+  Entry.code(
+    "array_fill",
+    ["array_new", "dup_elements"],
+    """
+    (func $array_fill (param $value i64) (param $count i32) (param $desc i32) (result i32)
+      (local $array i32) (local $at i32) (local $end i32)
+      (if (i32.lt_s (local.get $count) (i32.const 0)) (then (local.set $count (i32.const 0))))
+      (local.set $array
+        (call $array_new (i64.extend_i32_u (local.get $count)) (local.get $desc)))
+      (local.set $at (local.get $array))
+      (local.set $end
+        (i32.add (local.get $array) (i32.shl (local.get $count) (i32.const 3))))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $at) (local.get $end)))
+          (i64.store offset=#{BYTES} (local.get $at) (local.get $value))
+          (local.set $at (i32.add (local.get $at) (i32.const 8)))
+          (br $more)))
+      (call $dup_elements (local.get $array))
+      (local.get $array))
+    """,
+  )
+}
+
+## `array_size(array) -> size`
+fn size() -> Entry {
+  Entry.code(
+    "array_size",
+    [],
+    """
+    (func $array_size (param $array i32) (result i32)
+      (i32.load offset=#{LENGTH} (local.get $array)))
+    """,
+  )
+}
+
+## `array_get(array, index) -> option`
+fn get() -> Entry {
+  Entry.code(
+    "array_get",
+    ["none", "holds_refs", "dup", "wrap", "some_ref", "some_val"],
+    """
+    (func $array_get (param $array i32) (param $index i32) (result i32)
+      (local $value i64) (local $desc i32)
+      ;; A negative index has no sign here, and is more than any size.
+      (if (i32.ge_u (local.get $index) (i32.load offset=#{LENGTH} (local.get $array)))
+        (then (return (global.get $none))))
+      (local.set $value (i64.load offset=#{BYTES}
+        (i32.add (local.get $array) (i32.shl (local.get $index) (i32.const 3)))))
+      (local.set $desc (global.get $some_val))
+      (if (call $holds_refs (i32.load offset=#{DESC} (local.get $array))) (then
+        (call $dup (i32.wrap_i64 (local.get $value)))
+        (local.set $desc (global.get $some_ref))))
+      (call $wrap (local.get $value) (local.get $desc)))
+    """,
+  )
+}
+
+## `outside_array(index, size)`: raises the defect of `array_set`.
+fn outside() -> Entry {
+  Entry.code(
+    "outside_array",
+    ["text_and_int", "array_set_text", "array_size_text", "string_append", "raise", "drop"],
+    """
+    (func $outside_array (param $index i32) (param $size i32)
+      (local $start i32) (local $end i32)
+      (local.set $start (call $text_and_int (global.get $array_set_text) (local.get $index)))
+      (local.set $end (call $text_and_int (global.get $array_size_text) (local.get $size)))
+      (call $raise (call $string_append (local.get $start) (local.get $end)))
+      (call $drop (local.get $start))
+      (call $drop (local.get $end)))
+    """,
+  )
+}
+
+## `array_set(array, index, value) -> array`: takes the reference to the array, and writes in
+## place if it is the only one. `value` is a word and only looked at. An index outside is a
+## defect, with the result 0.
+fn set() -> Entry {
+  Entry.code(
+    "array_set",
+    ["outside_array", "drop", "array_copy", "holds_refs", "dup"],
+    """
+    (func $array_set (param $array i32) (param $index i32) (param $value i64) (result i32)
+      (local $size i32) (local $new i32) (local $at i32)
+      (local.set $size (i32.load offset=#{LENGTH} (local.get $array)))
+      (if (i32.ge_u (local.get $index) (local.get $size)) (then
+        (call $outside_array (local.get $index) (local.get $size))
+        (call $drop (local.get $array))
+        (return (i32.const 0))))
+      (if (i32.ne (i32.load offset=#{COUNT} (local.get $array)) (i32.const 1)) (then
+        (local.set $new (call $array_copy (local.get $array) (i32.const 0) (local.get $size)))
+        (call $drop (local.get $array))
+        (local.set $array (local.get $new))))
+      (local.set $at (i32.add (i32.add (local.get $array) (i32.const #{BYTES}))
+        (i32.shl (local.get $index) (i32.const 3))))
+      (if (call $holds_refs (i32.load offset=#{DESC} (local.get $array))) (then
+        (call $dup (i32.wrap_i64 (local.get $value)))
+        (call $drop (i32.load (local.get $at)))))
+      (i64.store (local.get $at) (local.get $value))
+      (local.get $array))
+    """,
+  )
+}
+
+## `array_slice(array, from, to) -> array`: always a new array. The positions are clamped; no
+## elements if `from` is not less than `to`.
+fn slice() -> Entry {
+  Entry.code(
+    "array_slice",
+    ["clamp", "array_copy"],
+    """
+    (func $array_slice (param $array i32) (param $from i32) (param $to i32) (result i32)
+      (local $size i32)
+      (local.set $size (i32.load offset=#{LENGTH} (local.get $array)))
+      (local.set $from (call $clamp (local.get $from) (local.get $size)))
+      (local.set $to (call $clamp (local.get $to) (local.get $size)))
+      (call $array_copy (local.get $array) (local.get $from)
+        (select (local.get $to) (local.get $from)
+          (i32.gt_u (local.get $to) (local.get $from)))))
+    """,
+  )
+}
+
+## `array_concat(list, descriptor) -> array`: the elements of the arrays in the list.
+fn concat() -> Entry {
+  Entry.code(
+    "array_concat",
+    ["array_new", "dup_elements"],
+    """
+    (func $array_concat (param $list i32) (param $desc i32) (result i32)
+      (local $cell i32) (local $length i64) (local $array i32) (local $part i32)
+      (local $to i32) (local $size i32)
+      (local.set $cell (local.get $list))
+      (block $end
+        (loop $more
+          (br_if $end (i32.eqz (local.get $cell)))
+          (local.set $length (i64.add (local.get $length) (i64.extend_i32_u
+            (i32.load offset=#{LENGTH} (i32.load offset=#{Layout.slot(0)} (local.get $cell))))))
+          (local.set $cell (i32.load offset=#{Layout.slot(1)} (local.get $cell)))
+          (br $more)))
+      (local.set $array (call $array_new (local.get $length) (local.get $desc)))
+      (local.set $to (i32.add (local.get $array) (i32.const #{BYTES})))
+      (block $end
+        (loop $more
+          (br_if $end (i32.eqz (local.get $list)))
+          (local.set $part (i32.load offset=#{Layout.slot(0)} (local.get $list)))
+          (local.set $size
+            (i32.shl (i32.load offset=#{LENGTH} (local.get $part)) (i32.const 3)))
+          (memory.copy (local.get $to)
+            (i32.add (local.get $part) (i32.const #{BYTES})) (local.get $size))
+          (local.set $to (i32.add (local.get $to) (local.get $size)))
+          (local.set $list (i32.load offset=#{Layout.slot(1)} (local.get $list)))
+          (br $more)))
+      (call $dup_elements (local.get $array))
+      (local.get $array))
+    """,
+  )
+}

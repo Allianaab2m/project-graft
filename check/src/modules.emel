@@ -4,9 +4,13 @@
 ##
 ## Each file is one module, named by its path from the root: `src/http/client.emel` is
 ## `Http.Client`.
+import IntMap
+import IntMap.{IntMap}
 import Std.FileSystem.{FileSystem}
 import Std.Map.{Map}
 import Std.Path
+import Table
+import Table.{Table}
 
 ## A module name's segments: `["Http", "Client"]`.
 pub type ModuleData(name: List[String], file: String)
@@ -16,13 +20,21 @@ pub type ModuleData(name: List[String], file: String)
 ## that name points to: a core module hides a source module of the same name. A dependency's
 ## modules are under a root name unique in the map (`Check.Hir`).
 pub type ModuleMap(
-  modules: List[ModuleData],
+  modules: Table[ModuleData],
   by_name: Map[String, Int],
+  ## The core modules are the ones from `core_from` to before `core_to`.
   core_from: Int,
+  core_to: Int,
+  ## The project's modules under the test root.
+  tests: IntMap[Bool],
   packages: List[Package],
-  package_of: Map[Int, Int],
+  package_of: IntMap[Int],
   ## The root names the project's `[dependencies]` give their Pomes.
   project_deps: Map[String, Int],
+  ## The root names the project's `[dev-dependencies]` give theirs. Only the test root sees them.
+  project_dev_deps: Map[String, Int],
+  ## The experimental features enabled for each module (`[intro.experimental]`).
+  features: IntMap[List[String]],
 )
 
 ## A Pome the project depends on (spec 4.7). Its modules import each other by their names inside
@@ -36,6 +48,19 @@ pub type Package(
   ## `src/lib.emel`: the module the root name itself names.
   lib: Option[Int],
   deps: Map[String, Int],
+  ## Whether `[external] allow` of the project names it (`[module.pome]`).
+  external_allowed: Bool,
+  hosts: HostRoot,
+)
+
+## A source root, whose files that `@external` names go to `out` in the output (`[target.js]`).
+pub type HostRoot(
+  source: String,
+  ## Relative to the output directory.
+  out: String,
+  ## Every file of the root that is not a source goes there, so that a host file can import its neighbours.
+  ## Not for a single file, whose directory may be anything.
+  is_whole: Bool,
 )
 
 ## A diagnostic of collecting: on a file or directory, without a range.
@@ -46,7 +71,18 @@ pub fn display(name: List[String]) -> String {
 }
 
 pub fn empty() -> ModuleMap {
-  ModuleMap([], Map.empty(), -1, [], Map.empty(), Map.empty())
+  ModuleMap(
+    Table.empty(),
+    Map.empty(),
+    -1,
+    -1,
+    IntMap.empty(),
+    [],
+    IntMap.empty(),
+    Map.empty(),
+    Map.empty(),
+    IntMap.empty(),
+  )
 }
 
 pub fn get(map: ModuleMap, index: Int) -> Option[ModuleData] {
@@ -59,14 +95,15 @@ pub fn lookup(map: ModuleMap, name: List[String]) -> Option[Int] {
 
 ## The module an import path in `importer` names (`lookup_from`, spec 4.7): a module of the
 ## importer's own Pome, else a module of one of its dependencies under the root name it gave
-## them, else a bundled core module. Dependencies of dependencies are not visible.
+## them, else a bundled core module. Dependencies of dependencies are not visible, nor are the
+## modules under `Rootstock` outside the bundled sources.
 pub fn lookup_from(map: ModuleMap, importer: Int, name: List[String]) -> Option[Int] {
   package = map.package_of.get(importer).and_then(|p| map.packages.get(p))
   own = package match {
     Some(p) -> p.local.get(display(name))
     None -> lookup(map, name) match {
-      Some(id) if !map.package_of.contains(id) -> Some(id)
-      _                                        -> None
+      Some(id) where visible_own(map, importer, id) -> Some(id)
+      _                                             -> None
     }
   }
   own match {
@@ -75,21 +112,81 @@ pub fn lookup_from(map: ModuleMap, importer: Int, name: List[String]) -> Option[
       dependency = name.head().and_then(|first| {
         package match {
           Some(p) -> p.deps.get(first)
-          None    -> map.project_deps.get(first)
+          None -> map.project_deps.get(first) match {
+            None where map.tests.contains(importer) -> map.project_dev_deps.get(first)
+            found                                   -> found
+          }
         }
       })
       dependency.and_then(|d| map.packages.get(d)) match {
         Some(dep) -> name.drop(1) match {
-          []                                        -> dep.lib
-          [only] if only == "Lib" || only == "Main" -> None
-          rest                                      -> dep.local.get(display(rest))
+          []                                           -> dep.lib
+          [only] where only == "Lib" || only == "Main" -> None
+          rest                                         -> dep.local.get(display(rest))
         }
         None -> lookup(map, name) match {
-          Some(id) if is_core(map, id) -> Some(id)
-          _                            -> None
+          Some(id) where is_core(map, id) && can_see(map, importer, id) -> Some(id)
+          _                                                             -> None
         }
       }
     }
+  }
+}
+
+## Whether a module of the project itself, or of the core, is visible from another. The modules of
+## the test root are visible only from the test root (spec 13.1).
+fn visible_own(map: ModuleMap, importer: Int, id: Int) -> Bool {
+  (!map.package_of.contains(id)
+    && (map.tests.contains(importer) || !map.tests.contains(id))
+    && can_see(map, importer, id))
+}
+
+## Whether an import that `lookup_from` does not find names a module only the test root may import
+## (E2010).
+pub fn is_test_only(map: ModuleMap, importer: Int, name: List[String]) -> Bool {
+  (!map.package_of.contains(importer)
+    && !map.tests.contains(importer)
+    && (
+      lookup(map, name).map(|id| map.tests.contains(id)).or(False)
+        || name.head().map(|first| map.project_dev_deps.contains(first)).or(False)
+    ))
+}
+
+## Whether `module` exists for `importer`, as far as the modules under `Rootstock` go: only the
+## bundled core and std see those (`[module.resolution]`).
+fn can_see(map: ModuleMap, importer: Int, module: Int) -> Bool {
+  !is_rootstock(map, module) || is_core(map, importer)
+}
+
+## Whether a module is a bundled one under `Rootstock` (`[lib.layers]`).
+pub fn is_rootstock(map: ModuleMap, index: Int) -> Bool {
+  is_core(map, index) && get(map, index).map(|d| is_under_rootstock(d.name)).or(False)
+}
+
+pub fn is_under_rootstock(name: List[String]) -> Bool {
+  name match {
+    [first, _, ..] -> first == ROOTSTOCK
+    _              -> False
+  }
+}
+
+pub fn features_of(map: ModuleMap, index: Int) -> List[String] {
+  map.features.get(index).or([])
+}
+
+pub fn has_feature(map: ModuleMap, index: Int, name: String) -> Bool {
+  features_of(map, index).any(|f| f == name)
+}
+
+## Sets the features of the project's modules, or of those of a dependency.
+pub fn set_features(map: ModuleMap, package: Option[Int], names: List[String]) -> ModuleMap {
+  if names.is_empty() {
+    map
+  } else {
+    set = map.modules.fold(map.features, |acc, i, _| {
+      if !is_core(map, i) && map.package_of.get(i) == package { acc.insert(i, names) } else { acc }
+    })
+    ModuleMap(features: set, ..map)
   }
 }
 
@@ -98,23 +195,31 @@ pub fn is_dependency(map: ModuleMap, index: Int) -> Bool {
   map.package_of.contains(index)
 }
 
+## The dependency that a module belongs to.
+pub fn package_with(map: ModuleMap, index: Int) -> Option[Package] {
+  map.package_of.get(index).and_then(|id| map.packages.get(id))
+}
+
 ## Adds the modules of a dependency whose source root is `root` (its `src`). Their internal names
 ## are under `preferred`, or under `preferred` with a number when another module already starts
 ## with that name. `src/main.emel` is not used (spec 4.7).
 pub fn add_package(
   map: ModuleMap,
   name: String,
+  version: String,
   preferred: String,
   root: String,
+  external_allowed: Bool,
 ) -> (ModuleMap, Int, List[FileDiagnostic]) uses { FileSystem } {
   (collected, diagnostics) = collect(root, False)
-  taken = |r: String| map.modules.any(|m| m.name.head() == Some(r))
+  taken = |r: String| map.modules.fold(False, |found, _, m| found || m.name.head() == Some(r))
   internal = List.range(1, 100).map(|n| if n == 1 { preferred } else { "#{preferred}#{n}" }).find(
     |r| !taken(r),
   ).or(preferred)
   id = map.packages.length()
-  start = Package(name, internal, Map.empty(), None, Map.empty())
-  (next, package) = collected.modules.fold((map, start), |(m, p), data| {
+  hosts = HostRoot(root, "emela_pomes/#{name}@#{version}", True)
+  start = Package(name, internal, Map.empty(), None, Map.empty(), external_allowed, hosts)
+  (next, package) = collected.modules.fold((map, start), |(m, p), _, data| {
     is_lib = data.name == ["Lib"]
     if data.name == ["Main"] {
       (m, p)
@@ -132,6 +237,32 @@ pub fn add_package(
     }
   })
   (ModuleMap(packages: next.packages.append([package]), ..next), id, diagnostics)
+}
+
+## The first segments of the names of the project's own modules.
+pub fn own_roots(map: ModuleMap) -> List[String] {
+  map.modules.fold([], |acc: List[String], i, m| {
+    if is_core(map, i) || map.package_of.contains(i) {
+      acc
+    } else {
+      m.name.head().map(|n| [n, ..acc]).or(acc)
+    }
+  })
+}
+
+## The first segments of the names, inside the Pome, of the modules of the package `id`.
+pub fn package_roots(map: ModuleMap, id: Int) -> List[String] {
+  map.packages.get(id).map(|p| p.local.keys().filter_map(|n| n.split(".").head())).or([])
+}
+
+## Whether a root name belongs to the bundled library: `Std`, `Rootstock`, or a core module.
+pub fn is_reserved_root(name: String) -> Bool {
+  [STD, ROOTSTOCK, PRELUDE].any(|n| n == name) || CORE.any(|(module, _)| module == name)
+}
+
+## The root names the project's `[dev-dependencies]` give their Pomes.
+pub fn set_dev_dependencies(map: ModuleMap, deps: List[(String, Int)]) -> ModuleMap {
+  ModuleMap(project_dev_deps: deps.fold(map.project_dev_deps, |m, (n, d)| m.insert(n, d)), ..map)
 }
 
 ## The root names a Pome (`None` for the project) gives its dependencies.
@@ -156,14 +287,14 @@ pub fn set_dependencies(
 }
 
 pub fn is_core(map: ModuleMap, index: Int) -> Bool {
-  map.core_from >= 0 && index >= map.core_from
+  index >= map.core_from && index < map.core_to
 }
 
 fn insert(map: ModuleMap, data: ModuleData) -> (ModuleMap, Int) {
-  index = map.modules.length()
+  index = map.modules.size()
   (
     ModuleMap(
-      modules: map.modules.append([data]),
+      modules: map.modules.push(data),
       by_name: map.by_name.insert(display(data.name), index),
       ..map,
     ),
@@ -228,26 +359,38 @@ pub fn is_type_name(name: String) -> Bool {
 
 const PRELUDE = "Prelude"
 const STD = "Std"
+const ROOTSTOCK = "Rootstock"
 
-type Collected(map: ModuleMap, diagnostics: List[FileDiagnostic])
+## In the test root, `main.emel` and `lib.emel` are reserved at the top.
+type Collected(map: ModuleMap, diagnostics: List[FileDiagnostic], test_root: Bool)
 
 ## The modules under `root` and the diagnostics of their names. With `shallow`, only the files
 ## directly under `root` (a single file's directory).
 pub fn collect(root: String, shallow: Bool) -> (ModuleMap, List[FileDiagnostic])
   uses { FileSystem } {
-  done = walk(root, [], shallow, Collected(empty(), []))
+  done = walk(root, [], shallow, Collected(empty(), [], False))
   (done.map, done.diagnostics.reverse())
+}
+
+## Adds the project's modules under the test root (spec 4.1). They share the module names with the
+## source root: a name in both is a duplicate.
+pub fn add_test_root(map: ModuleMap, root: String) -> (ModuleMap, List[FileDiagnostic])
+  uses { FileSystem } {
+  before = map.modules.size()
+  done = walk(root, [], False, Collected(map, [], True))
+  tests = List.range(before, done.map.modules.size()).fold(map.tests, |acc, i| acc.insert(i, True))
+  (ModuleMap(tests:, ..done.map), done.diagnostics.reverse())
 }
 
 ## Diagnostics newest first.
 fn walk(dir: String, prefix: List[String], shallow: Bool, acc: Collected) -> Collected
   uses { FileSystem } {
-  fs = use FileSystem
+  fs <- FileSystem
   # The current directory is "" so that its files are joined without a `./`.
   listed = if dir == "" { "." } else { dir }
   Some(fs.list_directory(listed)) escape { _ -> None } match {
     None -> Collected(
-      diagnostics: [FileDiagnostic("E0902", dir, "cannot read directory"), ..acc.diagnostics],
+      diagnostics: [FileDiagnostic("E9002", dir, "cannot read directory"), ..acc.diagnostics],
       ..acc,
     )
     Some(names) -> names.fold(acc, |a, name| {
@@ -273,12 +416,18 @@ fn report(acc: Collected, code: String, path: String, message: String) -> Collec
 fn directory(path: String, name: String, prefix: List[String], acc: Collected) -> Collected
   uses { FileSystem } {
   to_type_name(name) match {
-    # `std/` at the root is reserved for the bundled std modules (spec 4.1, 15.2).
-    Converted(segment) if prefix.is_empty() && segment == STD -> {
-      report(acc, "E0203", path, "module name `Std` is reserved")
+    # `std/` and `rootstock/` at the root are reserved for the bundled modules (`[module.name]`,
+    # `[lib.layers]`).
+    Converted(segment) where prefix.is_empty() && (segment == STD || segment == ROOTSTOCK) -> {
+      report(acc, "E2002", path, "module name `#{segment}` is reserved")
     }
     Converted(segment) -> walk(path, prefix.append([segment]), False, acc)
-    NotConverted(why)  -> report(acc, "E0202", path, "invalid directory name `#{name}`: #{why}")
+    NotConverted(why) -> report(
+      acc,
+      "E2001",
+      path,
+      "directory name `#{name}` cannot be a module name: #{why}",
+    )
   }
 }
 
@@ -287,14 +436,28 @@ fn file(path: String, name: String, prefix: List[String], acc: Collected) -> Col
     name.code_points().take(name.code_points().length() - 5).filter_map(String.from_code_point),
   )
   to_type_name(stem) match {
-    NotConverted(why) -> report(acc, "E0201", path, "invalid file name `#{stem}`: #{why}")
+    NotConverted(why) -> report(
+      acc,
+      "E2001",
+      path,
+      "file name `#{stem}` cannot be a module name: #{why}",
+    )
     Converted(segment) -> {
       module = prefix.append([segment])
-      if prefix.is_empty() && (segment == PRELUDE || segment == STD) {
-        report(acc, "E0203", path, "module name `#{display(module)}` is reserved")
+      reserved = if acc.test_root {
+        [PRELUDE, STD, ROOTSTOCK, "Main", "Lib"]
+      } else {
+        [PRELUDE, STD, ROOTSTOCK]
+      }
+      if prefix.is_empty() && reserved.any(|r| r == segment) {
+        report(acc, "E2002", path, "module name `#{display(module)}` is reserved")
       } else {
         lookup(acc.map, module) match {
-          Some(_) -> report(acc, "E0204", path, "module `#{display(module)}` is defined twice")
+          Some(i) -> {
+            first = get(acc.map, i).map(|d| d.file).or("")
+            message = "duplicate module `#{display(module)}` (already defined by `#{first}`)"
+            report(acc, "E2003", path, message)
+          }
           None -> {
             (map, _) = insert(acc.map, ModuleData(module, path))
             Collected(map:, ..acc)
@@ -314,11 +477,20 @@ pub const CORE = [
   ("Prelude", "core/prelude.emel"),
   ("List", "core/list.emel"),
   ("Option", "core/option.emel"),
+  ("Result", "core/result.emel"),
   ("String", "core/string.emel"),
   ("Int", "core/int.emel"),
   ("Int64", "core/int64.emel"),
+  ("UInt8", "core/uint8.emel"),
+  ("UInt", "core/uint.emel"),
+  ("UInt64", "core/uint64.emel"),
   ("Float", "core/float.emel"),
   ("Bool", "core/bool.emel"),
+  ("Rootstock.Repr", "rootstock/repr.emel"),
+  ("Rootstock.Kernel", "rootstock/kernel.emel"),
+  ("Rootstock.Line", "rootstock/line.emel"),
+  ("Rootstock.Scheduler", "rootstock/scheduler.emel"),
+  ("Rootstock.Runtime", "rootstock/runtime.emel"),
   ("Std.Array", "std/array.emel"),
   ("Std.Bytes", "std/bytes.emel"),
   ("Std.Duration", "std/duration.emel"),
@@ -341,47 +513,52 @@ pub const CORE = [
   ("Std.Http", "std/http.emel"),
   ("Std.Path", "std/path.emel"),
   ("Std.FileSystem", "std/file_system.emel"),
+  ("Std.Tcp", "std/tcp.emel"),
   ("Std.Platform", "std/platform.emel"),
   ("Std.Cause", "std/cause.emel"),
-  ("Std.Deferred", "std/deferred.emel"),
   ("Std.Semaphore", "std/semaphore.emel"),
   ("Std.Queue", "std/queue.emel"),
+  ("Std.Generator", "std/generator.emel"),
+  ("Std.Seq", "std/seq.emel"),
   ("Std.Exit", "std/exit.emel"),
-  ("Std.Fiber", "std/fiber.emel"),
+  ("Std.Task", "std/task.emel"),
 ]
 
 ## The virtual path of a core module in diagnostics: `<core>/list.emel` for `List`,
-## `<core>/std/console.emel` for `Std.Console` (segments become directories, CamelCase becomes
-## snake_case).
+## `<core>/std/console.emel` for `Std.Console` (segments become directories, and an inner capital
+## that follows a small letter or a digit gets a `_`: `UInt8` is `uint8`).
 pub fn core_path(module: String) -> String {
   segments = module.split(".").map(snake)
   Path.join("<core>", String.join(segments, "/")) |> String.append(".emel")
 }
 
 fn snake(segment: String) -> String {
-  segment.code_points().enumerate().map(|(i, c)| {
-    if c >= 0x41 && c <= 0x5A {
-      lower = String.from_code_point(c + 0x20).or("")
-      if i > 0 { "_#{lower}" } else { lower }
+  is_upper = |c: Int| c >= 0x41 && c <= 0x5A
+  start: (List[Int], Bool) = ([], False)
+  (out, _) = segment.code_points().fold(start, |(acc, after_small), c| {
+    if is_upper(c) {
+      (if after_small { [c + 0x20, 0x5F, ..acc] } else { [c + 0x20, ..acc] }, False)
     } else {
-      String.from_code_point(c).or("")
+      ([c, ..acc], True)
     }
-  }) |> String.concat
+  })
+  String.concat(out.reverse().filter_map(String.from_code_point))
 }
 
 ## Adds the core modules after the collected ones. A source module with the name of a core module
 ## is hidden, and gets a reserved-name diagnostic.
 pub fn add_core(map: ModuleMap) -> (ModuleMap, List[FileDiagnostic]) {
-  start = ModuleMap(core_from: map.modules.length(), ..map)
-  CORE.fold((start, []), |(m, found), (module, _)| {
+  start = ModuleMap(core_from: map.modules.size(), ..map)
+  (filled, diagnostics) = CORE.fold((start, []), |(m, found), (module, _)| {
     name = module.split(".")
     shadowed = lookup(m, name) match {
       Some(i) -> get(m, i).map(|d| {
-        FileDiagnostic("E0203", d.file, "module name `#{module}` is reserved")
+        FileDiagnostic("E2002", d.file, "module name `#{module}` is reserved")
       })
       None -> None
     }
     (next, _) = insert(m, ModuleData(name, core_path(module)))
     (next, shadowed.map(|d| found.append([d])).or(found))
   })
+  (ModuleMap(core_to: filled.modules.size(), ..filled), diagnostics)
 }

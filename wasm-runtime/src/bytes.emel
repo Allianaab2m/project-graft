@@ -1,0 +1,131 @@
+## The functions of `Bytes`. A Bytes is held as a String, but its bytes need not be UTF-8.
+import Entry
+import Entry.{Entry}
+import Layout
+import Layout.{BYTES, LENGTH}
+
+pub fn entries() -> List[Entry] {
+  [from_list(), to_list(), get(), slice(), concat(), same()]
+}
+
+## `bytes_from_list(list) -> option`: `None` if a number is not from 0 to 255.
+fn from_list() -> Entry {
+  Entry.code(
+    "bytes_from_list",
+    ["none", "new_string", "wrap", "some_ref"],
+    """
+    (func $bytes_from_list (param $list i32) (result i32)
+      (local $cell i32) (local $length i32) (local $bytes i32) (local $to i32)
+      (local.set $cell (local.get $list))
+      (block $end
+        (loop $more
+          (br_if $end (i32.eqz (local.get $cell)))
+          (if (i32.gt_u (i32.load offset=#{Layout.slot(0)} (local.get $cell)) (i32.const 255))
+            (then (return (global.get $none))))
+          (local.set $length (i32.add (local.get $length) (i32.const 1)))
+          (local.set $cell (i32.load offset=#{Layout.slot(1)} (local.get $cell)))
+          (br $more)))
+      (local.set $bytes (call $new_string (local.get $length)))
+      (local.set $to (local.get $bytes))
+      (block $end
+        (loop $more
+          (br_if $end (i32.eqz (local.get $list)))
+          (i32.store8 offset=#{BYTES} (local.get $to)
+            (i32.load offset=#{Layout.slot(0)} (local.get $list)))
+          (local.set $to (i32.add (local.get $to) (i32.const 1)))
+          (local.set $list (i32.load offset=#{Layout.slot(1)} (local.get $list)))
+          (br $more)))
+      (call $wrap (i64.extend_i32_u (local.get $bytes)) (global.get $some_ref)))
+    """,
+  )
+}
+
+## `bytes_to_list(bytes) -> list`: made from the end.
+fn to_list() -> Entry {
+  Entry.code(
+    "bytes_to_list",
+    ["cons", "cons_val"],
+    """
+    (func $bytes_to_list (param $bytes i32) (result i32)
+      (local $at i32) (local $list i32)
+      (local.set $at
+        (i32.add (local.get $bytes) (i32.load offset=#{LENGTH} (local.get $bytes))))
+      (block $end
+        (loop $more
+          (br_if $end (i32.eq (local.get $at) (local.get $bytes)))
+          (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+          (local.set $list (call $cons
+            (i64.load8_u offset=#{BYTES} (local.get $at))
+            (local.get $list)
+            (global.get $cons_val)))
+          (br $more)))
+      (local.get $list))
+    """,
+  )
+}
+
+## `bytes_get(bytes, index) -> option`
+fn get() -> Entry {
+  Entry.code(
+    "bytes_get",
+    ["none", "wrap", "some_val"],
+    """
+    (func $bytes_get (param $bytes i32) (param $index i32) (result i32)
+      (if (i32.or
+          (i32.lt_s (local.get $index) (i32.const 0))
+          (i32.ge_u (local.get $index) (i32.load offset=#{LENGTH} (local.get $bytes))))
+        (then (return (global.get $none))))
+      (call $wrap
+        (i64.load8_u offset=#{BYTES} (i32.add (local.get $bytes) (local.get $index)))
+        (global.get $some_val)))
+    """,
+  )
+}
+
+## `bytes_slice(bytes, from, to) -> bytes`: the same ones, counted once more, if it is all of them.
+## The positions are clamped; no bytes if `from` is not less than `to`.
+fn slice() -> Entry {
+  Entry.code(
+    "bytes_slice",
+    ["clamp", "dup", "substring"],
+    """
+    (func $bytes_slice (param $bytes i32) (param $from i32) (param $to i32) (result i32)
+      (local $size i32)
+      (local.set $size (i32.load offset=#{LENGTH} (local.get $bytes)))
+      (local.set $from (call $clamp (local.get $from) (local.get $size)))
+      (local.set $to (call $clamp (local.get $to) (local.get $size)))
+      (if (i32.eq (local.get $size) (i32.sub (local.get $to) (local.get $from))) (then
+        (call $dup (local.get $bytes))
+        (return (local.get $bytes))))
+      (call $substring (local.get $bytes) (local.get $from)
+        (select (local.get $to) (local.get $from)
+          (i32.gt_u (local.get $to) (local.get $from)))))
+    """,
+  )
+}
+
+## `bytes_concat(list) -> bytes`
+fn concat() -> Entry {
+  Entry.code(
+    "bytes_concat",
+    ["string_join", "empty_text"],
+    """
+    (func $bytes_concat (param $list i32) (result i32)
+      (call $string_join (local.get $list) (global.get $empty_text)))
+    """,
+  )
+}
+
+## `bytes_same(bytes) -> bytes`: the same object, counted once more. For `encode_utf8`, and for
+## `decode_utf8` of bytes that are known to be UTF-8.
+fn same() -> Entry {
+  Entry.code(
+    "bytes_same",
+    ["dup"],
+    """
+    (func $bytes_same (param $bytes i32) (result i32)
+      (call $dup (local.get $bytes))
+      (local.get $bytes))
+    """,
+  )
+}

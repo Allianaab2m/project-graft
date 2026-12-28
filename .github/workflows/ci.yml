@@ -28,16 +28,16 @@ jobs:
       - uses: bytecodealliance/actions/wasmtime/setup@v1
         with:
           version: 49.0.3
-      # The Pomes of this repository: syntax, fmt, check, core and js, and the root with the
-      # command line.
+      # The Pomes of this repository: syntax, fmt, check, core, js, lir, c, wasm-runtime and wasm, and the root with
+      # the command line.
       - name: Install, format and check each Pome
         run: |
-          for pome in syntax fmt check core js .; do
+          for pome in syntax fmt check core js lir c wasm-runtime wasm-runtime/programs wasm .; do
             (cd "$pome" && emela pome install && emela fmt --check && emela check)
           done
       - name: Test each Pome on js, native and wasm
         run: |
-          for pome in syntax fmt check; do
+          for pome in syntax fmt check lir c wasm-runtime; do
             for target in js native wasm; do
               out="$(cd "$pome" && emela test --target "$target")"
               echo "$out"
@@ -49,48 +49,49 @@ jobs:
             done
           done
 
-  # Every .emel of emela-lang/emela, at the tag of the release Graft is built with:
-  # - M1: lexes into tokens that concatenate back to the file
-  # - Graft's tokens, syntax tree and formatted output equal those of the reference implementation
-  #   (tools/oracle), except for scripts/known-differences.txt
+      - name: Run the wasm runtime
+        run: scripts/wasm-runtime.py
+
+  # Graft against the reference implementation, which is built from the commit in scripts/reference.txt: the
+  # version of the language that Graft follows may not be released yet.
   corpus:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - id: version
-        name: Read the emela version from Pome.toml
-        run: echo "emela=$(sed -n 's/^emela = "\(.*\)"$/\1/p' Pome.toml)" >> "$GITHUB_OUTPUT"
+      - id: reference
+        run: echo "commit=$(cat scripts/reference.txt)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: emela-lang/emela
-          ref: v${{ steps.version.outputs.emela }}
+          ref: ${{ steps.reference.outputs.commit }}
           path: corpus/emela
-      - uses: emela-lang/setup-emela@v1
-        with:
-          version: ${{ steps.version.outputs.emela }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install
-        run: emela pome install
-      - name: Round-trip the corpus
-        run: scripts/roundtrip.sh corpus/emela
-      - name: Check that the oracle is built from the same release
-        run: |
-          tag='tag = "v${{ steps.version.outputs.emela }}"'
-          if ! grep -qF "$tag" tools/oracle/Cargo.toml; then
-            echo "::error file=tools/oracle/Cargo.toml::emela-syntax must be at $tag, as emela in Pome.toml"
-            exit 1
-          fi
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: 49.0.3
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tools/oracle
-      - name: Compare tokens with the reference
-        run: scripts/compare.sh tokens corpus/emela
-      - name: Compare syntax trees with the reference
-        run: scripts/compare.sh tree corpus/emela
-      - name: Compare formatted output with the reference
-        run: scripts/compare.sh fmt corpus/emela
-      - name: Compare check diagnostics with the reference (M3)
-        run: scripts/check.sh corpus/emela
+          workspaces: corpus/emela
+      - name: Build the reference
+        run: |
+          cargo build --release --manifest-path corpus/emela/Cargo.toml -p emela-cli --bin emela
+          echo "$PWD/corpus/emela/target/release" >> "$GITHUB_PATH"
+      # In the project of Graft, `emela` would refuse the files of the checkout as outside of `src`.
+      - name: Copy the checkout out of the project
+        run: |
+          mkdir "$RUNNER_TEMP/reference"
+          rsync -a --exclude target --exclude .git corpus/emela "$RUNNER_TEMP/reference/"
+          echo "CHECKOUT=$RUNNER_TEMP/reference/emela" >> "$GITHUB_ENV"
+      - name: Install and build Graft
+        run: |
+          emela pome install
+          emela build --target native .
+      - name: Compare the syntax, the format, the diagnostics and the programs
+        run: GRAFT=target/emela/native/main scripts/compare.py "$CHECKOUT" syntax fmt check run run-native run-wasm types low -j 4
+      - name: Compare on inputs made at random
+        run: GRAFT=target/emela/native/main scripts/compare.py "$CHECKOUT" mutants reflow -j 4
+      - name: Build Graft with Graft
+        run: scripts/compare.py "$CHECKOUT" selfhost selfhost-native selfhost-wasm
