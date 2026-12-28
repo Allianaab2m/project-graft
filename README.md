@@ -34,7 +34,7 @@ are in its `test/`.
 | `check/` | `Check` | Modules and dependencies, HIR, name resolution and types (`Pipeline` runs them) |
 | `core/` | `Core` | The Core IR and lowering from the typed HIR |
 | `js/` | `Js` | The JS output of the Core IR |
-| `lir/` | `Lir` | The low IR for native and wasm: the order of evaluation, branches, failures, defects, closures and reference counts written out |
+| `lir/` | `Lir` | The low IR for native and wasm: the order of evaluation, branches, failures, defects, closures, reference counts and what a function keeps while it waits written out |
 | `c/` | `Native` | The C output of the low IR |
 | `wasm-runtime/` | `WasmRuntime` | The runtime of the wasm target, as WAT, and the assembly of a component. Nothing uses it yet |
 | `.` | | The command line, `src/main.emel` |
@@ -100,14 +100,14 @@ Compared with `emela` at the commit in `scripts/reference.txt` (2026-12-27):
 | Stage | Same | Differ | Known differences | Not compared |
 |---|---|---|---|---|
 | `syntax`, `fmt` | 554 files each | 0 | 0 | 0 |
-| `check` | 3,097 programs and projects | 0 | 0 | 0 |
-| `run` | 1,035 programs | 0 | 1 | 468 |
-| `run-native` | 777 programs | 0 | 1 | 726 |
+| `check` | 3,098 programs and projects | 0 | 0 | 0 |
+| `run` | 1,035 programs | 0 | 1 | 469 |
+| `run-native` | 1,011 programs | 0 | 1 | 493 |
 | `selfhost` | the JS of Graft built by Graft | 0 | 0 | 0 |
 | `mutants`, `reflow` | 500 inputs each | 0 | 0 | 0 |
 
 `run` leaves out what `emela` does not build for JS and what does not do the same twice (the clock, random
-numbers); `run-native` also what may suspend. The known differences are in `scripts/known-differences.txt`.
+numbers); `run-native` also what needs a C file that is not in the checkout. The known differences are in `scripts/known-differences.txt`.
 
 Times of the native build of Graft, in seconds, the median of 7 runs on an Apple silicon Mac. "Before" is Graft
 at 9f4574a on its own source of then, 34,000 lines; the others are on that of now, 48,000 lines.
@@ -126,8 +126,7 @@ Graft for JS in 0.52 s, so Graft is slower at the same work. The JS that Graft m
 
 What is missing:
 
-- For native, programs that may suspend (anything that waits, and tasks) and `@export(c, ...)`: Graft says so and
-  stops. Nothing is optimized for native yet.
+- Optimizations for native: the C is written as the low IR has it.
 - The target wasm. The low IR is made for it, and the first part of its runtime is there.
 - `emela test`, `emela pome`, `emela doc`, `emela new`, the language server and the REPL-like commands.
 - Downloading dependencies. A Pome is read from `[replace]`, or from the cache that `emela pome install`

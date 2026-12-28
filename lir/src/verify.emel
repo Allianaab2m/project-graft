@@ -9,6 +9,7 @@ import Core.Typing
 import Core.Typing.{Shapes}
 import Explicit
 import Flow.{is_void}
+import Resume
 import Low.{
   AVar,
   Again,
@@ -31,6 +32,7 @@ import Low.{
   Operand,
   Protect,
   Repeat,
+  Resumable,
   Return,
   Seq,
   Stmt,
@@ -59,6 +61,8 @@ type St(problems: List[String], defined: Map[String, Bool], at: String)
 
 ## What the code being checked can see.
 type Scope(
+  ## Whether the function may wait.
+  suspends: Bool,
   vars: Map[String, Type],
   ## Blocks → the variable for their value; loops → the types of their variables.
   blocks: Map[String, Option[Var]],
@@ -90,7 +94,7 @@ fn problem(text: String) -> () uses { State[St] } {
 fn function(c: Cx, f: Function) -> () uses { State[St] } {
   state <- State[St]
   state.set(St(defined: Map.empty(), at: f.name, ..state.get()))
-  start = Scope(Map.empty(), Map.empty(), Map.empty(), f.ret)
+  start = Scope(f.suspends, Map.empty(), Map.empty(), Map.empty(), f.ret)
   scope = f.params.fold(start, define)
   f.body match {
     Host(..)    -> ()
@@ -176,6 +180,10 @@ fn agree(c: Cx, wants: List[Type], args: List[Operand], what: String) -> () uses
   )
 }
 
+fn is_before_explicit(c: Cx) -> Bool {
+  c.module.stage == Flow || c.module.stage == Lifted
+}
+
 fn never_yields(s: Seq, what: String) -> () uses { State[St] } {
   s.end match {
     Yield(_) -> problem("#{what} goes on")
@@ -192,6 +200,21 @@ fn statement(c: Cx, scope: Scope, x: Stmt) -> Scope uses { State[St] } {
   x match {
     Let(dst, v, lands) -> {
       value(c, scope, dst, v)
+      waits = Resume.may_suspend(v)
+      if waits && !scope.suspends { problem("waits in a function that does not suspend") }
+      if c.module.stage == Resumable && waits != lands.saved.is_some() {
+        problem("what is kept while a value waits is not known")
+      }
+      lands.saved.or([]).each(|k| seen(scope, AVar(k)))
+      # After it, only what was kept is there.
+      scope = lands.saved match {
+        Some(kept) -> {
+          none: Map[String, Type] = Map.empty()
+          Scope(vars: kept.fold(none, |m, k| m.insert(k.name, k.ty)), ..scope)
+        }
+        None -> scope
+      }
+      add = |dst: Option[Var]| dst.map(|d| define(scope, d)).or(scope)
       is_early = c.module.stage == Flow || c.module.stage == Lifted
       lands.failure match {
         Never    -> ()
@@ -242,7 +265,7 @@ fn statement(c: Cx, scope: Scope, x: Stmt) -> Scope uses { State[St] } {
       add(dst)
     }
     Protect(dst, body, cleanup, _) -> {
-      if c.module.stage == Low.Explicit || c.module.stage == Counted {
+      if !is_before_explicit(c) {
         problem("a cleanup that was not copied")
       }
       sequence(c, scope, body, dst)
@@ -250,7 +273,9 @@ fn statement(c: Cx, scope: Scope, x: Stmt) -> Scope uses { State[St] } {
       add(dst)
     }
     _ -> {
-      if c.module.stage != Counted { problem("a reference is counted before its stage") }
+      if c.module.stage != Counted && c.module.stage != Resumable {
+        problem("a reference is counted before its stage")
+      }
       scope
     }
   }
@@ -278,10 +303,10 @@ fn value(c: Cx, scope: Scope, dst: Option[Var], v: Value) -> () uses { State[St]
       if !is_flow { problem("a function as a value after lifting") }
       if !c.functions.contains(name) { problem("the function `#{name}` is not there") }
     }
-    VClosure(params, ret, body, _) -> {
+    VClosure(params, ret, body, suspends) -> {
       if !is_flow { problem("a closure after lifting") }
       inside = params.fold(scope, define)
-      whole(c, Scope(ret:, blocks: Map.empty(), loops: Map.empty(), ..inside), body)
+      whole(c, Scope(suspends:, ret:, blocks: Map.empty(), loops: Map.empty(), ..inside), body)
     }
     VRecord(name, _) -> {
       if is_flow { problem("a record before lifting") }

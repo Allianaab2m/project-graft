@@ -1,0 +1,79 @@
+import Std.Bytes.{Bytes}
+
+@external
+type Handle
+
+@export(c, "add")
+fn add(a: Int, b: Int) -> Int {
+  a + b
+}
+
+@export(c, "greet")
+fn greet(name: String) -> String {
+  "hello, #{name}"
+}
+
+@export(c, "is_even")
+fn is_even(n: Int) -> Bool {
+  n % 2 == 0
+}
+
+@export(c, "halve")
+fn halve(n: UInt64) -> UInt64 {
+  n / 2
+}
+
+@export(c, "twice")
+fn twice(b: Bytes) -> Bytes {
+  Bytes.concat([b, b])
+}
+
+@export(c, "keep")
+fn keep(h: Handle) -> Handle {
+  h
+}
+
+@export(c, "tick")
+fn tick() -> () {
+  dbg("tick")
+  ()
+}
+
+@external(c, "./host.c", "later")
+suspend fn later(text: String) -> String
+
+@external(c, "./host.c", "at_once")
+suspend fn at_once(n: Int) -> Int
+
+@external(c, "./host.c", "broken")
+suspend fn broken() -> ()
+
+effect Host {
+  suspend fn text(text: String) -> String
+  suspend fn next(n: Int) -> Int
+  suspend fn give_up() -> ()
+}
+
+handler InC: Host {
+  fn text(text) {
+    later(text)
+  }
+
+  fn next(n) {
+    at_once(n)
+  }
+
+  fn give_up() {
+    broken()
+  }
+}
+
+fn main() {
+  with InC {
+    host <- Host
+    dbg(host.text("a#{1}"))
+    dbg(host.next(1) + String.length(host.text("b")))
+    dbg(Bytes.from_list([1, 171]))
+    host.give_up()
+  }
+}

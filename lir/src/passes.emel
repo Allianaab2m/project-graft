@@ -7,6 +7,7 @@ import Explicit
 import Flow
 import Lift
 import Low.{Module}
+import Resume
 import Verify
 
 ## The module, and what is wrong with it at the stage where the first mistake was found. The mistakes are those
@@ -25,7 +26,13 @@ pub fn build(m: Ir.Module, shapes: Shapes) -> Built {
       if wrong.is_empty() {
         counted = Count.count(explicit)
         unbalanced = Balance.check(counted).map(|p| "balance: #{p}")
-        Built(counted, checked("counted", counted, shapes).append(unbalanced))
+        wrong = checked("counted", counted, shapes).append(unbalanced)
+        if wrong.is_empty() {
+          done = Resume.resumable(counted)
+          Built(done, checked("resumable", done, shapes))
+        } else {
+          Built(counted, wrong)
+        }
       } else {
         Built(explicit, wrong)
       }

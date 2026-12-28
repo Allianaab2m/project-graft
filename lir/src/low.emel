@@ -35,6 +35,8 @@ pub enum Stage {
   Explicit
   ## Each reference is given up exactly once on every way (`Dup`, `Drop`).
   Counted
+  ## A value that may come back suspended says what is kept until it is there (`Lands.saved`).
+  Resumable
 } derive Eq
 
 pub type Var(name: String, ty: Type) derive Eq
@@ -105,7 +107,12 @@ pub enum Stmt {
 pub type Case(ctor: Ctor, body: Seq)
 
 ## Where control goes when a value does not come back as usual.
-pub type Lands(failure: Edge, defect: Option[Seq])
+pub type Lands(
+  failure: Edge,
+  defect: Option[Seq],
+  ## The variables that are needed after a value that may come back suspended. From `Resumable` on.
+  saved: Option[List[Var]],
+)
 
 pub enum Edge {
   ## It does not fail.
@@ -118,7 +125,7 @@ pub enum Edge {
   Handled(err: Var, body: Seq)
 }
 
-pub const STRAIGHT = Lands(Never, None)
+pub const STRAIGHT = Lands(Never, None, None)
 
 pub enum Callee {
   Direct(function: String)

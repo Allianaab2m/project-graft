@@ -1,11 +1,12 @@
-## Writes `main.c` from the low IR in its last stage (`Counted`), statement by statement. It is compiled with the
+## Writes `main.c` from the low IR in its last stage (`Resumable`), statement by statement. It is compiled with the
 ## runtime of `emela` (`emela_runtime.c`), whose header says how values are held. Follows emela-codegen-c, without
 ## records held by value and other optimisations.
 ##
 ## Every variable is declared at the start of its function, so that a `goto` never passes a declaration. A
 ## sequence that ends with `Yield` runs off its end, where the code after the statement is.
 ##
-## Programs that suspend are not written yet.
+## A function that suspends (`Lir.Resume`) is written as three: `_sm` has the code, and begins with a jump to where
+## its frame stopped; the function itself enters it without a frame, and `_resume`, which the runtime calls, with one.
 import Std.Map
 import Std.Map.{Map}
 import Std.State
@@ -26,6 +27,7 @@ import Core.Ir.{
   BSub,
   BinOp,
   Ctor,
+  HostExport,
   HostGlobal,
   HostImport,
   HostRef,
@@ -43,7 +45,19 @@ import Core.Ir.{
   UNot,
   VString,
 }
-import Core.Mono.{MArray, MBOOL, MBytes, MEvidence, MNamed, MNever, MPrim, MSTRING, MUNIT, Type}
+import Core.Mono.{
+  MFn,
+  MArray,
+  MBOOL,
+  MBytes,
+  MEvidence,
+  MNamed,
+  MNever,
+  MPrim,
+  MSTRING,
+  MUNIT,
+  Type,
+}
 import Check.Ty.{PFloat, PInt64, PUInt, PUInt64, PUInt8}
 import Lir.Low.{
   ALit,
@@ -149,6 +163,10 @@ type St(
   pad: String,
   ## How the function is left without a value.
   leave: String,
+  ## The function, if it is one that suspends.
+  machine: Option[String],
+  ## Where it goes on, newest first: what the frame keeps, and the variable for the value.
+  resumes: List[(List[Var], Option[Var])],
 )
 
 fn st() -> St uses { State[St] } {
@@ -212,16 +230,13 @@ pub fn emit(m: Module) -> Emitted {
     |all, (i, k)| all.insert(k.name, i),
   )
   c = Cx(names, errors, Map.from_list(m.error_shows), operations(m))
-  start = St([], [], numbers, [], [], [], [], [], empty, [], Map.empty(), "", "")
+  start = St([], [], numbers, [], [], [], [], [], empty, [], Map.empty(), "", "", None, [])
   ((), s) = State.run(start, || {
-    if !m.scheduler.is_empty() || m.functions.any(|f| f.suspends) {
-      problem("a program that may suspend cannot be built for native yet")
-    } else if !m.exports.is_empty() {
-      problem("`@export(c, ...)` cannot be built for native yet")
-    } else {
-      m.functions.each(|f| function(c, f))
-      entry(c, m)
-    }
+    if m.is_service { problem("HTTP services are not supported on target `native` yet") }
+    m.functions.each(|f| function(c, f))
+    scheduler(c, m)
+    m.exports.each(|e| export(c, m, e))
+    entry(c, m)
   })
   text = String.concat(
     [
@@ -231,6 +246,9 @@ pub fn emit(m: Module) -> Emitted {
           own = "static #{signature(c, f, "", False)};\n"
           f.body match {
             Constant(_) -> [own, "static #{signature(c, f, "_init", False)};\n"]
+            Code(_) where f.suspends -> {
+              [own, "static em_word #{c.functions.get(f.name).or("")}_resume(em_ref, em_word);\n"]
+            }
             _           -> [own]
           }
         }),
@@ -255,9 +273,21 @@ fn c_name(c: Cx, f: String) -> String uses { State[St] } {
 
 ## The parameters are `p0` and on, or only their types.
 fn signature(c: Cx, f: Function, role: String, is_named: Bool) -> String {
-  params = f.params.enumerate().map(|(i, p)| {
-    if is_named { "#{c_type(p.ty)} p#{i}" } else { c_type(p.ty) }
-  })
+  signature_after([], c, f, role, is_named)
+}
+
+fn signature_after(
+  first: List[String],
+  c: Cx,
+  f: Function,
+  role: String,
+  is_named: Bool,
+) -> String {
+  params = first.append(
+    f.params.enumerate().map(|(i, p)| {
+      if is_named { "#{c_type(p.ty)} p#{i}" } else { c_type(p.ty) }
+    }),
+  )
   all = if params.is_empty() { "void" } else { commas(params) }
   "#{c_type(f.ret)} #{c.functions.get(f.name).or("")}#{role}(#{all})"
 }
@@ -267,13 +297,19 @@ fn function(c: Cx, f: Function) -> () uses { State[St] } {
   start: Map[String, String] = Map.empty()
   locals = f.params.enumerate().fold(start, |all, (i, p)| all.insert(p.name, "p#{i}"))
   leave = if repr(f.ret) == Void { "return;" } else { "return 0;" }
-  upd(|s| St(locals:, declared: [], labels: no_labels, leave:, ..s))
+  upd(|s| St(locals:, declared: [], labels: no_labels, leave:, machine: None, resumes: [], ..s))
   line("\n/* #{f.name} */")
   f.body match {
     Host(target, params, ret) -> braces(
       "static #{signature(c, f, "", True)}",
       || host(c, f, target, params, ret),
     )
+    Code(s) where f.suspends -> {
+      upd(|t| St(machine: Some(c_name(c, f.name)), ..t))
+      first = ["em_ref em_fr", "em_word em_in"]
+      body(c, "static #{signature_after(first, c, f, "_sm", True)}", s)
+      machine(c, f)
+    }
     Code(s) -> body(c, "static #{signature(c, f, "", True)}", s)
     Constant(s) -> {
       body(c, "static #{signature(c, f, "_init", True)}", s)
@@ -287,7 +323,87 @@ fn body(c: Cx, head: String, s: Seq) -> () uses { State[St] } {
   outer = st().lines
   upd(|t| St(lines: [], ..t))
   nested(|| sequence(c, s, None))
-  upd(|t| St(lines: ["}\n", ..t.lines.append(t.declared).append(["#{head} {\n", ..outer])], ..t))
+  code = st().lines
+  upd(|t| St(lines: [], ..t))
+  if st().machine.is_some() { nested(resume) }
+  upd(|t| {
+    begin = t.lines.append(t.declared).append(["#{head} {\n", ..outer])
+    St(lines: ["}\n", ..code.append(begin)], ..t)
+  })
+}
+
+## The jump to where the frame stopped. What it kept moves back to the variables.
+fn resume() -> () uses { State[St] } {
+  all = st().resumes.reverse()
+  if all.is_empty() {
+    line("(void)em_fr;")
+    line("(void)em_in;")
+  } else {
+    braces(
+      "if (em_fr != NULL)",
+      || braces("switch (em_fr->slots[1].i)", || {
+        all.enumerate().each(
+          |(n, (kept, dst))| braces("case #{n}:", || {
+            kept.enumerate().each(|(i, v)| {
+              line("#{variable(v)} = em_fr->slots[#{i + 3}].#{member(repr(v.ty))};")
+            })
+            line("em_frame_free(em_fr);")
+            dst match {
+              Some(d) -> line("#{variable(d)} = em_in.#{member(repr(d.ty))};")
+              None    -> ()
+            }
+            line("goto r#{n};")
+          }),
+        )
+        line("default: em_unreachable();")
+      }),
+    )
+  }
+}
+
+## After a value that may have come back suspended: the frame, and the place where the function goes on.
+fn suspended(kept: List[Var], dst: Option[Var]) -> () uses { State[St] } {
+  st().machine match {
+    Some(name) -> {
+      n = st().resumes.length()
+      upd(|s| St(resumes: [(kept, dst), ..s.resumes], ..s))
+      slots = [Void, Void, Ref, ..kept.map(|v| repr(v.ty))]
+      desc = described(0, slots, "-1, \"frame\", NULL")
+      braces("if (em_suspending)", || {
+        line("em_ref fr = em_frame_new(#{desc}, #{name}_resume, #{n}, #{kept.length()});")
+        kept.enumerate().each(|(i, v)| {
+          line("fr->slots[#{i + 3}] = #{word(repr(v.ty), variable(v))};")
+        })
+        line("em_frame_push(fr);")
+        line(st().leave)
+      })
+      line("r#{n}:;")
+    }
+    None -> problem("a wait in a function that does not suspend")
+  }
+}
+
+## The ways into a function that suspends.
+fn machine(c: Cx, f: Function) -> () uses { State[St] } {
+  name = c_name(c, f.name)
+  r = repr(f.ret)
+  given = f.params.enumerate().map(|(i, _)| "p#{i}")
+  braces("static #{signature(c, f, "", True)}", || {
+    value = "#{name}_sm(#{commas(["NULL", "(em_word){.l = 0}", ..given])})"
+    line(if r == Void { "#{value};" } else { "return #{value};" })
+  })
+  braces("static em_word #{name}_resume(em_ref fr, em_word in)", || {
+    zeros = f.params.map(|p| if repr(p.ty) == Ref { "NULL" } else { "0" })
+    as_word("#{name}_sm(#{commas(["fr", "in", ..zeros])})", r)
+  })
+}
+
+## Returns the value as a word.
+fn as_word(value: String, r: Repr) -> () uses { State[St] } {
+  line("em_word w;")
+  line("w.l = 0;")
+  line(if r == Void { "#{value};" } else { "w.#{member(r)} = #{value};" })
+  line("return w;")
 }
 
 ## The value of a const, kept by the runtime.
@@ -326,7 +442,7 @@ enum HostTy {
   HUnit
   ## A value of an `@external type`.
   HHandle
-}
+} derive Eq
 
 fn host_type(ty: Type) -> Option[HostTy] {
   ty match {
@@ -391,19 +507,19 @@ fn with_one(all: List[String], x: String) -> List[String] {
   if all.any(|y| y == x) { all } else { [x, ..all] }
 }
 
-fn called(name: String, f: Function, params: List[(String, HostTy)], ret: HostTy) -> ()
-  uses { State[St] } {
-  types = params.map(|(_, t)| {
-    t match {
-      HNumber(ty, _) -> ty
-      HBool          -> "bool"
-      HString        -> "const char *"
-      HBytes         -> "const uint8_t *, size_t"
-      HUnit          -> "void"
-      HHandle        -> "void *"
-    }
-  })
-  result = ret match {
+fn param_type(t: HostTy) -> String {
+  t match {
+    HNumber(ty, _) -> ty
+    HBool          -> "bool"
+    HString        -> "const char *"
+    HBytes         -> "const uint8_t *, size_t"
+    HUnit          -> "void"
+    HHandle        -> "void *"
+  }
+}
+
+fn result_type(t: HostTy) -> String {
+  t match {
     HNumber(ty, _) -> ty
     HBool          -> "bool"
     HString        -> "char *"
@@ -411,6 +527,32 @@ fn called(name: String, f: Function, params: List[(String, HostTy)], ret: HostTy
     HUnit          -> "void"
     HHandle        -> "void *"
   }
+}
+
+## The name in the runtime of what a `suspend fn` of the host is completed with.
+fn completion(t: HostTy, ty: Type) -> String {
+  t match {
+    HBool   -> "EM_HOST_BOOL"
+    HString -> "EM_HOST_STRING"
+    HBytes  -> "EM_HOST_BYTES"
+    HUnit   -> "EM_HOST_UNIT"
+    HHandle -> "EM_HOST_HANDLE"
+    HNumber(..) -> ty match {
+      MPrim(PUInt8)  -> "EM_HOST_UINT8"
+      MPrim(PUInt)   -> "EM_HOST_UINT"
+      MPrim(PUInt64) -> "EM_HOST_UINT64"
+      MPrim(PInt64)  -> "EM_HOST_INT64"
+      MPrim(PFloat)  -> "EM_HOST_FLOAT"
+      _              -> "EM_HOST_INT"
+    }
+  }
+}
+
+fn called(name: String, f: Function, params: List[(String, HostTy)], ret: HostTy) -> ()
+  uses { State[St] } {
+  # A `suspend fn` completes the task that it gets last, now or later.
+  types = params.map(|(_, t)| param_type(t)).append(if f.suspends { ["em_task *"] } else { [] })
+  result = if f.suspends { "void" } else { result_type(ret) }
   once("host #{name}", |_| {
     all = if types.is_empty() { "void" } else { commas(types) }
     upd(|s| St(hosts: ["extern #{result} #{name}(#{all});\n", ..s.hosts], ..s))
@@ -430,6 +572,19 @@ fn called(name: String, f: Function, params: List[(String, HostTy)], ret: HostTy
     }
   })
   value = "#{name}(#{commas(args)})"
+  if f.suspends {
+    line("em_task *task = em_task_new(#{completion(ret, f.ret)}, #{quoted(f.shown)});")
+    # The host may read them until the task is completed.
+    params.each(|(p, t)| if t == HString || t == HBytes { line("em_task_keep(task, #{p});") })
+    line("#{name}(#{commas(args.append(["task"]))});")
+    r = repr(f.ret)
+    line(if r == Void { "em_task_end(task);" } else { "return em_task_end(task).#{member(r)};" })
+  } else {
+    returned(value, f, ret)
+  }
+}
+
+fn returned(value: String, f: Function, ret: HostTy) -> () uses { State[St] } {
   ret match {
     HUnit            -> line("#{value};")
     HNumber(_, bits) -> line("return #{bits}#{value};")
@@ -443,8 +598,143 @@ fn called(name: String, f: Function, params: List[(String, HostTy)], ret: HostTy
 # ---------------------------------------------------------------------------------------------
 # The program
 
+## The functions of the scheduler that the runtime calls, without an evidence table.
+fn scheduler(c: Cx, m: Module) -> () uses { State[St] } {
+  line("")
+  if m.scheduler.is_empty() {
+    line("const em_scheduler *const em_sched = NULL;")
+  } else {
+    fields = m.scheduler.filter_map(|(name, to)| {
+      m.functions.find(|f| f.name == to).map(|f| {
+        own = f.params.enumerate().filter(|(_, p)| p.ty != MEvidence)
+        params = if own.is_empty() {
+          "void"
+        } else {
+          commas(own.map(|(i, p)| "#{c_type(p.ty)} p#{i}"))
+        }
+        args = f.params.enumerate().map(|(i, p)| if p.ty == MEvidence { "NULL" } else { "p#{i}" })
+        braces("static #{c_type(f.ret)} em_sched_#{name}(#{params})", || {
+          value = "#{c_name(c, f.name)}(#{commas(args)})"
+          line(if repr(f.ret) == Void { "#{value};" } else { "return #{value};" })
+        })
+        ".#{name} = em_sched_#{name}"
+      })
+    })
+    line("static const em_scheduler em_sched_functions = {#{commas(fields)}};")
+    line("const em_scheduler *const em_sched = &em_sched_functions;")
+  }
+}
+
+## The C functions of an exported one, a launch each. The arguments and the value go through statics, as the runtime
+## calls a function without either.
+fn export(c: Cx, m: Module, e: HostExport) -> () uses { State[St] } {
+  wrong = |verb: String, ty: Type| ty match {
+    MFn(_) -> {
+      problem(
+        "exported function `#{e.shown}` takes a callback, which target `native` does not support yet",
+      )
+    }
+    _ -> problem("exported function `#{e.shown}` #{verb} a type that cannot cross to C")
+  }
+  types = e.params.map(|(_, t)| {
+    host = host_type(t)
+    if host.is_none() { wrong("takes", t) }
+    host
+  })
+  ret = host_type(e.ret)
+  if ret.is_none() { wrong("returns", e.ret) }
+  (m.functions.find(|f| f.name == e.function), ret) match {
+    (Some(f), Some(to)) where types.all(|t| t.is_some()) -> {
+      # Those without a value are not passed.
+      given = types.filter_map(|t| t).filter(|t| t != HUnit).enumerate()
+      exported(c, f, e, given, to)
+    }
+    _ -> ()
+  }
+}
+
+## The names of the C parameters for a value named `x`, with their types.
+fn c_params(x: String, t: HostTy) -> List[(String, String)] {
+  t match {
+    HBytes -> [("const uint8_t *", "#{x}_data"), ("size_t ", "#{x}_len")]
+    _      -> [("#{param_type(t)} ", x)]
+  }
+}
+
+fn exported(c: Cx, f: Function, e: HostExport, given: List[(Int, HostTy)], ret: HostTy) -> ()
+  uses { State[St] } {
+  name = c_name(c, f.name)
+  shown = quoted(e.shown)
+  given.each(|(i, t)| c_params("#{name}_x#{i}", t).each(|(ty, x)| static("static #{ty}#{x};")))
+  if ret != HUnit { static("static #{result_type(ret)} #{name}_xr;") }
+  line("")
+  braces("static em_word #{name}_launch(void)", || {
+    line("em_word w;")
+    line("w.l = 0;")
+    no_refs: List[String] = []
+    (args, _) = given.fold((no_refs, no_refs), |(args, refs), (i, t)| {
+      x = "#{name}_x#{i}"
+      made = |value: String| {
+        line("em_ref s#{i} = #{value};")
+        braces("if (s#{i} == NULL)", || {
+          refs.each(|r| line("em_drop(#{r});"))
+          line("return w;")
+        })
+        ("s#{i}", ["s#{i}", ..refs])
+      }
+      (arg, held) = t match {
+        HString          -> made("em_from_export_string(#{x}, #{shown})")
+        HBytes           -> made("em_from_export_bytes(#{x}_data, #{x}_len, #{shown})")
+        HBool            -> ("(#{x} ? 1 : 0)", refs)
+        HHandle -> {
+          line("em_ref s#{i} = em_host_box(#{x});")
+          ("s#{i}", ["s#{i}", ..refs])
+        }
+        HNumber(_, bits) -> ("#{bits}#{x}", refs)
+        HUnit            -> ("0", refs)
+      }
+      (args.append([arg]), held)
+    })
+    table = f.params.last().map(|p| p.ty == MEvidence).or(False)
+    value = "#{name}(#{commas(args.append(if table { ["NULL"] } else { [] }))})"
+    if repr(f.ret) == Void {
+      line("#{value};")
+    } else {
+      line("#{c_type(f.ret)} r = #{value};")
+      line("if (em_defect != NULL) return w;")
+      ret match {
+        HString        -> line("#{name}_xr = em_to_export_string(r);")
+        HBytes         -> line("#{name}_xr = em_to_export_bytes(r);")
+        HBool          -> line("#{name}_xr = (r != 0);")
+        HHandle -> {
+          line("#{name}_xr = em_host_get(r);")
+          line("em_drop(r);")
+        }
+        HNumber(ty, _) -> line("#{name}_xr = (#{ty})r;")
+        HUnit          -> ()
+      }
+    }
+    line("return w;")
+  })
+  params = given.flat_map(|(i, t)| c_params("a#{i}", t)).map(|(ty, x)| "#{ty}#{x}")
+  e.names.filter_map(|n| n.last()).each(|own| {
+    head = "#{result_type(ret)} #{own}(#{if params.is_empty() { "void" } else { commas(params) }})"
+    line("\n#{head};")
+    braces(head, || {
+      line("em_export_enter(#{shown});")
+      given.each(|(i, t)| {
+        c_params("#{name}_x#{i}", t).zip(c_params("a#{i}", t)).each(|((_, to), (_, x))| {
+          line("#{to} = #{x};")
+        })
+      })
+      line("em_run(#{name}_launch, EM_REPR_VOID, false);")
+      line("em_export_leave();")
+      if ret != HUnit { line("return #{name}_xr;") }
+    })
+  })
+}
+
 fn entry(c: Cx, m: Module) -> () uses { State[St] } {
-  line("\nconst em_scheduler *const em_sched = NULL;")
   line("")
   braces("static void em_cleanup(void)", || {
     st().consts.reverse().each(|k| line("em_const_release(&#{k});"))
@@ -453,15 +743,10 @@ fn entry(c: Cx, m: Module) -> () uses { State[St] } {
   main match {
     Some(f) -> {
       r = repr(f.ret)
-      # Only an evidence table, if anything.
+      if f.params.any(|p| p.ty != MEvidence) { problem("`main` takes parameters") }
       value = "#{c_name(c, f.name)}(#{commas(f.params.map(|_| "NULL"))})"
       line("")
-      braces("static em_word em_entry(void)", || {
-        line("em_word w;")
-        line("w.l = 0;")
-        line(if r == Void { "#{value};" } else { "w.#{member(r)} = #{value};" })
-        line("return w;")
-      })
+      braces("static em_word em_entry(void)", || as_word(value, r))
     }
     None -> ()
   }
@@ -469,8 +754,10 @@ fn entry(c: Cx, m: Module) -> () uses { State[St] } {
   braces("int main(int argc, char **argv)", || {
     line("em_start(argc, argv);")
     main match {
-      Some(f) -> line("em_run(em_entry, #{repr_name(repr(f.ret))}, false);")
-      None    -> ()
+      Some(f) -> line(
+        "em_run(em_entry, #{repr_name(repr(f.ret))}, #{if f.suspends { "true" } else { "false" }});",
+      )
+      None -> ()
     }
     line("return em_exit(em_cleanup);")
   })
@@ -787,7 +1074,78 @@ fn binary(op: BinOp, ty: OpTy, a: String, b: String) -> String {
   }
 }
 
+## A function value as the runtime calls it, without an evidence table: a record around it. The function that is
+## called holds its own record if it suspends, so the one around it may go when the runtime comes back.
+fn called_back(o: Operand, n: Int) -> String uses { State[St] } {
+  (params, ret) = type_of(o) match {
+    MFn(f) -> (f.params.filter(|p| repr(p) != Void), f.ret)
+    _ -> {
+      problem("the runtime gets something else than a function")
+      ([], MUNIT)
+    }
+  }
+  types = params.map(c_type)
+  own = types.enumerate().map(|(i, _)| "a#{i}")
+  id = once("callback #{commas([c_type(ret), ..types])}", |id| {
+    head = commas(["em_ref self", ..types.zip(own).map(|(t, a)| "#{t} #{a}")])
+    to = "(#{c_type(ret)} (*)(#{commas(["em_ref", ..types.append(["em_ref"])])}))em_closure_fn(f)"
+    value = "(#{to})(#{commas(["f", ..own.append(["NULL"])])})"
+    end = if repr(ret) == Void { "#{value};" } else { "return #{value};" }
+    static("static #{c_type(ret)} em_b#{id}(#{head}) { em_ref f = self->slots[1].p; #{end} }")
+  })
+  f = operand(o)
+  line("em_ref f#{n} = em_alloc(#{described(0, [Void, Ref], "-1, \"fn\", NULL")}, 2);")
+  line("f#{n}->slots[0] = (em_word){.fn = (em_fnptr)em_b#{id}};")
+  line("em_dup(#{f});")
+  line("f#{n}->slots[1].p = #{f};")
+  "f#{n}"
+}
+
+fn calling_back(dst: Option[Var], name: String, args: List[Operand]) -> () uses { State[St] } {
+  braces("", || {
+    no_names: List[String] = []
+    (all, made) = args.enumerate().fold((no_names, no_names), |(all, made), (n, o)| {
+      type_of(o) match {
+        MFn(_) -> {
+          f = called_back(o, n)
+          (all.append([f]), [f, ..made])
+        }
+        _ -> (all.append([operand(o)]), made)
+      }
+    })
+    if name == "$capture" {
+      ret = args.head().map(type_of) match {
+        Some(MFn(f)) -> f.ret
+        _            -> MUNIT
+      }
+      assign(dst, "em_kernel_capture(#{commas(all.append([repr_name(repr(ret))]))})")
+    } else {
+      assign(dst, "#{Runtime.call(name).or("")}(#{commas(all)})")
+    }
+    made.each(|f| line("em_drop(#{f});"))
+  })
+}
+
+## `Bytes.hex("...")`, as `Show` of `Bytes` writes it.
+const SHOW_BYTES = [
+  "static em_ref em_show_hex(em_ref b) {",
+  "  size_t n = em_bytes_len(b);",
+  "  const uint8_t *p = em_bytes_data(b);",
+  "  char *s = malloc(2 * n + 1);",
+  "  if (s == NULL) abort();",
+  "  for (size_t i = 0; i < 2 * n; i++) {",
+  "    int d = (i % 2 == 0 ? p[i / 2] >> 4 : p[i / 2] & 15);",
+  "    s[i] = (char)(d < 10 ? '0' + d : 'a' + d - 10);",
+  "  }",
+  "  s[2 * n] = 0;",
+  "  em_ref h = em_from_host_string(s, NULL);",
+]
+
 fn runtime(dst: Option[Var], name: String, args: List[Operand]) -> () uses { State[St] } {
+  if Runtime.calls_back(name) { calling_back(dst, name, args) } else { plain(dst, name, args) }
+}
+
+fn plain(dst: Option[Var], name: String, args: List[Operand]) -> () uses { State[St] } {
   all = args.map(operand)
   x = all.head().or("0")
   y = all.get(1).or("0")
@@ -818,6 +1176,30 @@ fn runtime(dst: Option[Var], name: String, args: List[Operand]) -> () uses { Sta
     }
     "$itol" -> {
       assign(dst, if is_first(MPrim(PUInt)) { "(int64_t)(uint32_t)#{x}" } else { "(int64_t)#{x}" })
+    }
+    "$causeKind" -> {
+      kind = |tag: Int, own: String| {
+        desc = described(tag, [], "-1, #{quoted(own)}, NULL")
+        "((em_ref)&em_n#{once("object #{desc}", |n| {
+          static("static em_hdr em_n#{n} = EM_STATIC_HDR(#{desc});")
+        })})"
+      }
+      (failed, died) = (kind(0, "Fail"), kind(1, "Die"))
+      assign(dst, "(em_cause_kind(#{x}) == 0 ? #{failed} : #{died})")
+    }
+    "$showBytes" -> {
+      once("show bytes", |_| {
+        parts = commas([string("Bytes.hex(\""), "h", string("\")")])
+        end = [
+          "  em_ref r = em_string_concat((const em_ref[]){#{parts}}, 3);",
+          "  em_drop(h);",
+          "  return r;",
+          "}",
+        ]
+        upd(|s| St(hosts: ["#include <stdlib.h>\n", ..s.hosts], ..s))
+        static(String.join(SHOW_BYTES.append(end), "\n"))
+      })
+      assign(dst, "em_show_hex(#{x})")
     }
     "$arrayFromList" -> assign(dst, "em_array_from_list(#{x}, #{array()})")
     "$arrayConcat" -> assign(dst, "em_array_concat(#{x}, #{array()})")
@@ -951,6 +1333,10 @@ fn statement(c: Cx, x: Stmt) -> () uses { State[St] } {
   x match {
     Let(dst, v, lands) -> {
       value(c, dst, v)
+      lands.saved match {
+        Some(kept) -> suspended(kept, dst)
+        None       -> ()
+      }
       lands.defect match {
         Some(s) -> braces("if (em_defect != NULL)", || sequence(c, s, None))
         None    -> ()

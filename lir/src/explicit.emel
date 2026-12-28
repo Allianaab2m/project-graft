@@ -4,6 +4,7 @@
 ## The runtime holds the pending defect. A call that may leave one has a sequence (`Lands.defect`) that is run
 ## instead of the rest and ends with `Unwind`. The functions of the runtime used for it:
 ##
+## - `$point()`: before an operation that waits, where a pending interruption takes effect;
 ## - `$raise(message)`: makes the message the pending defect;
 ## - `$defectTake()`: takes the pending defect out, so that a cleanup runs without one;
 ## - `$defectResume(d)`: puts `d` back; one raised since becomes a note of it;
@@ -21,6 +22,7 @@ import Core.Ir.{
   BEq,
   BRem,
   BinOp,
+  Interruptible,
   NoWait,
   OpInt,
   OpInt64,
@@ -81,6 +83,7 @@ import Low.{
 ## The functions of the runtime that may leave a defect. A shift does for a negative amount.
 const RAISING = [
   "$causeRaise",
+  "$point",
   "$panic",
   "$todo",
   "$assertFail",
@@ -447,9 +450,16 @@ fn statement(c: Cx, s: Stmt) -> (Cx, List[Stmt]) uses { State[Int] } {
       to = Lands(
         landing(c, lands.failure),
         if raises(c.flags, v) { Some(unwinding(c)) } else { None },
+        None,
       )
+      point = v match {
+        VCall(_, _, wait) where wait == Interruptible -> {
+          [Let(None, VRuntime("$point", [], NoWait), Lands(Never, Some(unwinding(c)), None))]
+        }
+        _ -> []
+      }
       (next, new) = define_some(c, dst)
-      (next, before.append([Let(new, v, to)]))
+      (next, before.append(point).append([Let(new, v, to)]))
     }
     If(dst, cond, t, f) -> {
       (yes, no) = (sequence(c, t, False), sequence(c, f, False))

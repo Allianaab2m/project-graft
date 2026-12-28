@@ -148,7 +148,7 @@ fn a_division_tests_its_divisor() {
 @test
 fn a_cleanup_runs_on_every_way_out() {
   clean = Seq([Let(None, VRuntime("$clean", [], NoWait), STRAIGHT)], Yield(None))
-  fails = Let(None, VCall(Direct("f"), [AVar(X)], NoWait), Lands(ToCaller, None))
+  fails = Let(None, VCall(Direct("f"), [AVar(X)], NoWait), Lands(ToCaller, None, None))
   raises = Let(None, VRuntime("$panic", [ALit(VString("a"), MSTRING)], NoWait), STRAIGHT)
   leaves = Block(
     None,

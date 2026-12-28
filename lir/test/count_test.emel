@@ -43,7 +43,7 @@ fn module(body: Seq) -> Module {
 
 ## A call that takes both of its arguments, and may fail and leave a defect.
 fn call(x: Var, y: Var) -> Stmt {
-  lands = Lands(Handled(E, Seq([], Fail(AVar(E)))), Some(Seq([], Unwind)))
+  lands = Lands(Handled(E, Seq([], Fail(AVar(E)))), Some(Seq([], Unwind)), None)
   Let(None, VCall(Direct("f"), [AVar(x), AVar(y)], NoWait), lands)
 }
 
@@ -94,9 +94,9 @@ fn without_one(s: Seq) -> List[Seq] {
       Repeat(dst, label, vars, inits, body) -> {
         without_one(body).map(|b| put([Repeat(dst, label, vars, inits, b)]))
       }
-      Let(dst, v, Lands(Handled(e, a), Some(b))) -> {
-        without_one(a).map(|a2| put([Let(dst, v, Lands(Handled(e, a2), Some(b)))])).append(
-          without_one(b).map(|b2| put([Let(dst, v, Lands(Handled(e, a), Some(b2)))])),
+      Let(dst, v, Lands(Handled(e, a), Some(b), _)) -> {
+        without_one(a).map(|a2| put([Let(dst, v, Lands(Handled(e, a2), Some(b), None))])).append(
+          without_one(b).map(|b2| put([Let(dst, v, Lands(Handled(e, a), Some(b2), None))])),
         )
       }
       _       -> []

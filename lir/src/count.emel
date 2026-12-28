@@ -112,9 +112,15 @@ pub fn is_reference(ty: Type) -> Bool {
   }
 }
 
-## Whether the function has a record of its own as its first parameter, which its caller keeps.
+## Whether it is the record of a function that does not suspend, which its caller keeps.
 pub fn is_kept(v: Var) -> Bool {
   v.name == "env%"
+}
+
+## Whether it is the record of a function that suspends. Its caller keeps it until the function comes back, so the
+## function takes a reference first if it uses it.
+pub fn is_lent(v: Var) -> Bool {
+  v.name == "own%"
 }
 
 fn is_counted(v: Var) -> Bool {
@@ -213,7 +219,9 @@ fn function(c: Cx, f: Function) -> Function {
 
 fn whole(c: Cx, f: Function, s: Seq) -> Seq {
   (body, needed) = sequence(c, s, none())
-  begin(drops(with_all(none(), f.params.filter(is_counted)), needed), body)
+  (lent, own) = f.params.filter(is_counted).partition(is_lent)
+  taken = lent.filter(|v| needed.contains(v.name)).map(Dup)
+  begin(taken.append(drops(with_all(none(), own), needed)), body)
 }
 
 ## The sequence with its counts, and what is needed before it. `after` is needed where its `Yield` leads.
@@ -289,7 +297,7 @@ fn statement(c: Cx, x: Stmt, after: Map[String, Var]) -> (List[Stmt], Map[String
         Some((e, s, n)) -> Handled(e, begin(drops(owned, n), s))
         None            -> lands.failure
       }
-      to = Lands(failure, defect.map(|(s, n)| begin(drops(owned, n), s)))
+      to = Lands(failure, defect.map(|(s, n)| begin(drops(owned, n), s)), None)
       own = dst match {
         Some(d) where is_counted(d) && is_view(v) -> if after.contains(d.name) {
           [Dup(d)]

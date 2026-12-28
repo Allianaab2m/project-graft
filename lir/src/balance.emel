@@ -5,7 +5,7 @@ import Std.Map
 import Std.Map.{Map}
 import Std.State
 import Std.State.{State}
-import Count.{gives_away, hosts_of, is_kept, is_reference, is_view}
+import Count.{gives_away, hosts_of, is_kept, is_lent, is_reference, is_view}
 import Low.{
   AVar,
   Again,
@@ -60,7 +60,7 @@ fn function(hosts: Map[String, Bool], f: Function) -> () uses { State[St] } {
   state <- State[St]
   state.set(St(arrived: Map.empty(), at: f.name, ..state.get()))
   empty: Map[String, Int] = Map.empty()
-  owned = f.params.fold(empty, own)
+  owned = f.params.filter(|v| !is_lent(v)).fold(empty, own)
   whole = |s: Seq| {
     sequence(hosts, owned, s)
     ()

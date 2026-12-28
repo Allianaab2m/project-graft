@@ -67,6 +67,24 @@ const CALLS = [
   ("$raise", "em_raise"),
   ("$defectTake", "em_defect_take"),
   ("$defectResume", "em_defect_resume"),
+  ("$point", "em_point"),
+  ("$hold", "em_hold"),
+  ("$unhold", "em_unhold"),
+  ("$released", "em_released"),
+  ("$causeToString", "em_cause_to_string"),
+  ("$causeRaise", "em_cause_raise"),
+  ("$code", "em_kernel_code"),
+  ("$runCode", "em_kernel_run_code"),
+  ("$stop", "em_kernel_stop"),
+  ("$launchState", "em_kernel_launch"),
+  ("$enter", "em_kernel_enter"),
+  ("$interruption", "em_kernel_interruption"),
+  ("$isInterruption", "em_kernel_is_interruption"),
+  ("$addNote", "em_kernel_add_note"),
+  ("$marks", "em_kernel_marks"),
+  ("$whenDone", "em_kernel_when_done"),
+  ("$cancel", "em_kernel_cancel"),
+  ("$later", "em_kernel_later"),
   ("$releaseFailed", "em_release_failed"),
   ("$releaseRaised", "em_release_raised"),
 ]
@@ -75,6 +93,11 @@ const BY_NAME: Map[String, String] = Map.from_list(CALLS)
 
 pub fn call(name: String) -> Option[String] {
   BY_NAME.get(name)
+}
+
+## Those that call a function value that they get. They pass no evidence table.
+pub fn calls_back(name: String) -> Bool {
+  ["$code", "$capture", "$launchState", "$marks", "$whenDone", "$later"].any(|n| n == name)
 }
 
 ## Those that C has an expression for, on the arguments `x` and `y`.

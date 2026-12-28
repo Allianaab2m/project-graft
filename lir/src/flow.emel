@@ -256,7 +256,7 @@ fn slot(hint: String, ty: Type) -> (Option[Var], Operand) uses { State[St] } {
 
 fn bound(hint: String, ty: Type, value: Value, failure: Edge) -> Operand uses { State[St] } {
   (dst, o) = slot(hint, ty)
-  put(Let(dst, value, Lands(failure, None)))
+  put(Let(dst, value, Lands(failure, None, None)))
   o
 }
 

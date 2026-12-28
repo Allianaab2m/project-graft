@@ -117,7 +117,7 @@ fn record(dst: Option[Var], v: Value) -> Value uses { State[St] } {
       captures = free(lifted, params)
       s = st()
       name = "#{s.at}%fn#{s.count + 1}"
-      env = Var("env%", ty)
+      env = own_record(ty, suspends)
       taken = captures.enumerate().map(|(i, x)| Let(Some(x), VCaptured(AVar(env), i), STRAIGHT))
       f = Function(
         name,
@@ -136,6 +136,12 @@ fn record(dst: Option[Var], v: Value) -> Value uses { State[St] } {
   }
 }
 
+## The record of the function itself, its first parameter. The caller keeps it, but only until the function comes
+## back, also suspended: one that suspends holds it itself, by the other name.
+fn own_record(ty: Type, suspends: Bool) -> Var {
+  Var(if suspends { "own%" } else { "env%" }, ty)
+}
+
 fn wrapper(name: String, ty: Type) -> String uses { State[St] } {
   st().wrappers.get(name) match {
     Some(w) -> w
@@ -149,9 +155,9 @@ fn wrapper(name: String, ty: Type) -> String uses { State[St] } {
       all = if takes_ev { params } else { params.append([Var("ev%", MEvidence)]) }
       wait = if suspends { MayWait } else { NoWait }
       dst = if is_void(ret) { None } else { Some(Var("r%", ret)) }
-      call = Let(dst, VCall(Direct(name), params.map(AVar), wait), Lands(ToCaller, None))
+      call = Let(dst, VCall(Direct(name), params.map(AVar), wait), Lands(ToCaller, None, None))
       body = Seq([call], Return(dst.map(AVar)))
-      f = Function(made, shown, [Var("env%", ty), ..all], ret, Code(body), suspends, False)
+      f = Function(made, shown, [own_record(ty, suspends), ..all], ret, Code(body), suspends, False)
       upd(|s| St(made: [f, ..s.made], wrappers: s.wrappers.insert(name, made), ..s))
       made
     }

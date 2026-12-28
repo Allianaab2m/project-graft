@@ -153,7 +153,8 @@ fn landing(l: Lands, pad: String) -> String {
     ToCaller       -> " on_fail return"
     Handled(e, b)  -> " on_fail #{e.name} #{braces(b, pad)}"
   }
-  "#{failed}#{l.defect.map(|b| " on_defect #{braces(b, pad)}").or("")}"
+  kept = l.saved.map(|vs| " keeps [#{String.join(vs.map(|v| v.name), ", ")}]").or("")
+  "#{kept}#{failed}#{l.defect.map(|b| " on_defect #{braces(b, pad)}").or("")}"
 }
 
 fn end_text(t: Term) -> String {
