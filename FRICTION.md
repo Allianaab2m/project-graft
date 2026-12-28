@@ -193,6 +193,8 @@ M3 の `src/check.emel` でも、`Modules.CORE`（core モジュールの表）�
 
 起きたこと: import の一覧には名前しか書けず（`[module.import]`）、`import Syntax.{LocalFn as LocalFnNode}` は構文エラーになる．構文ノードの側を import せず、使う箇所で `Syntax.LocalFn` と修飾した．
 
+モジュールの名前でも起きる．`Check.Pipeline` と `Lir.Pipeline` は同じファイルから import できず（E2103），片方のファイルを `passes.emel` に改名した．
+
 本来の形: import の別名（`import Syntax.{LocalFn as LocalFnNode}`）．
 
 行き先: proposal．同じ名前を持つ2つのモジュールを1つのモジュールで使う場面は、HIR と構文木のように層を分けたプログラムで必ず起きる．
@@ -224,6 +226,8 @@ TPath(ResDef(d), _) -> def_of(program, d).kind != TypeParamKind
 起きたこと: どれも予約語で、フィールド名や引数名に書くと構文エラーになる．このセッションだけで `HandlerBody(handler: Int)` → `owner`、`Entry(effect: Tag)` → `provided`、`Holder.HCaller(effect: Int)` → `eff`、`suspend: Bool` → `is_suspend`、`uses: Map[Int, Row]` → `handler_uses` と直した．エラーは `expected field name` や `expected parameter name` で、予約語だからとは言わない．同じファイルの後続の宣言にもエラーが連鎖するので、最初のエラーを読まないと原因が分からない．
 
 M4 の Core IR でも同じことが続いた: `EnumDef(error: Bool)` → `is_error`、`external` → `is_external`、`CHandler(effect: Int)` → `eff`、`XFail(error: Expr)` → `err`、`XLet(var: Int)` → `bound`、`XSeq(first, then)` → `rest`、`XFinally(handler: Expr)` → `retired`、`CEnum(id, as)` のパターン変数 `as` → `targs`．IR の名前は reference（Rust）と揃えたいが、Rust で書ける名前の多くが Emela では書けない．
+
+低い IR を書いたときも `effect`，`loop`，`catch` で止まった（`to`，`turn`，`rescue` にした）．
 
 本来の形: フィールド名、引数名、名前付き引数のラベルの位置では予約語を名前として許す（文脈依存のキーワード）．少なくとも診断で「`handler` は予約語」と言う．
 
@@ -257,6 +261,14 @@ state.set(Program(exprs: p.exprs.set(id, e), ..p))
 本来の形: 式では spread をどこにでも，いくつでも書ける．制限に意味があるのはパターンだけ．
 
 行き先: proposal．
+
+### L15. 関数型の `fails` の違いが，型の内側では実行時に吸収できない
+
+やりたかったこと: 失敗しうる関数だけ，呼び出し規約を変える（失敗を戻り値に混ぜる）．
+
+起きたこと: `fails {}` の関数は，失敗してよい関数型の所にそのまま渡せる．直接渡すなら関数で包めるが，`List[fn() -> Int]` のように型の内側にあると，包むにはリストを作り直すことになる．そのため native と wasm では，関数値の呼び方を1通りにした（証拠の表を必ず渡し，失敗は戻り値と別に返す）．
+
+行き先: 言語を変える必要はない．backend を書く人が最初に知っておくべき制約として残す．
 
 ## std
 

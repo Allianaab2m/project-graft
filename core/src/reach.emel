@@ -1,4 +1,4 @@
-## The functions that the host lacks and that the program may call (`[ext.target]`). Follows
+## The functions that the host lacks and that the program may call (`[ext.decl]`). Follows
 ## `unannotated_reachable` of emela-core: what a handler does for an operation counts only where the operation is
 ## called or used as a value, so `with Platform()` runs on a target without Http.
 import Std.Map

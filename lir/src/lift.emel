@@ -1,0 +1,208 @@
+## Makes every function value a record of a function of the module and what it captures (`VRecord`).
+##
+## `t = closure(x, ev) { body }` in a function `f` becomes `t = record f%fn1[y, z]`, and the new function
+## `f%fn1(env, x, ev)` starts with `y = captured env.0`. A function of the module as a value becomes the record
+## of a function that calls it, so that all of them are called alike. A record without captures can be static
+## data.
+import Std.Map
+import Std.Map.{Map}
+import Std.State
+import Std.State.{State}
+import Core.Ir.{MayWait, NoWait}
+import Core.Mono.{MEvidence, Type}
+import Flow.{is_void}
+import Low.{
+  AVar,
+  Block,
+  Case,
+  Code,
+  Constant,
+  Direct,
+  Function,
+  Handled,
+  Host,
+  If,
+  Lands,
+  Let,
+  Lifted,
+  Module,
+  Operand,
+  Protect,
+  Repeat,
+  Return,
+  STRAIGHT,
+  Seq,
+  Stmt,
+  Switch,
+  ToCaller,
+  Unreachable,
+  VCall,
+  VCaptured,
+  VClosure,
+  VFn,
+  VRecord,
+  Value,
+  Var,
+  dst_of,
+  end_reads,
+  inner,
+  reads,
+}
+
+type St(
+  functions: Map[String, Function],
+  ## What was made, newest first.
+  made: List[Function],
+  ## Functions of the module → the function that calls them for their value.
+  wrappers: Map[String, String],
+  count: Int,
+  at: String,
+  shown: String,
+)
+
+pub fn lift(m: Module) -> Module {
+  none: Map[String, Function] = Map.empty()
+  functions = m.functions.fold(none, |all, f| all.insert(f.name, f))
+  (kept, done) = State.run(St(functions, [], Map.empty(), 0, "", ""), || {
+    m.functions.map(|f| {
+      upd(|s| St(count: 0, at: f.name, shown: f.shown, ..s))
+      body = f.body match {
+        Code(s)     -> Code(sequence(s))
+        Constant(s) -> Constant(sequence(s))
+        Host(..)    -> f.body
+      }
+      Function(body:, ..f)
+    })
+  })
+  Module(functions: kept.append(done.made.reverse()), stage: Lifted, ..m)
+}
+
+fn st() -> St uses { State[St] } {
+  state <- State[St]
+  state.get()
+}
+
+fn upd(f: fn(St) -> St) -> () uses { State[St] } {
+  state <- State[St]
+  state.set(f(state.get()))
+}
+
+fn sequence(s: Seq) -> Seq uses { State[St] } {
+  Seq(s.stmts.map(statement), s.end)
+}
+
+fn statement(s: Stmt) -> Stmt uses { State[St] } {
+  s match {
+    Let(dst, value, lands)  -> Let(dst, record(dst, value), lands)
+    If(dst, cond, t, f)     -> If(dst, cond, sequence(t), sequence(f))
+    Switch(dst, on, cases, other) -> Switch(
+      dst,
+      on,
+      cases.map(|k| Case(k.ctor, sequence(k.body))),
+      other.map(sequence),
+    )
+    Repeat(dst, label, vars, inits, body) -> Repeat(dst, label, vars, inits, sequence(body))
+    Block(dst, label, body) -> Block(dst, label, sequence(body))
+    Protect(dst, body, cleanup, name) -> Protect(dst, sequence(body), sequence(cleanup), name)
+  }
+}
+
+fn record(dst: Option[Var], v: Value) -> Value uses { State[St] } {
+  ty = dst.map(|d| d.ty).or(MEvidence)
+  v match {
+    VClosure(params, ret, body, suspends) -> {
+      # Those inside are lifted first, so that what they capture is used here.
+      lifted = sequence(body)
+      captures = free(lifted, params)
+      s = st()
+      name = "#{s.at}%fn#{s.count + 1}"
+      env = Var("env%", ty)
+      taken = captures.enumerate().map(|(i, x)| Let(Some(x), VCaptured(AVar(env), i), STRAIGHT))
+      f = Function(
+        name,
+        s.shown,
+        [env, ..params],
+        ret,
+        Code(Seq(taken.append(lifted.stmts), lifted.end)),
+        suspends,
+        False,
+      )
+      upd(|s| St(made: [f, ..s.made], count: s.count + 1, ..s))
+      VRecord(name, captures.map(AVar))
+    }
+    VFn(name) -> VRecord(wrapper(name, ty), [])
+    _         -> v
+  }
+}
+
+fn wrapper(name: String, ty: Type) -> String uses { State[St] } {
+  st().wrappers.get(name) match {
+    Some(w) -> w
+    None -> {
+      made = "#{name}%fn"
+      (params, ret, suspends, shown) = st().functions.get(name) match {
+        Some(f) -> (f.params, f.ret, f.suspends, f.shown)
+        None    -> ([], MEvidence, False, name)
+      }
+      takes_ev = params.last().map(|p| p.ty == MEvidence).or(False)
+      all = if takes_ev { params } else { params.append([Var("ev%", MEvidence)]) }
+      wait = if suspends { MayWait } else { NoWait }
+      dst = if is_void(ret) { None } else { Some(Var("r%", ret)) }
+      call = Let(dst, VCall(Direct(name), params.map(AVar), wait), Lands(ToCaller, None))
+      body = Seq([call], Return(dst.map(AVar)))
+      f = Function(made, shown, [Var("env%", ty), ..all], ret, Code(body), suspends, False)
+      upd(|s| St(made: [f, ..s.made], wrappers: s.wrappers.insert(name, made), ..s))
+      made
+    }
+  }
+}
+
+type Uses(defined: Map[String, Bool], used: List[Var], seen: Map[String, Bool])
+
+## The variables that `s` uses and does not define, in the order of their first use.
+fn free(s: Seq, params: List[Var]) -> List[Var] {
+  ((), done) = State.run(Uses(Map.empty(), [], Map.empty()), || {
+    params.each(define)
+    scan(s)
+  })
+  done.used.reverse().filter(|v| !done.defined.contains(v.name))
+}
+
+fn define(v: Var) -> () uses { State[Uses] } {
+  state <- State[Uses]
+  s = state.get()
+  state.set(Uses(defined: s.defined.insert(v.name, True), ..s))
+}
+
+fn note(o: Operand) -> () uses { State[Uses] } {
+  state <- State[Uses]
+  o match {
+    AVar(v) -> {
+      s = state.get()
+      if !s.seen.contains(v.name) {
+        state.set(Uses(used: [v, ..s.used], seen: s.seen.insert(v.name, True), ..s))
+      }
+    }
+    _ -> ()
+  }
+}
+
+fn scan(s: Seq) -> () uses { State[Uses] } {
+  s.stmts.each(|x| {
+    reads(x).each(note)
+    x match {
+      Repeat(vars:, ..) -> vars.each(define)
+      Let(lands:, ..) -> lands.failure match {
+        Handled(e, _) -> define(e)
+        _             -> ()
+      }
+      _                 -> ()
+    }
+    inner(x).each(scan)
+    dst_of(x) match {
+      Some(d) -> define(d)
+      None    -> ()
+    }
+  })
+  end_reads(s.end).each(note)
+}

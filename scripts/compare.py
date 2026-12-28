@@ -11,6 +11,7 @@ Stages (all but the last two by default):
   run       the exit code, stdout and stderr of the JS that each builds, for what `emela` accepts
   types     the types in the Core IR for native and wasm (`graft types`), on what `check` accepts; there is
             nothing of `emela` to compare with
+  low       the same for the low IR (`graft low`), after each of its passes
   selfhost  Graft built by Graft: the JS build and what it builds itself are the same
   mutants   `syntax` on files broken at random (--count, --seed)
   reflow    `fmt` on files with whitespace moved and names stretched at random
@@ -512,8 +513,8 @@ def run_programs(graft, report, paths):
             report.add(path, found)
 
 
-def core_types(graft, report, paths):
-    """Each program is checked for the targets that need types."""
+def verified(command, graft, report, paths):
+    """Each program is lowered for the targets that need types, and checked by `graft <command>`."""
     has_main = [p for p in paths if
                 p.is_dir() and (p / "src/main.emel").exists() or p.is_file() and "fn main" in p.read_text()]
     lib = runtime(report.checkout)[0]
@@ -523,10 +524,10 @@ def core_types(graft, report, paths):
         some = has_main[k::20]
         if not some:
             return []
-        list_file = listed(f"types-{target}-{k}", some)
-        code, out, err = run([*graft, "types", list_file, lib, target], timeout=300)
+        list_file = listed(f"{command}-{target}-{k}", some)
+        code, out, err = run([*graft, command, list_file, lib, target], timeout=300)
         if code != 0:
-            sys.exit(f"`graft types` failed ({code}): {err[-900:]}")
+            sys.exit(f"`graft {command}` failed ({code}): {err[-900:]}")
         answers = re.split(r"^## ", out, flags=re.M)[1:]
         return [(target, *a.rstrip("\n").split("\n")) for a in answers]
 
@@ -556,7 +557,8 @@ STAGES = {
     "fmt": (fmt, sources),
     "check": (check, programs),
     "run": (run_programs, programs),
-    "types": (core_types, programs),
+    "types": (lambda *of: verified("types", *of), programs),
+    "low": (lambda *of: verified("low", *of), programs),
     "selfhost": (selfhost, lambda _: [ROOT]),
     "mutants": (syntax, lambda c: random_inputs(c, "mutants", broken)),
     "reflow": (fmt, lambda c: random_inputs(c, "reflow", moved)),

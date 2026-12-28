@@ -9,6 +9,7 @@ emela = "0.29.3"
 "github.com/Allianaab2m/project-graft/check" = "v0.1.0"
 "github.com/Allianaab2m/project-graft/core" = "v0.1.0"
 "github.com/Allianaab2m/project-graft/js" = "v0.1.0"
+"github.com/Allianaab2m/project-graft/lir" = "v0.1.0"
 
 # The Pomes of this repository are used from their directories.
 [replace]
@@ -17,3 +18,4 @@ emela = "0.29.3"
 "github.com/Allianaab2m/project-graft/check" = { path = "check" }
 "github.com/Allianaab2m/project-graft/core" = { path = "core" }
 "github.com/Allianaab2m/project-graft/js" = { path = "js" }
+"github.com/Allianaab2m/project-graft/lir" = { path = "lir" }

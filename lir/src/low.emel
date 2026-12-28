@@ -1,0 +1,292 @@
+## The low IR, which the backends for C and WASM are written from: the Core IR with the order of evaluation, the
+## branches of a match and the ways out of a function written out.
+##
+## Every argument is a variable or a constant. A variable is defined once in its function, and says its type.
+## Values of the type `()` have no variable: nothing is passed or returned for them, and where a slot has to be
+## filled (a field, an element) the constant `()` stands.
+##
+## A function value is called in one way, whatever its type says of its sets: the evidence table comes last,
+## empty for a callee that needs none. A failure and a defect come back beside the result, not in it, so a
+## function that cannot fail is called as one that may.
+import Core.Ir.{BinOp, Ctor, HostExport, HostRef, Lit, OpTy, UnOp, Wait}
+import Core.Mono.{Type}
+
+pub type Module(
+  functions: List[Function],
+  stage: Stage,
+  ctors: List[Ctor],
+  ## As in `Core.Ir.Module`.
+  error_shows: List[(String, String)],
+  scheduler: List[(String, String)],
+  main: Option[String],
+  exports: List[HostExport],
+  is_service: Bool,
+)
+
+## The passes that have run. Each forbids some constructs of the one before and allows new ones.
+pub enum Stage {
+  ## Functions are nested in the functions that make them (`VClosure`, `VFn`), and a cleanup is written once
+  ## (`Protect`).
+  Flow
+  ## Function values are records of a function and what it captures (`VRecord`, `VCaptured`).
+  Lifted
+  ## Each value that may come back with a defect or a failure has the code for it (`Lands`), with the cleanups
+  ## copied onto every way out.
+  Explicit
+} derive Eq
+
+pub type Var(name: String, ty: Type) derive Eq
+
+pub type Function(
+  name: String,
+  ## The name in source, for messages.
+  shown: String,
+  ## The evidence table, if taken, is last. One that was lifted has its own record first.
+  params: List[Var],
+  ret: Type,
+  body: Body,
+  suspends: Bool,
+  ## Whether a defect may come back from it. Known from `Explicit` on.
+  defects: Bool,
+)
+
+pub enum Body {
+  Code(seq: Seq)
+  ## The value of a const, evaluated on the first call.
+  Constant(seq: Seq)
+  ## `params` and `ret` are the types at the boundary, those without a value included.
+  Host(target: Option[HostRef], params: List[Type], ret: Type)
+}
+
+pub enum Operand {
+  AVar(v: Var)
+  ALit(lit: Lit, ty: Type)
+  ## An evidence table without effects, or the state of a handler that has none.
+  ANone(ty: Type)
+}
+
+pub type Seq(stmts: List[Stmt], end: Term)
+
+pub enum Term {
+  ## The value of the statement that the sequence is in.
+  Yield(value: Option[Operand])
+  Return(value: Option[Operand])
+  ## The function fails with an error, a value of the type `MAny`.
+  Fail(err: Operand)
+  ## Leaves the block with its value.
+  Break(label: String, value: Option[Operand])
+  ## Goes round the loop, with new values for its variables.
+  Again(label: String, args: List[Operand])
+  ## Leaves the function with the pending defect. From `Explicit` on.
+  Unwind
+  ## Control never gets here.
+  Unreachable
+}
+
+## Each `dst` is seen by the statements after it. There is none where the value is not used or is `()`.
+pub enum Stmt {
+  Let(dst: Option[Var], value: Value, lands: Lands)
+  If(dst: Option[Var], cond: Operand, then_seq: Seq, else_seq: Seq)
+  ## By the constructor of `on`. Without `other`, the cases are all that there are.
+  Switch(dst: Option[Var], on: Operand, cases: List[Case], other: Option[Seq])
+  ## A `Yield` of the body leaves the loop.
+  Repeat(dst: Option[Var], label: String, vars: List[Var], inits: List[Operand], body: Seq)
+  Block(dst: Option[Var], label: String, body: Seq)
+  ## `cleanup` runs however `body` ends. `name` is that of the handler that is released. Until `Explicit`.
+  Protect(dst: Option[Var], body: Seq, cleanup: Seq, name: String)
+}
+
+pub type Case(ctor: Ctor, body: Seq)
+
+## Where control goes when a value does not come back as usual.
+pub type Lands(failure: Edge, defect: Option[Seq])
+
+pub enum Edge {
+  ## It does not fail.
+  Never
+  ## Until `Explicit`: leaves the block, whose value is the error.
+  ToBlock(label: String)
+  ## Until `Explicit`: the function fails with the error.
+  ToCaller
+  ## From `Explicit` on: the error is bound to `err`, and `body` never ends with `Yield`.
+  Handled(err: Var, body: Seq)
+}
+
+pub const STRAIGHT = Lands(Never, None)
+
+pub enum Callee {
+  Direct(function: String)
+  Indirect(f: Operand)
+  ## The operation `name` of a handler value.
+  Operation(target: Operand, name: String)
+}
+
+pub enum Value {
+  VPrim(op: BinOp, ty: OpTy, lhs: Operand, rhs: Operand)
+  VUnary(op: UnOp, ty: OpTy, operand: Operand)
+  ## The arguments are the parameters that have a value.
+  VCall(callee: Callee, args: List[Operand], wait: Wait)
+  ## A function of the runtime, by its name in the Core IR. Also `$stop`, `$capture` and `$concat`.
+  VRuntime(name: String, args: List[Operand], wait: Wait)
+  VMake(ctor: Ctor, args: List[Operand])
+  VField(base: Operand, ctor: Ctor, index: Int)
+  ## The index of the constructor.
+  VTag(base: Operand)
+  VTuple(elems: List[Operand])
+  VElement(base: Operand, index: Int)
+  VList(elems: List[Operand], tail: Option[Operand])
+  VIsEmpty(list: Operand)
+  VHead(list: Operand)
+  VTail(list: Operand)
+  ## A function of the module as a value. Only in `Flow`.
+  VFn(function: String)
+  ## Only in `Flow`.
+  VClosure(params: List[Var], ret: Type, body: Seq, suspends: Bool)
+  ## From `Lifted` on: the function takes the record itself as its first argument.
+  VRecord(function: String, captures: List[Operand])
+  ## From `Lifted` on: what the record `env` captured.
+  VCaptured(env: Operand, index: Int)
+  ## The handler of the effect `key` in an evidence table.
+  VUse(ev: Operand, key: String)
+  VProvide(base: Operand, bindings: List[(String, Operand)])
+  ## A handler value: a function value for each operation.
+  VHandler(ops: List[(String, Operand)])
+  ## A value of any type as one of `MAny`, and the other way round.
+  VBox(value: Operand)
+  VUnbox(value: Operand)
+  ## Whether an error, a value of `MAny`, was made by the constructor.
+  VIsError(err: Operand, ctor: Ctor)
+}
+
+pub fn dst_of(s: Stmt) -> Option[Var] {
+  s match {
+    Let(dst:, ..)     -> dst
+    If(dst:, ..)      -> dst
+    Switch(dst:, ..)  -> dst
+    Repeat(dst:, ..)  -> dst
+    Block(dst:, ..)   -> dst
+    Protect(dst:, ..) -> dst
+  }
+}
+
+## The operands that the statement itself reads, those of its sequences aside.
+pub fn reads(s: Stmt) -> List[Operand] {
+  s match {
+    Let(value:, ..)    -> operands(value)
+    If(cond:, ..)      -> [cond]
+    Switch(on:, ..)    -> [on]
+    Repeat(inits:, ..) -> inits
+    Block(..)          -> []
+    Protect(..)        -> []
+  }
+}
+
+pub fn end_reads(t: Term) -> List[Operand] {
+  t match {
+    Yield(v)       -> v.map(|o| [o]).or([])
+    Return(v)      -> v.map(|o| [o]).or([])
+    Fail(e)        -> [e]
+    Break(_, v)    -> v.map(|o| [o]).or([])
+    Again(_, args) -> args
+    Unwind         -> []
+    Unreachable    -> []
+  }
+}
+
+## The sequences in the statement, the bodies of closures included.
+pub fn inner(s: Stmt) -> List[Seq] {
+  s match {
+    Let(value:, lands:, ..) -> {
+      body = value match {
+        VClosure(body:, ..) -> [body]
+        _                   -> []
+      }
+      failed = lands.failure match {
+        Handled(_, b) -> [b]
+        _             -> []
+      }
+      body.append(failed).append(lands.defect.map(|d| [d]).or([]))
+    }
+    If(then_seq:, else_seq:, ..) -> [then_seq, else_seq]
+    Switch(cases:, other:, ..)   -> cases.map(|k| k.body).append(other.map(|o| [o]).or([]))
+    Repeat(body:, ..)            -> [body]
+    Block(body:, ..)             -> [body]
+    Protect(body:, cleanup:, ..) -> [body, cleanup]
+  }
+}
+
+pub fn type_of(o: Operand) -> Type {
+  o match {
+    AVar(v)     -> v.ty
+    ALit(_, ty) -> ty
+    ANone(ty)   -> ty
+  }
+}
+
+## The operands of a value, in order. Those in the body of a closure are not among them.
+pub fn operands(v: Value) -> List[Operand] {
+  v match {
+    VPrim(_, _, l, r)     -> [l, r]
+    VUnary(_, _, o)       -> [o]
+    VCall(callee, args, _) -> callee match {
+      Direct(_)       -> args
+      Indirect(f)     -> [f, ..args]
+      Operation(h, _) -> [h, ..args]
+    }
+    VRuntime(_, args, _)  -> args
+    VMake(_, args)        -> args
+    VField(b, _, _)       -> [b]
+    VTag(b)               -> [b]
+    VTuple(es)            -> es
+    VElement(b, _)        -> [b]
+    VList(es, tail)       -> es.append(tail.map(|t| [t]).or([]))
+    VIsEmpty(l)           -> [l]
+    VHead(l)              -> [l]
+    VTail(l)              -> [l]
+    VFn(_)                -> []
+    VClosure(..)          -> []
+    VRecord(_, captures)  -> captures
+    VCaptured(env, _)     -> [env]
+    VUse(ev, _)           -> [ev]
+    VProvide(base, binds) -> [base, ..binds.map(|(_, h)| h)]
+    VHandler(ops)         -> ops.map(|(_, f)| f)
+    VBox(o)               -> [o]
+    VUnbox(o)             -> [o]
+    VIsError(e, _)        -> [e]
+  }
+}
+
+pub fn map_operands(v: Value, f: fn(Operand) -> Operand fails {} uses {}) -> Value {
+  v match {
+    VPrim(op, ty, l, r)        -> VPrim(op, ty, f(l), f(r))
+    VUnary(op, ty, o)          -> VUnary(op, ty, f(o))
+    VCall(callee, args, wait) -> {
+      to = callee match {
+        Direct(name)       -> Direct(name)
+        Indirect(g)        -> Indirect(f(g))
+        Operation(h, name) -> Operation(f(h), name)
+      }
+      VCall(to, args.map(f), wait)
+    }
+    VRuntime(name, args, wait) -> VRuntime(name, args.map(f), wait)
+    VMake(k, args)             -> VMake(k, args.map(f))
+    VField(b, k, i)            -> VField(f(b), k, i)
+    VTag(b)                    -> VTag(f(b))
+    VTuple(es)                 -> VTuple(es.map(f))
+    VElement(b, i)             -> VElement(f(b), i)
+    VList(es, tail)            -> VList(es.map(f), tail.map(f))
+    VIsEmpty(l)                -> VIsEmpty(f(l))
+    VHead(l)                   -> VHead(f(l))
+    VTail(l)                   -> VTail(f(l))
+    VFn(_)                     -> v
+    VClosure(..)               -> v
+    VRecord(g, captures)       -> VRecord(g, captures.map(f))
+    VCaptured(env, i)          -> VCaptured(f(env), i)
+    VUse(ev, key)              -> VUse(f(ev), key)
+    VProvide(base, binds)      -> VProvide(f(base), binds.map(|(k, h)| (k, f(h))))
+    VHandler(ops)              -> VHandler(ops.map(|(n, g)| (n, f(g))))
+    VBox(o)                    -> VBox(f(o))
+    VUnbox(o)                  -> VUnbox(f(o))
+    VIsError(e, k)             -> VIsError(f(e), k)
+  }
+}

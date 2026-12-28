@@ -1,0 +1,260 @@
+## The low IR as text, for reading.
+import Core.Ir.{
+  BAdd,
+  BAnd,
+  BDiv,
+  BEq,
+  BGe,
+  BGt,
+  BLe,
+  BLt,
+  BMul,
+  BNe,
+  BOr,
+  BRem,
+  BSub,
+  BinOp,
+  Lit,
+  NoWait,
+  UNeg,
+  UNot,
+  VBool,
+  VFloat,
+  VInt,
+  VString,
+  VUnit,
+  VWide,
+  Wait,
+}
+import Core.Mono.{key}
+import Low.{
+  ALit,
+  ANone,
+  AVar,
+  Again,
+  Block,
+  Break,
+  Callee,
+  Code,
+  Constant,
+  Direct,
+  Fail,
+  Function,
+  Handled,
+  Host,
+  If,
+  Indirect,
+  Lands,
+  Let,
+  Module,
+  Never,
+  Operand,
+  Operation,
+  Protect,
+  Repeat,
+  Return,
+  Seq,
+  Stmt,
+  Switch,
+  Term,
+  ToBlock,
+  ToCaller,
+  Unreachable,
+  Unwind,
+  VBox,
+  VCall,
+  VCaptured,
+  VClosure,
+  VElement,
+  VField,
+  VFn,
+  VHandler,
+  VHead,
+  VIsEmpty,
+  VIsError,
+  VList,
+  VMake,
+  VPrim,
+  VProvide,
+  VRecord,
+  VRuntime,
+  VTag,
+  VTail,
+  VTuple,
+  VUnary,
+  VUnbox,
+  VUse,
+  Value,
+  Var,
+  Yield,
+}
+
+pub fn module_text(m: Module) -> String {
+  String.join(m.functions.map(function), "\n")
+}
+
+pub fn function(f: Function) -> String {
+  flags = String.concat(
+    [if f.suspends { " suspends" } else { "" }, if f.defects { " defects" } else { "" }],
+  )
+  head = "#{f.name}(#{String.join(f.params.map(typed), ", ")}) -> #{key(f.ret, True)}#{flags}"
+  f.body match {
+    Code(s)     -> "#{head} {\n#{lines(s, "  ")}}\n"
+    Constant(s) -> "const #{head} {\n#{lines(s, "  ")}}\n"
+    Host(..)    -> "host #{head}\n"
+  }
+}
+
+fn typed(v: Var) -> String {
+  "#{v.name}: #{key(v.ty, True)}"
+}
+
+fn lines(s: Seq, pad: String) -> String {
+  "#{String.concat(s.stmts.map(|x| stmt(x, pad)))}#{pad}#{end_text(s.end)}\n"
+}
+
+fn braces(s: Seq, pad: String) -> String {
+  "{\n#{lines(s, "#{pad}  ")}#{pad}}"
+}
+
+fn stmt(s: Stmt, pad: String) -> String {
+  to = |dst: Option[Var]| dst.map(|v| "#{typed(v)} = ").or("")
+  text = s match {
+    Let(dst, v, lands)      -> "#{to(dst)}#{value(v, pad)}#{landing(lands, pad)}"
+    If(dst, cond, t, f) -> {
+      "#{to(dst)}if #{operand(cond)} #{braces(t, pad)} else #{braces(f, pad)}"
+    }
+    Switch(dst, on, cases, other) -> {
+      inside = "#{pad}  "
+      each = cases.map(|k| "#{inside}#{k.ctor.name} #{braces(k.body, inside)}\n")
+      rest = other.map(|o| "#{inside}else #{braces(o, inside)}\n").or("")
+      "#{to(dst)}switch #{operand(on)} {\n#{String.concat(each)}#{rest}#{pad}}"
+    }
+    Repeat(dst, label, vars, inits, body) -> {
+      own = vars.zip(inits).map(|(v, i)| "#{typed(v)} = #{operand(i)}")
+      "#{to(dst)}loop #{label} (#{String.join(own, ", ")}) #{braces(body, pad)}"
+    }
+    Block(dst, label, body) -> "#{to(dst)}block #{label} #{braces(body, pad)}"
+    Protect(dst, body, cleanup, name) -> {
+      "#{to(dst)}protect #{braces(body, pad)} cleanup #{name} #{braces(cleanup, pad)}"
+    }
+  }
+  "#{pad}#{text}\n"
+}
+
+fn landing(l: Lands, pad: String) -> String {
+  failed = l.failure match {
+    Never          -> ""
+    ToBlock(label) -> " on_fail #{label}"
+    ToCaller       -> " on_fail return"
+    Handled(e, b)  -> " on_fail #{e.name} #{braces(b, pad)}"
+  }
+  "#{failed}#{l.defect.map(|b| " on_defect #{braces(b, pad)}").or("")}"
+}
+
+fn end_text(t: Term) -> String {
+  given = |v: Option[Operand]| v.map(|o| " #{operand(o)}").or("")
+  t match {
+    Yield(v)           -> "yield#{given(v)}"
+    Return(v)          -> "return#{given(v)}"
+    Fail(e)            -> "fail #{operand(e)}"
+    Break(label, v)    -> "break #{label}#{given(v)}"
+    Again(label, args) -> "again #{label}(#{operand_list(args)})"
+    Unwind             -> "unwind"
+    Unreachable        -> "unreachable"
+  }
+}
+
+fn operand(o: Operand) -> String {
+  o match {
+    AVar(v)    -> v.name
+    ALit(l, _) -> literal(l)
+    ANone(_)   -> "none"
+  }
+}
+
+fn operand_list(os: List[Operand]) -> String {
+  String.join(os.map(operand), ", ")
+}
+
+fn literal(l: Lit) -> String {
+  l match {
+    VInt(d)   -> d
+    VWide(d)  -> "#{d}L"
+    VFloat(t) -> t
+    VBool(b)  -> if b { "true" } else { "false" }
+    VString(s) -> {
+      quoted = s.split("\\").map(|p| String.join(p.split("\n"), "\\n"))
+      "\"#{String.join(String.join(quoted, "\\\\").split("\""), "\\\"")}\""
+    }
+    VUnit     -> "()"
+  }
+}
+
+fn symbol(op: BinOp) -> String {
+  op match {
+    BAdd -> "+"
+    BSub -> "-"
+    BMul -> "*"
+    BDiv -> "/"
+    BRem -> "%"
+    BEq  -> "=="
+    BNe  -> "!="
+    BLt  -> "<"
+    BLe  -> "<="
+    BGt  -> ">"
+    BGe  -> ">="
+    BAnd -> "&&"
+    BOr  -> "||"
+  }
+}
+
+fn callee_text(c: Callee) -> String {
+  c match {
+    Direct(f)       -> f
+    Indirect(f)     -> "(#{operand(f)})"
+    Operation(h, n) -> "#{operand(h)}##{n}"
+  }
+}
+
+fn waiting(w: Wait) -> String {
+  if w == NoWait { "" } else { "suspend " }
+}
+
+fn value(v: Value, pad: String) -> String {
+  named = |all: List[(String, Operand)]| {
+    String.join(all.map(|(k, o)| "#{k}: #{operand(o)}"), ", ")
+  }
+  v match {
+    VPrim(op, _, l, r)         -> "#{operand(l)} #{symbol(op)} #{operand(r)}"
+    VUnary(op, _, o) -> op match {
+      UNot -> "!#{operand(o)}"
+      UNeg -> "-#{operand(o)}"
+    }
+    VCall(callee, args, wait)  -> "#{waiting(wait)}#{callee_text(callee)}(#{operand_list(args)})"
+    VRuntime(name, args, wait) -> "#{waiting(wait)}#{name}(#{operand_list(args)})"
+    VMake(k, args)             -> "make #{k.name}(#{operand_list(args)})"
+    VField(b, k, i)            -> "field #{operand(b)}.#{k.name}.#{i}"
+    VTag(b)                    -> "tag #{operand(b)}"
+    VTuple(es)                 -> "tuple(#{operand_list(es)})"
+    VElement(b, i)             -> "element #{operand(b)}.#{i}"
+    VList(es, tail) -> {
+      "list[#{operand_list(es)}#{tail.map(|t| "; #{operand(t)}").or("")}]"
+    }
+    VIsEmpty(l)                -> "is_empty #{operand(l)}"
+    VHead(l)                   -> "head #{operand(l)}"
+    VTail(l)                   -> "tail #{operand(l)}"
+    VFn(f)                     -> "fn #{f}"
+    VClosure(params, _, body, _) -> {
+      "closure(#{String.join(params.map(typed), ", ")}) #{braces(body, pad)}"
+    }
+    VRecord(f, captures)       -> "record #{f}[#{operand_list(captures)}]"
+    VCaptured(env, i)          -> "captured #{operand(env)}.#{i}"
+    VUse(ev, k)                -> "use #{operand(ev)}.#{k}"
+    VProvide(base, binds)      -> "provide #{operand(base)} {#{named(binds)}}"
+    VHandler(ops)              -> "handler {#{named(ops)}}"
+    VBox(o)                    -> "box #{operand(o)}"
+    VUnbox(o)                  -> "unbox #{operand(o)}"
+    VIsError(e, k)             -> "is_error #{operand(e)} #{k.name}"
+  }
+}

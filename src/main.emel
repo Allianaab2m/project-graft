@@ -16,6 +16,8 @@
 ## - `graft types <list> <core lib> <target>` lowers each program for `native` or `wasm` and checks the types in the
 ##   Core IR (`Core.Typing`): a line `## <path>`, and a line for each mistake. A program that has errors, or that
 ##   the target cannot run, gives `## <path>\tskipped\t<why>`.
+## - `graft low <list> <core lib> <target>` does the same for the low IR (`Lir.Verify`), after each of its passes.
+##   `low-text` prints it.
 ## - `graft format <list> <out dir>` writes each file formatted to `<out dir>/f<n>.emel`.
 ## - `graft parse <list>` parses each file and prints the number of errors, to time the parser.
 ## - `graft tree <file>` prints the syntax tree of a file.
@@ -35,7 +37,11 @@ import Check.Load.{Checked, Error, Places, UsedToRun}
 import Check.Pipeline
 import Core.Cx.{Js, Native, Target, Wasm}
 import Core.Lower
+import Core.Ir.{Module}
 import Core.Typing
+import Core.Typing.{Shapes}
+import Lir.Dump
+import Lir.Passes
 import Js.Emit
 import Fmt.Format
 import Fmt.Format.{DEFAULT_WIDTH, Formatted}
@@ -57,8 +63,11 @@ fn main() -> ExitCode {
       }
       ["diag", list]                      -> diag(list)
       ["diagnostics", list, core]         -> diagnostics(list, core)
-      ["types", list, core, "native"]     -> types(list, core, Native)
-      ["types", list, core, "wasm"]       -> types(list, core, Wasm)
+      ["low-text", list, core, "native"]  -> types(list, core, Native, low_text)
+      ["low", list, core, "native"]       -> types(list, core, Native, low)
+      ["low", list, core, "wasm"]         -> types(list, core, Wasm, low)
+      ["types", list, core, "native"]     -> types(list, core, Native, typed)
+      ["types", list, core, "wasm"]       -> types(list, core, Wasm, typed)
       ["format", list, out]               -> format(list, out)
       ["parse", list]                     -> parse(list)
       ["tree", path]                      -> tree(path)
@@ -137,7 +146,24 @@ fn diagnostics(list: String, core: String) -> ExitCode uses { Console, Env, File
   })
 }
 
-fn types(list: String, core: String, target: Target) -> ExitCode
+fn typed(m: Module, shapes: Shapes) -> List[String] {
+  Typing.check(m, shapes).problems
+}
+
+fn low_text(m: Module, shapes: Shapes) -> List[String] {
+  [Dump.module_text(Passes.build(m, shapes).module)]
+}
+
+fn low(m: Module, shapes: Shapes) -> List[String] {
+  Passes.build(m, shapes).problems
+}
+
+fn types(
+  list: String,
+  core: String,
+  target: Target,
+  check: fn(Module, Shapes) -> List[String],
+) -> ExitCode
   uses { Console, Env, FileSystem, Stdout } {
   stdout <- Stdout
   with_text(list, |paths| {
@@ -151,7 +177,7 @@ fn types(list: String, core: String, target: Target) -> ExitCode
             lowered = Lower.lower(target, typed, analysis.entry, analysis.files, analysis.sources)
             lowered.shapes match {
               Some(shapes) where lowered.problems.is_empty() -> {
-                mistakes = Typing.check(lowered.module, shapes).problems
+                mistakes = check(lowered.module, shapes)
                 String.concat(["## #{path}\n", ..mistakes.map(|m| "#{m}\n")])
               }
               _ -> skipped(lowered.problems.map(|p| p.message))

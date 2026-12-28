@@ -249,7 +249,7 @@ fn same_all(shapes: Shapes, xs: List[Type], ys: List[Type]) -> Bool {
 }
 
 ## Whether values of the types are held in the same way.
-fn same(shapes: Shapes, a: Type, b: Type) -> Bool {
+pub fn same(shapes: Shapes, a: Type, b: Type) -> Bool {
   (a, b) match {
     (MNever, _)              -> True
     (_, MNever)              -> True

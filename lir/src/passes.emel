@@ -1,0 +1,33 @@
+## The passes of the low IR, one after another.
+import Core.Ir
+import Core.Typing.{Shapes}
+import Explicit
+import Flow
+import Lift
+import Low.{Module}
+import Verify
+
+## The module, and what is wrong with it at the stage where the first mistake was found. The mistakes are those
+## of the compiler.
+pub type Built(module: Module, problems: List[String])
+
+pub fn build(m: Ir.Module, shapes: Shapes) -> Built {
+  flowed = Flow.convert(m, shapes)
+  start = flowed.problems.append(checked("flow", flowed.module, shapes))
+  if start.is_empty() {
+    lifted = Lift.lift(flowed.module)
+    wrong = checked("lifted", lifted, shapes)
+    if wrong.is_empty() {
+      explicit = Explicit.explicit(lifted)
+      Built(explicit, checked("explicit", explicit, shapes))
+    } else {
+      Built(lifted, wrong)
+    }
+  } else {
+    Built(flowed.module, start)
+  }
+}
+
+fn checked(stage: String, m: Module, shapes: Shapes) -> List[String] {
+  Verify.verify(m, shapes).map(|p| "#{stage}: #{p}")
+}
