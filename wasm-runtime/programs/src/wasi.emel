@@ -1,0 +1,465 @@
+## Programs for what the host gives: texts to the outputs, arguments, environment variables, random
+## numbers, the time, waits, and files. `scripts/wasm-runtime.py` has what they are run with.
+import WasmRuntime.Component.{Program}
+import WasmRuntime.Entry
+import WasmRuntime.Entry.{Entry}
+import WasmRuntime.Layout.{BYTES, EVENT, LENGTH}
+
+## A call of a function with Strings, whose result is printed.
+type Step(function: String, args: List[String])
+
+pub fn programs() -> List[(String, Program)] {
+  [
+    ("texts", texts()),
+    ("arguments", arguments()),
+    ("environment", environment()),
+    ("random", random()),
+    ("time", time()),
+    ("waits", waits()),
+    ("no_directory", steps([read("a.txt"), step("fs_exists", ["a.txt"])])),
+    ("reading", reading()),
+    ("writing", writing()),
+    ("directories", directories()),
+    ("removing", removing()),
+    ("copy", copy()),
+    ("files_again", files_again()),
+  ]
+}
+
+fn texts() -> Program {
+  program(
+    """
+    (func $main
+      (call $print_stdout (global.get $t.a))
+      (call $print_stderr (global.get $t.b))
+      (call $print_stdout (global.get $t.empty))
+      (call $print_stdout (global.get $t.b))
+      (call $print_line (global.get $t.a)))
+    """,
+    [Entry.string("t.a", "é "), Entry.string("t.b", "b\nc"), Entry.string("t.empty", "")],
+    ["print_stdout", "print_stderr"],
+  )
+}
+
+## The number of arguments, each in brackets, the two outside of them, and `$live`.
+fn arguments() -> Program {
+  program(
+    """
+    (func $main
+      (local $i i32)
+      (call $t.number (call $args_count))
+      (local.set $i (i32.const -1))
+      (loop $more
+        (call $print_stdout (global.get $t.open))
+        (call $t.print (call $args_at (local.get $i)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $more (i32.le_s (local.get $i) (call $args_count))))
+      (call $t.number (global.get $live)))
+    """,
+    [Entry.string("t.open", "=")],
+    ["args_count", "args_at", "print_stdout"],
+  )
+}
+
+fn environment() -> Program {
+  names = ["GRAFT_A", "GRAFT_EMPTY", "GRAFT_日本", "GRAFT_", "GRAFT_AB", "GRAFT_MISSING", ""]
+  steps(names.flat_map(|name| [step("env_has", [name]), step("env_get", [name])]))
+}
+
+## Whether every bit of an Int was both 0 and 1 in 1,000 of them, and whether 1,000 Floats are in [0, 1) and
+## about 1/2 in the middle.
+fn random() -> Program {
+  program(
+    """
+    (func $main
+      (local $i i32) (local $n i32) (local $all i32) (local $any i32)
+      (local $x f64) (local $sum f64) (local $ok i32)
+      (local.set $i (i32.const 1000))
+      (local.set $all (i32.const -1))
+      (local.set $ok (i32.const 1))
+      (loop $more
+        (local.set $n (call $random_int))
+        (local.set $all (i32.and (local.get $all) (local.get $n)))
+        (local.set $any (i32.or (local.get $any) (local.get $n)))
+        (local.set $x (call $random_float))
+        (local.set $sum (f64.add (local.get $sum) (local.get $x)))
+        (local.set $ok (i32.and (local.get $ok) (i32.and
+          (f64.ge (local.get $x) (f64.const 0)) (f64.lt (local.get $x) (f64.const 1)))))
+        (br_if $more (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+      (call $t.number (i32.and (i32.eqz (local.get $all))
+        (i32.eq (local.get $any) (i32.const -1))))
+      (call $t.number (local.get $ok))
+      (call $t.number (f64.lt
+        (f64.abs (f64.sub (local.get $sum) (f64.const 500))) (f64.const 100))))
+    """,
+    [],
+    ["random_int", "random_float"],
+  )
+}
+
+## The milliseconds of the time, as the thousands of seconds, the seconds and the rest.
+fn time() -> Program {
+  program(
+    """
+    (func $main
+      (local $now i64)
+      (local.set $now (call $clock_now))
+      (call $t.number (i32.wrap_i64 (i64.div_u (local.get $now) (i64.const 1000))))
+      (call $t.number (i32.wrap_i64 (i64.rem_u (local.get $now) (i64.const 1000)))))
+    """,
+    [],
+    ["clock_now"],
+  )
+}
+
+## Timers in a waitable set of the program, while it writes to both outputs: no event at first, those of the timer of
+## 20 ms and then of the one of 60 ms, which end while a line of 1,000,000 bytes is written, one that is cancelled,
+## and one that has ended when the host got a turn.
+fn waits() -> Program {
+  program(
+    """
+    (global $t.set (mut i32) (i32.const 0))
+    ;; A timer of so many milliseconds, which is in the set.
+    (func $t.timer (param $ms i64) (result i32)
+      (local $timer i32)
+      (local.set $timer
+        (call $host.wait_for (i64.mul (local.get $ms) (i64.const 1000000))))
+      ;; It has started.
+      (call $t.number (i32.and (local.get $timer) (i32.const 15)))
+      (local.set $timer (i32.shr_u (local.get $timer) (i32.const 4)))
+      (call $host.join (local.get $timer) (global.get $t.set))
+      (local.get $timer))
+    ;; Waits for the end of the timer: whether it is a subtask, is this one, and has returned.
+    (func $t.wait (param $timer i32)
+      (call $t.number (call $host.set_wait (global.get $t.set) (i32.const #{EVENT})))
+      (call $t.ended (local.get $timer)))
+    (func $t.ended (param $timer i32)
+      (local $handle i32) (local $status i32)
+      (local.set $handle (i32.load (i32.const #{EVENT})))
+      (local.set $status (i32.load (i32.const #{EVENT + 4})))
+      (call $t.number (i32.eq (local.get $handle) (local.get $timer)))
+      (call $t.number (local.get $status))
+      (call $host.subtask_drop (local.get $timer)))
+    (func $main
+      (local $short i32) (local $long i32) (local $line i32)
+      (global.set $t.set (call $host.set_new))
+      (local.set $long (call $t.timer (i64.const 60)))
+      (local.set $short (call $t.timer (i64.const 20)))
+      (call $t.number (call $host.set_poll (global.get $t.set) (i32.const #{EVENT})))
+      (call $print_error_line (global.get $t.text))
+      (call $t.wait (local.get $short))
+      (local.set $line (call $alloc_sized (i32.const #{BYTES + 1000001}) (global.get $string)))
+      (i32.store offset=#{LENGTH} (local.get $line) (i32.const 1000000))
+      (memory.fill (i32.add (local.get $line) (i32.const #{BYTES}))
+        (i32.const 120) (i32.const 1000000))
+      (call $t.print (local.get $line))
+      (call $print_error_line (global.get $t.text))
+      (call $t.wait (local.get $long))
+      (local.set $long (call $t.timer (i64.const 60000)))
+      (call $host.join (local.get $long) (i32.const 0))
+      (call $t.number (call $host.subtask_cancel (local.get $long)))
+      (call $host.subtask_drop (local.get $long))
+      (local.set $short (call $t.timer (i64.const 1)))
+      (loop $more
+        (drop (call $host.thread_yield))
+        (br_if $more
+          (i32.eqz (call $host.set_poll (global.get $t.set) (i32.const #{EVENT})))))
+      (call $t.ended (local.get $short))
+      (call $t.number (global.get $live)))
+    """,
+    [Entry.string("t.text", "text")],
+    [
+      "print_error_line",
+      "host.wait_for",
+      "host.join",
+      "host.set_new",
+      "host.set_wait",
+      "host.set_poll",
+      "host.subtask_drop",
+      "host.subtask_cancel",
+      "host.thread_yield",
+    ],
+  )
+}
+
+fn step(function: String, args: List[String]) -> Step {
+  Step(function, args)
+}
+
+fn read(path: String) -> Step {
+  step("fs_read_text", [path])
+}
+
+fn list(path: String) -> Step {
+  step("fs_list_directory", [path])
+}
+
+fn reading() -> Program {
+  paths = ["a.txt", "empty.txt", "日本/語.txt", "big.txt", "exact.txt", "link", "bom.txt"]
+  failing = [
+    "missing",
+    "missing/a",
+    "a.txt/a",
+    "日本",
+    "secret.txt",
+    "",
+    "/etc/hosts",
+    "../a",
+    "out",
+    "dangling",
+  ]
+  encoded = List.range(0, 6).map(|n| "good#{n}").append(List.range(0, 14).map(|n| "bad#{n}"))
+  seen = ["a.txt", "日本", "日本/", "link", "missing", "a.txt/a", "secret.txt", "", ".", "/", ".."]
+  steps(
+    List.flatten(
+      [
+        [paths, failing, encoded].flatten().map(read),
+        seen.flat_map(|p| [step("fs_exists", [p]), step("fs_is_directory", [p])]),
+      ],
+    ),
+  )
+}
+
+fn writing() -> Program {
+  long = String.concat(List.range(0, 20000).map(|_| "日本語\n"))
+  write = |path: String, text: String| step("fs_write_text", [path, text])
+  append = |path: String, text: String| step("fs_append_text", [path, text])
+  steps(
+    [
+      write("new.txt", "one\n"),
+      read("new.txt"),
+      append("new.txt", "二\n"),
+      append("new.txt", ""),
+      read("new.txt"),
+      write("new.txt", "3"),
+      read("new.txt"),
+      write("new.txt", ""),
+      read("new.txt"),
+      append("日本.txt", "added"),
+      read("日本.txt"),
+      write("long.txt", long),
+      append("long.txt", long),
+      read("long.txt"),
+      write("missing/a", ""),
+      append("missing/a", ""),
+      write("a.txt/a", ""),
+      write("日本", ""),
+      append("日本", ""),
+      write("secret.txt", ""),
+      write("/a", ""),
+      write("../a", ""),
+      write("", ""),
+    ],
+  )
+}
+
+fn directories() -> Program {
+  make = |path: String| step("fs_create_directory", [path])
+  steps(
+    [
+      list("none"),
+      list("many"),
+      list("names"),
+      list("missing"),
+      list("a.txt"),
+      list("a.txt/a"),
+      list("/"),
+      list(".."),
+      list("closed"),
+      make("x/y/日本/z"),
+      make("x/y"),
+      make("x/w/"),
+      make("x//v"),
+      list("x"),
+      list("x/y/日本"),
+      make("a.txt"),
+      make("a.txt/b"),
+      make("/tmp/x"),
+      make("../x"),
+      make("."),
+      make(""),
+      make("closed/x"),
+    ],
+  )
+}
+
+fn removing() -> Program {
+  remove = |path: String| step("fs_remove", [path])
+  steps(
+    [
+      remove("a.txt"),
+      remove("a.txt"),
+      remove("many"),
+      remove("none"),
+      step("fs_exists", ["none"]),
+      remove("link"),
+      remove("dangling"),
+      remove("to_names"),
+      step("fs_is_directory", ["names"]),
+      remove("missing/a"),
+      remove("big.txt/a"),
+      remove("closed/a"),
+      remove("/a"),
+      remove("../a"),
+    ],
+  )
+}
+
+## Reads `big.txt` and writes its text to `copy.txt`.
+fn copy() -> Program {
+  program(
+    """
+    (func $main
+      (local $outcome i32) (local $text i32)
+      (local.set $outcome (call $fs_read_text (global.get $t.from)))
+      (local.set $text (call $fs_outcome_text (local.get $outcome)))
+      (call $fs_release_outcome (local.get $outcome))
+      (call $drop (local.get $outcome))
+      (call $t.outcome (call $fs_write_text (global.get $t.to) (local.get $text)))
+      (call $drop (local.get $text))
+      (call $t.number (global.get $live)))
+    #{SHOW_OUTCOME}
+    """,
+    [Entry.string("t.from", "big.txt"), Entry.string("t.to", "copy.txt"), ..outcome_data()],
+    ["fs_read_text", "fs_write_text", ..OUTCOME_NEEDS],
+  )
+}
+
+## Reads and lists 1,000 times: how much the heap has grown after the first time, and `$live`.
+fn files_again() -> Program {
+  program(
+    """
+    (func $t.once
+      (call $drop (call $fs_read_text (global.get $t.file)))
+      (call $drop (call $fs_read_text (global.get $t.missing)))
+      (call $drop (call $fs_read_text (global.get $t.bad)))
+      (call $drop (call $fs_write_text (global.get $t.new) (global.get $t.file)))
+      (call $drop (call $fs_list_directory (global.get $t.names))))
+    (func $main
+      (local $left i32) (local $heap i32)
+      (call $t.once)
+      (local.set $heap (global.get $heap))
+      (local.set $left (i32.const 1000))
+      (loop $more
+        (call $t.once)
+        (br_if $more (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+      (call $t.number (i32.sub (global.get $heap) (local.get $heap)))
+      (call $t.number (global.get $live)))
+    """,
+    [
+      Entry.string("t.file", "a.txt"),
+      Entry.string("t.missing", "missing"),
+      Entry.string("t.bad", "bad0"),
+      Entry.string("t.new", "again.txt"),
+      Entry.string("t.names", "names"),
+    ],
+    ["fs_read_text", "fs_write_text", "fs_list_directory"],
+  )
+}
+
+## Calls the functions and prints each result: a Bool as 0 or 1, a String, and of an outcome the error or `ok`, then
+## the text, or its length if it is long, and the names, each after `- `. Prints `$live` at the end.
+fn steps(all: List[Step]) -> Program {
+  numbered = List.enumerate(all)
+  name = |i: Int, j: Int| "t.arg_#{i}_#{j}"
+  calls = numbered.map(|(i, s)| {
+    args = List.enumerate(s.args).map(|(j, _)| "(global.get $#{name(i, j)})")
+    shown = s.function match {
+      "fs_exists"       -> "t.number"
+      "fs_is_directory" -> "t.number"
+      "env_has"         -> "t.number"
+      "env_get"         -> "t.print"
+      _                 -> "t.outcome"
+    }
+    "(call $#{shown} (call $#{s.function} #{String.join(args, " ")}))"
+  })
+  texts = numbered.flat_map(
+    |(i, s)| List.enumerate(s.args).map(|(j, a)| Entry.string(name(i, j), a)),
+  )
+  files = !all.any(|s| s.function.starts_with("env_"))
+  program(
+    """
+    (func $main
+      #{String.join(calls, "\n")}
+      (call $t.number (global.get $live)))
+    #{if files { SHOW_OUTCOME } else { "" }}
+    """,
+    List.append(texts, if files { outcome_data() } else { [] }),
+    List.append(all.map(|s| s.function), if files { OUTCOME_NEEDS } else { [] }),
+  )
+}
+
+fn outcome_data() -> List[Entry] {
+  [Entry.string("t.ok", "ok"), Entry.string("t.item", "- ")]
+}
+
+const OUTCOME_NEEDS = [
+  "fs_outcome_error",
+  "fs_outcome_message",
+  "fs_outcome_text",
+  "fs_outcome_name_count",
+  "fs_outcome_name_at",
+  "fs_release_outcome",
+  "print_stdout",
+]
+
+## Takes the outcome.
+const SHOW_OUTCOME = """
+  (func $t.outcome (param $outcome i32)
+    (local $string i32) (local $i i32)
+    (local.set $string (call $fs_outcome_error (local.get $outcome)))
+    (if (i32.eqz (i32.load offset=8 (local.get $string)))
+      (then (local.set $string (global.get $t.ok))))
+    (call $t.print (local.get $string))
+    (local.set $string (call $fs_outcome_message (local.get $outcome)))
+    (if (i32.load offset=8 (local.get $string)) (then (unreachable)))
+    (call $drop (local.get $string))
+    (local.set $string (call $fs_outcome_text (local.get $outcome)))
+    (if (i32.gt_u (i32.load offset=8 (local.get $string)) (i32.const 100))
+      (then
+        (call $t.number (i32.load offset=8 (local.get $string)))
+        (call $drop (local.get $string)))
+      (else
+        (if (i32.load offset=8 (local.get $string))
+          (then (call $t.print (local.get $string)))
+          (else (call $drop (local.get $string))))))
+    (block $done
+      (loop $more
+        (br_if $done
+          (i32.eq (local.get $i) (call $fs_outcome_name_count (local.get $outcome))))
+        (call $print_stdout (global.get $t.item))
+        (call $t.print (call $fs_outcome_name_at (local.get $outcome) (local.get $i)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $more)))
+    (call $fs_release_outcome (local.get $outcome))
+    (call $drop (local.get $outcome)))
+  """
+
+## A program with `$t.print`, which prints a String and gives up its reference, and `$t.number`, which prints an Int.
+fn program(code: String, data: List[Entry], needs: List[String]) -> Program {
+  Program(
+    """
+    #{code}
+    (func $t.print (param $string i32)
+      (call $print_line (local.get $string))
+      (call $drop (local.get $string)))
+    (func $t.number (param $n i32)
+      (local $string i32) (local $length i32) (local $rest i32)
+      (local.set $rest (local.get $n))
+      (loop $count
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))
+        (br_if $count (local.tee $rest (i32.div_u (local.get $rest) (i32.const 10)))))
+      (local.set $string (call $alloc_sized
+        (i32.add (i32.const #{BYTES + 1}) (local.get $length)) (global.get $string)))
+      (i32.store offset=#{LENGTH} (local.get $string) (local.get $length))
+      (loop $digit
+        (i32.store8 offset=#{BYTES - 1} (i32.add (local.get $string) (local.get $length))
+          (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+        (local.set $n (i32.div_u (local.get $n) (i32.const 10)))
+        (br_if $digit (local.tee $length (i32.sub (local.get $length) (i32.const 1)))))
+      (call $t.print (local.get $string)))
+    """,
+    data,
+    ["alloc_sized", "string", "drop", "live", "print_line", ..needs],
+  )
+}

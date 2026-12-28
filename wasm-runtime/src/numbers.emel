@@ -1,0 +1,414 @@
+## Arithmetic on integers beyond what an instruction does, and their conversions. An Int, UInt or
+## UInt8 is an i32, an Int64 or UInt64 an i64.
+import Entry
+import Entry.{Entry}
+import Layout.{BYTES, LENGTH}
+
+const MAX_INT = "0x7FFFFFFF"
+
+const MAX_UINT64 = "0xFFFFFFFFFFFFFFFF"
+
+pub fn entries() -> List[Entry] {
+  List.flatten([texts(), parsing(), options(), division(), shifts()])
+}
+
+fn texts() -> List[Entry] {
+  [
+    decimal(),
+    signed("int_to_string", "i32", "(i64.extend_i32_s (local.get $n))"),
+    signed("int64_to_string", "i64", "(local.get $n)"),
+    unsigned("uint_to_string", "i32", "(i64.extend_i32_u (local.get $n))"),
+    unsigned("uint64_to_string", "i64", "(local.get $n)"),
+    text_and_int(),
+  ]
+}
+
+## `decimal(n: i64, negative) -> string`: the digits of `n`, which has no sign, after a `-` if
+## `negative` is 1.
+fn decimal() -> Entry {
+  Entry.code(
+    "decimal",
+    ["new_string"],
+    """
+    (func $decimal (param $n i64) (param $negative i32) (result i32)
+      (local $rest i64) (local $length i32) (local $string i32) (local $at i32)
+      (local.set $rest (local.get $n))
+      (local.set $length (local.get $negative))
+      (loop $more
+        (local.set $length (i32.add (local.get $length) (i32.const 1)))
+        (local.set $rest (i64.div_u (local.get $rest) (i64.const 10)))
+        (br_if $more (i32.eqz (i64.eqz (local.get $rest)))))
+      (local.set $string (call $new_string (local.get $length)))
+      (if (local.get $negative)
+        (then (i32.store8 offset=#{BYTES} (local.get $string) (i32.const 0x2D))))
+      (local.set $at (i32.add (local.get $string) (local.get $length)))
+      (loop $more
+        (local.set $rest (i64.div_u (local.get $n) (i64.const 10)))
+        (i64.store8 offset=#{BYTES - 1} (local.get $at)
+          (i64.add (i64.const 0x30)
+            (i64.sub (local.get $n) (i64.mul (local.get $rest) (i64.const 10)))))
+        (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+        (local.set $n (local.get $rest))
+        (br_if $more (i32.eqz (i64.eqz (local.get $n)))))
+      (local.get $string))
+    """,
+  )
+}
+
+## `name(n) -> string`. `wide` is `n` as an i64. The negation of the smallest one is itself, which
+## `$decimal` reads as 2^63.
+fn signed(name: String, ty: String, wide: String) -> Entry {
+  Entry.code(
+    name,
+    ["decimal"],
+    """
+    (func $#{name} (param $n #{ty}) (result i32)
+      (local $wide i64)
+      (local.set $wide #{wide})
+      (if (result i32) (i64.lt_s (local.get $wide) (i64.const 0))
+        (then (call $decimal (i64.sub (i64.const 0) (local.get $wide)) (i32.const 1)))
+        (else (call $decimal (local.get $wide) (i32.const 0)))))
+    """,
+  )
+}
+
+## `name(n) -> string`. `wide` is `n` as an i64.
+fn unsigned(name: String, ty: String, wide: String) -> Entry {
+  Entry.code(
+    name,
+    ["decimal"],
+    """
+    (func $#{name} (param $n #{ty}) (result i32)
+      (call $decimal #{wide} (i32.const 0)))
+    """,
+  )
+}
+
+## `text_and_int(text, n) -> string`: for messages. `text` is static.
+fn text_and_int() -> Entry {
+  Entry.code(
+    "text_and_int",
+    ["int_to_string", "string_append", "drop"],
+    """
+    (func $text_and_int (param $text i32) (param $n i32) (result i32)
+      (local $digits i32) (local $string i32)
+      (local.set $digits (call $int_to_string (local.get $n)))
+      (local.set $string (call $string_append (local.get $text) (local.get $digits)))
+      (call $drop (local.get $digits))
+      (local.get $string))
+    """,
+  )
+}
+
+fn parsing() -> List[Entry] {
+  [parse_digits(), int_parse(), uint_parse(), uint64_parse()]
+}
+
+## `parse_digits(string, from, most: i64) -> (value: i64, ok)`: the number that the text from the
+## byte `from` on is. It is not one if there are no digits, if there is anything else, or if it is
+## more than `most`, which has no sign and is at least 9.
+fn parse_digits() -> Entry {
+  Entry.code(
+    "parse_digits",
+    [],
+    """
+    (func $parse_digits (param $string i32) (param $from i32) (param $most i64)
+      (result i64 i32)
+      (local $end i32) (local $value i64) (local $digit i64)
+      (local.set $end
+        (i32.add (local.get $string) (i32.load offset=#{LENGTH} (local.get $string))))
+      (local.set $string (i32.add (local.get $string) (local.get $from)))
+      (block $wrong
+        (br_if $wrong (i32.eq (local.get $string) (local.get $end)))
+        (loop $more
+          (local.set $digit (i64.sub
+            (i64.load8_u offset=#{BYTES} (local.get $string)) (i64.const 0x30)))
+          (br_if $wrong (i64.gt_u (local.get $digit) (i64.const 9)))
+          (br_if $wrong (i64.gt_u (local.get $value)
+            (i64.div_u (i64.sub (local.get $most) (local.get $digit)) (i64.const 10))))
+          (local.set $value (i64.add
+            (i64.mul (local.get $value) (i64.const 10)) (local.get $digit)))
+          (local.set $string (i32.add (local.get $string) (i32.const 1)))
+          (br_if $more (i32.ne (local.get $string) (local.get $end))))
+        (return (local.get $value) (i32.const 1)))
+      (i64.const 0)
+      (i32.const 0))
+    """,
+  )
+}
+
+## `int_parse(string) -> option`: with an optional `+` or `-`.
+fn int_parse() -> Entry {
+  Entry.code(
+    "int_parse",
+    ["parse_digits", "wrap", "some_val", "none"],
+    """
+    (func $int_parse (param $string i32) (result i32)
+      (local $value i64) (local $ok i32) (local $first i32) (local $negative i32)
+      (if (i32.load offset=#{LENGTH} (local.get $string))
+        (then (local.set $first (i32.load8_u offset=#{BYTES} (local.get $string)))))
+      (local.set $negative (i32.eq (local.get $first) (i32.const 0x2D)))
+      (call $parse_digits (local.get $string)
+        (i32.or (local.get $negative) (i32.eq (local.get $first) (i32.const 0x2B)))
+        (i64.add (i64.const #{MAX_INT}) (i64.extend_i32_u (local.get $negative))))
+      (local.set $ok)
+      (local.set $value)
+      (if (i32.eqz (local.get $ok)) (then (return (global.get $none))))
+      (if (local.get $negative)
+        (then (local.set $value (i64.sub (i64.const 0) (local.get $value)))))
+      (call $wrap (local.get $value) (global.get $some_val)))
+    """,
+  )
+}
+
+## `uint_parse(string, most) -> option`: with an optional `+`; `None` if it is more than `most`,
+## which has no sign.
+fn uint_parse() -> Entry {
+  parse_unsigned(
+    "uint_parse",
+    "(param $string i32) (param $most i32)",
+    "(i64.extend_i32_u (local.get $most))",
+  )
+}
+
+## `uint64_parse(string) -> option`: with an optional `+`.
+fn uint64_parse() -> Entry {
+  parse_unsigned("uint64_parse", "(param $string i32)", "(i64.const #{MAX_UINT64})")
+}
+
+fn parse_unsigned(name: String, params: String, most: String) -> Entry {
+  Entry.code(
+    name,
+    ["parse_digits", "wrap", "some_val", "none"],
+    """
+    (func $#{name} #{params} (result i32)
+      (local $value i64) (local $ok i32) (local $plus i32)
+      (if (i32.load offset=#{LENGTH} (local.get $string)) (then
+        (local.set $plus
+          (i32.eq (i32.load8_u offset=#{BYTES} (local.get $string)) (i32.const 0x2B)))))
+      (call $parse_digits (local.get $string) (local.get $plus) #{most})
+      (local.set $ok)
+      (local.set $value)
+      (if (result i32) (local.get $ok)
+        (then (call $wrap (local.get $value) (global.get $some_val)))
+        (else (global.get $none))))
+    """,
+  )
+}
+
+## The operations that give an option.
+fn options() -> List[Entry] {
+  int = "(param $a i32) (param $b i32)"
+  long = "(param $a i64) (param $b i64)"
+  # Both ends included.
+  range = |ty: String| "(param $n #{ty}) (param $low #{ty}) (param $high #{ty})"
+  outside = |ty: String| {
+    """
+    (i32.or
+      (#{ty}.lt_s (local.get $n) (local.get $low))
+      (#{ty}.gt_s (local.get $n) (local.get $high)))
+    """
+  }
+  [
+    checked_int("int_checked_add", "add"),
+    checked_int("int_checked_sub", "sub"),
+    option(
+      "uint8_checked_add",
+      int,
+      "(i32.gt_u (i32.add (local.get $a) (local.get $b)) (i32.const 255))",
+      "(i64.extend_i32_u (i32.add (local.get $a) (local.get $b)))",
+    ),
+    option(
+      "uint_checked_add",
+      int,
+      "(i32.lt_u (i32.add (local.get $a) (local.get $b)) (local.get $a))",
+      "(i64.extend_i32_u (i32.add (local.get $a) (local.get $b)))",
+    ),
+    # For UInt8 too.
+    option(
+      "uint_checked_sub",
+      int,
+      "(i32.lt_u (local.get $a) (local.get $b))",
+      "(i64.extend_i32_u (i32.sub (local.get $a) (local.get $b)))",
+    ),
+    # The sum has another sign than both numbers.
+    checked_int64("int64_checked_add", "add", "(i64.xor (local.get $b) (local.get $result))"),
+    # The difference and `$b` have another sign than `$a`.
+    checked_int64("int64_checked_sub", "sub", "(i64.xor (local.get $a) (local.get $b))"),
+    option(
+      "uint64_checked_add",
+      long,
+      "(i64.lt_u (i64.add (local.get $a) (local.get $b)) (local.get $a))",
+      "(i64.add (local.get $a) (local.get $b))",
+    ),
+    option(
+      "uint64_checked_sub",
+      long,
+      "(i64.lt_u (local.get $a) (local.get $b))",
+      "(i64.sub (local.get $a) (local.get $b))",
+    ),
+    option("int_in_range", range("i32"), outside("i32"), "(i64.extend_i32_u (local.get $n))"),
+    option("int64_to_uint_in_range", range("i64"), outside("i64"), "(local.get $n)"),
+    # For Int64 to UInt64 and back.
+    option(
+      "int64_if_nonnegative",
+      "(param $n i64)",
+      "(i64.lt_s (local.get $n) (i64.const 0))",
+      "(local.get $n)",
+    ),
+    option(
+      "uint64_to_uint",
+      "(param $n i64)",
+      "(i64.gt_u (local.get $n) (i64.const 0xFFFFFFFF))",
+      "(local.get $n)",
+    ),
+  ]
+}
+
+## `name(params) -> option`: `None` if `fails`, else `Some` of the word `value`.
+fn option(name: String, params: String, fails: String, value: String) -> Entry {
+  Entry.code(
+    name,
+    ["none", "wrap", "some_val"],
+    """
+    (func $#{name} #{params} (result i32)
+      (if (result i32) #{fails}
+        (then (global.get $none))
+        (else (call $wrap #{value} (global.get $some_val)))))
+    """,
+  )
+}
+
+## `name(a, b) -> option`, on Int: `None` if the result as an i64 is not in the range of an i32.
+fn checked_int(name: String, op: String) -> Entry {
+  Entry.code(
+    name,
+    ["none", "wrap", "some_val"],
+    """
+    (func $#{name} (param $a i32) (param $b i32) (result i32)
+      (local $wide i64)
+      (local.set $wide (i64.#{op}
+        (i64.extend_i32_s (local.get $a)) (i64.extend_i32_s (local.get $b))))
+      (if (result i32) (i64.ne (local.get $wide) (i64.extend32_s (local.get $wide)))
+        (then (global.get $none))
+        (else (call $wrap (local.get $wide) (global.get $some_val)))))
+    """,
+  )
+}
+
+## `name(a, b) -> option`, on Int64: `None` if the result has another sign than `$a`, and `others`,
+## which is negative if two other signs differ, says that this is an overflow.
+fn checked_int64(name: String, op: String, others: String) -> Entry {
+  Entry.code(
+    name,
+    ["none", "wrap", "some_val"],
+    """
+    (func $#{name} (param $a i64) (param $b i64) (result i32)
+      (local $result i64)
+      (local.set $result (i64.#{op} (local.get $a) (local.get $b)))
+      (if (result i32)
+        (i64.lt_s
+          (i64.and (i64.xor (local.get $a) (local.get $result)) #{others})
+          (i64.const 0))
+        (then (global.get $none))
+        (else (call $wrap (local.get $result) (global.get $some_val)))))
+    """,
+  )
+}
+
+## Division, which the caller has made sure is not by 0. The smallest number divided by -1 is
+## itself, where `div_s` traps; `rem_s` gives 0 for it.
+fn division() -> List[Entry] {
+  [div("idiv", "i32"), rem("irem", "i32"), div("ldiv", "i64"), rem("lrem", "i64")]
+}
+
+fn div(name: String, ty: String) -> Entry {
+  Entry.code(
+    name,
+    [],
+    """
+    (func $#{name} (param $a #{ty}) (param $b #{ty}) (result #{ty})
+      (if (#{ty}.eq (local.get $b) (#{ty}.const -1))
+        (then (return (#{ty}.sub (#{ty}.const 0) (local.get $a)))))
+      (#{ty}.div_s (local.get $a) (local.get $b)))
+    """,
+  )
+}
+
+fn rem(name: String, ty: String) -> Entry {
+  Entry.code(
+    name,
+    [],
+    """
+    (func $#{name} (param $a #{ty}) (param $b #{ty}) (result #{ty})
+      (#{ty}.rem_s (local.get $a) (local.get $b)))
+    """,
+  )
+}
+
+fn shifts() -> List[Entry] {
+  [
+    Entry.string("negative_shift_text", "negative shift amount: "),
+    negative_shift(),
+    shift("ishl", "i32", "shl"),
+    shift("iushr", "i32", "shr_u"),
+    shift_signed("ishr", "i32"),
+    shift("lshl", "i64", "shl"),
+    shift("lushr", "i64", "shr_u"),
+    shift_signed("lshr", "i64"),
+  ]
+}
+
+## `negative_shift(by)`: raises the defect.
+fn negative_shift() -> Entry {
+  Entry.code(
+    "negative_shift",
+    ["raise", "text_and_int", "negative_shift_text"],
+    """
+    (func $negative_shift (param $by i32)
+      (call $raise (call $text_and_int (global.get $negative_shift_text) (local.get $by))))
+    """,
+  )
+}
+
+## `name(a, by: i32) -> result`: 0 if `by` is the number of bits or more. A negative one is a
+## defect.
+fn shift(name: String, ty: String, op: String) -> Entry {
+  Entry.code(
+    name,
+    ["negative_shift"],
+    """
+    (func $#{name} (param $a #{ty}) (param $by i32) (result #{ty})
+      (if (i32.lt_u (local.get $by) (i32.const #{bits(ty)}))
+        (then (return (#{ty}.#{op} (local.get $a) #{amount(ty)}))))
+      (if (i32.lt_s (local.get $by) (i32.const 0)) (then (call $negative_shift (local.get $by))))
+      (#{ty}.const 0))
+    """,
+  )
+}
+
+## `name(a, by: i32) -> result`: keeps the sign, which is all that is left if `by` is the number of
+## bits or more. A negative one is a defect.
+fn shift_signed(name: String, ty: String) -> Entry {
+  Entry.code(
+    name,
+    ["negative_shift"],
+    """
+    (func $#{name} (param $a #{ty}) (param $by i32) (result #{ty})
+      (if (i32.lt_s (local.get $by) (i32.const 0)) (then
+        (call $negative_shift (local.get $by))
+        (return (#{ty}.const 0))))
+      (if (i32.ge_u (local.get $by) (i32.const #{bits(ty)}))
+        (then (local.set $by (i32.const #{bits(ty) - 1}))))
+      (#{ty}.shr_s (local.get $a) #{amount(ty)}))
+    """,
+  )
+}
+
+fn bits(ty: String) -> Int {
+  if ty == "i64" { 64 } else { 32 }
+}
+
+fn amount(ty: String) -> String {
+  if ty == "i64" { "(i64.extend_i32_u (local.get $by))" } else { "(local.get $by)" }
+}

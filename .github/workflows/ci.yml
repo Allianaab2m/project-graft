@@ -28,11 +28,11 @@ jobs:
       - uses: bytecodealliance/actions/wasmtime/setup@v1
         with:
           version: 49.0.3
-      # The Pomes of this repository: syntax, fmt, check, core, js, lir, c and wasm-runtime, and the root with the
-      # command line.
+      # The Pomes of this repository: syntax, fmt, check, core, js, lir, c, wasm-runtime and wasm, and the root with
+      # the command line.
       - name: Install, format and check each Pome
         run: |
-          for pome in syntax fmt check core js lir c wasm-runtime wasm-runtime/programs .; do
+          for pome in syntax fmt check core js lir c wasm-runtime wasm-runtime/programs wasm .; do
             (cd "$pome" && emela pome install && emela fmt --check && emela check)
           done
       - name: Test each Pome on js, native and wasm
@@ -68,6 +68,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: 49.0.3
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -81,8 +84,8 @@ jobs:
           emela pome install
           emela build --target native .
       - name: Compare the syntax, the format, the diagnostics and the programs
-        run: GRAFT=target/emela/native/main scripts/compare.py corpus/emela syntax fmt check run run-native types low
+        run: GRAFT=target/emela/native/main scripts/compare.py corpus/emela syntax fmt check run run-native run-wasm types low
       - name: Compare on inputs made at random
         run: GRAFT=target/emela/native/main scripts/compare.py corpus/emela mutants reflow
       - name: Build Graft with Graft
-        run: scripts/compare.py corpus/emela selfhost selfhost-native
+        run: scripts/compare.py corpus/emela selfhost selfhost-native selfhost-wasm

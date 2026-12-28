@@ -28,7 +28,7 @@
 ## ```text
 ## DESC_SIZE     0  the size of the object in bytes, the header included; 0 if objects differ in size
 ## DESC_TAG      4  the index of the constructor
-## DESC_REFS     8  the number of references in the object
+## DESC_REFS     8  the number of references in the object; ALL_REFS if every element of an array is one
 ## DESC_OFFSETS 12  the offset of each from the start of the object, 4 bytes for one
 ## ```
 ##
@@ -39,6 +39,21 @@
 ## BLOCK_SIZE 12  the size of the block in bytes, as the allocator rounded it
 ## BYTES      16  the text in UTF-8, then one byte where a line break goes when it is printed
 ## ```
+##
+## An array has its number of elements in LENGTH, BLOCK_SIZE, and its elements from BYTES on, 8 bytes each as slots.
+## Bytes are held as a String.
+##
+## What values are, in locals and slots: an Int, UInt, UInt8 or Bool is an i32 (a UInt8 from 0 to 255), an Int64
+## or UInt64 an i64, a Float an f64, and everything else a reference, an i32. Where the runtime takes a value of any
+## type, it takes the 8 bytes of its slot as an i64 (a "word").
+##
+## - A list is 0 if it is empty, else an object with its head in slot 0 and its tail in slot 1.
+## - The first field of a constructor is in slot 0. `Some` has the tag 0 and `None` 1.
+## - A function value has the index of its function in the table in slot 0, and what it captured from slot 1 on. The
+##   function takes the value itself first and the evidence table last.
+##
+## The functions of the runtime only look at the references that they get, and give one to the caller with what
+## they return, unless they say otherwise.
 ##
 ## Blocks have sizes of a multiple of 8 up to SMALL, and four sizes for each power of 2 above. A
 ## free block goes to the bin of its size and is only used again for that size: blocks are neither
@@ -75,6 +90,8 @@ pub const DESC_TAG = 4
 pub const DESC_REFS = 8
 
 pub const DESC_OFFSETS = 12
+
+pub const ALL_REFS = -1
 
 pub const LENGTH = 8
 

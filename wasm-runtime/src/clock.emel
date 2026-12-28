@@ -1,0 +1,57 @@
+## The time, and the wait for a timer, which the event loop goes on from.
+import Entry
+import Entry.{Entry}
+
+pub fn entries() -> List[Entry] {
+  [
+    Entry.outer(
+      "wasi.system_clock",
+      [],
+      """
+      (import "wasi:clocks/system-clock@0.3.0" (instance $wasi.system_clock
+        (type $i (record (field "seconds" s64) (field "nanoseconds" u32)))
+        (export "instant" (type $instant (eq $i)))
+        (export "now" (func (result $instant)))))
+      """,
+    ),
+    Entry.outer(
+      "wasi.monotonic_clock",
+      [],
+      """
+      (import "wasi:clocks/monotonic-clock@0.3.0" (instance $wasi.monotonic_clock
+        (export "wait-for" (func async (param "how-long" u64)))))
+      """,
+    ),
+    Entry.host(
+      "host.now",
+      ["wasi.system_clock"],
+      "(param i32)",
+      "(canon lower (func $wasi.system_clock \"now\") (memory $memory))",
+    ),
+    # `wait_for(nanoseconds) -> status`: does not wait. The status is that of a subtask, with its handle from bit 4
+    # on: 2 and no handle if it has ended already.
+    Entry.host(
+      "host.wait_for",
+      ["wasi.monotonic_clock"],
+      "(param i64) (result i32)",
+      "(canon lower (func $wasi.monotonic_clock \"wait-for\") async)",
+    ),
+    clock_now(),
+  ]
+}
+
+## `clock_now() -> milliseconds`: since the Unix epoch, as an Int64.
+fn clock_now() -> Entry {
+  Entry.code(
+    "clock_now",
+    ["host.now", "host_result"],
+    """
+    (func $clock_now (result i64)
+      (call $host.now (global.get $host_result))
+      (i64.add
+        (i64.mul (i64.load (global.get $host_result)) (i64.const 1000))
+        (i64.extend_i32_u (i32.div_u
+          (i32.load offset=8 (global.get $host_result)) (i32.const 1000000)))))
+    """,
+  )
+}

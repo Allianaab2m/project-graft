@@ -1,0 +1,73 @@
+## The objects that both the runtime and the code of the compiler make: lists, options, boxes, arrays.
+import Entry
+import Entry.{Entry, Word}
+import Layout
+import Layout.{ALL_REFS}
+
+pub fn entries() -> List[Entry] {
+  [
+    # A list whose heads are references, or are not.
+    Entry.descriptor("cons_ref", 0, 2, [0, 1]),
+    Entry.descriptor("cons_val", 0, 2, [1]),
+    Entry.descriptor("some_ref", 0, 1, [0]),
+    Entry.descriptor("some_val", 0, 1, []),
+    Entry.descriptor("none_desc", 1, 0, []),
+    Entry.object("none", "none_desc"),
+    Entry.descriptor("box", 0, 1, []),
+    Entry.descriptor("cell_ref", 0, 1, [0]),
+    Entry.descriptor("cell_val", 0, 1, []),
+    Entry.data("array_ref", [Word(0), Word(0), Word(ALL_REFS)]),
+    Entry.data("array_val", [Word(0), Word(0), Word(0)]),
+    cons(),
+    wrap(),
+    cell_put(),
+  ]
+}
+
+## `cons(head, tail, descriptor) -> list`: takes the references. `head` is a word.
+fn cons() -> Entry {
+  Entry.code(
+    "cons",
+    ["alloc"],
+    """
+    (func $cons (param $head i64) (param $tail i32) (param $desc i32) (result i32)
+      (local $list i32)
+      (local.set $list (call $alloc (i32.const #{Layout.size(2)}) (local.get $desc)))
+      (i64.store offset=#{Layout.slot(0)} (local.get $list) (local.get $head))
+      (i32.store offset=#{Layout.slot(1)} (local.get $list) (local.get $tail))
+      (local.get $list))
+    """,
+  )
+}
+
+## `wrap(value, descriptor) -> object`: an object with one slot, for `some_*`, `box` and `cell_*`. Takes the
+## reference. `value` is a word.
+fn wrap() -> Entry {
+  Entry.code(
+    "wrap",
+    ["alloc"],
+    """
+    (func $wrap (param $value i64) (param $desc i32) (result i32)
+      (local $object i32)
+      (local.set $object (call $alloc (i32.const #{Layout.size(1)}) (local.get $desc)))
+      (i64.store offset=#{Layout.slot(0)} (local.get $object) (local.get $value))
+      (local.get $object))
+    """,
+  )
+}
+
+## `cell_put(cell, value)`: replaces the reference in the cell. Takes the new one, and gives up the old one last, as
+## that may free objects.
+fn cell_put() -> Entry {
+  Entry.code(
+    "cell_put",
+    ["drop"],
+    """
+    (func $cell_put (param $cell i32) (param $value i32)
+      (local $old i32)
+      (local.set $old (i32.load offset=#{Layout.slot(0)} (local.get $cell)))
+      (i32.store offset=#{Layout.slot(0)} (local.get $cell) (local.get $value))
+      (call $drop (local.get $old)))
+    """,
+  )
+}

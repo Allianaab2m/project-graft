@@ -11,11 +11,14 @@ Stages (all but `mutants` and `reflow` by default):
   run       the exit code, stdout and stderr of the JS that each builds, for what `emela` accepts
   run-native  the same for native: the C of Graft is run with the leak check of the runtime, and once more
             with a check of memory: AddressSanitizer, or Guard Malloc on a Mac where that does not work. Programs that Graft cannot build for native yet are not compared
+  run-wasm  the same for wasm: the WAT of Graft is run in wasmtime (EMELA_WASMTIME, or `wasmtime` on PATH), once
+            as it is and once with checks of memory (`graft build --target wasm --checked`)
   types     the types in the Core IR for native and wasm (`graft types`), on what `check` accepts; there is
             nothing of `emela` to compare with
   low       the same for the low IR (`graft low`), after each of its passes
   selfhost  Graft built by Graft: the JS build and what it builds itself are the same
   selfhost-native  the same for native: the C of Graft, and the C that Graft makes when built from it
+  selfhost-wasm  the same for wasm: Graft, run in wasmtime, builds itself
   mutants   `syntax` on files broken at random (--count, --seed)
   reflow    `fmt` on files with whitespace moved and names stretched at random
 
@@ -629,6 +632,61 @@ os.execvp("cc", ["cc", *({str(objects['plain'])!r} if a.endswith("emela_runtime.
             report.add(path, found)
 
 
+WASMTIME = os.environ.get("EMELA_WASMTIME") or "wasmtime"
+
+
+def run_wasm(graft, report, paths):
+    lib = report.checkout / "crates/emela-core/lib"
+    home = WORK / "run-wasm"
+    home.mkdir(parents=True, exist_ok=True)
+
+    def behaviour(file):
+        with tempfile.TemporaryDirectory() as empty:
+            code, stdout, stderr = run([WASMTIME, "run", "-S", "p3=y", file], cwd=empty, timeout=30)
+        # A trap names the functions around it.
+        trapped = isinstance(code, int) and "wasm trap" in stderr
+        return ["trap" if trapped else code, stdout, "" if trapped else stderr]
+
+    def reference(path):
+        def ask():
+            out = home / "emela" / digest(path)
+            out.mkdir(parents=True, exist_ok=True)
+            code = run([EMELA, "build", "--target", "wasm", "--out-dir", out, path])[0]
+            return behaviour(out / "main.wasm") if code == 0 and (out / "main.wasm").exists() else None
+        return remembered("run-wasm", path, ask)
+
+    def one(path):
+        theirs = reference(path)
+        if theirs is None or theirs[0] == "timeout":
+            return None
+        out = home / "graft" / digest(path)
+        names = ("exit code", "stdout", "stderr")
+        for flags in ([], ["--checked"]):
+            code, _, err = run([*graft, "build", "--target", "wasm", *flags, path, lib, out])
+            if code != 0:
+                if "`wasm` yet" in err:
+                    return None
+                return [f"graft does not build it: {line}" for line in err.split("\n")[:5]]
+            mine = behaviour(out / "main.wat")
+            # What is slow or needs much memory may not end with the checks, which is no mistake.
+            if flags and mine[0] == "timeout":
+                continue
+            found = [f"{' '.join([n, *flags])}: emela {a!r:.300}, graft {b!r:.600}"
+                     for n, a, b in zip(names, theirs, mine) if a != b]
+            if found:
+                again = home / "emela" / digest(path) / "main.wasm"
+                return None if again.exists() and behaviour(again) != theirs else found
+        return []
+
+    has_main = [p for p in paths if p != ROOT and
+                (p.is_dir() and (p / "src/main.emel").exists() or p.is_file() and "fn main" in p.read_text())]
+    for path, found in zip(has_main, each(one, has_main)):
+        if found is None:
+            report.skip(path)
+        else:
+            report.add(path, found)
+
+
 def verified(command, graft, report, paths):
     """Each program is lowered for the targets that need types, and checked by `graft <command>`."""
     has_main = [p for p in paths if
@@ -689,16 +747,37 @@ def selfhost_native(graft, report, _):
     report.add(ROOT, found)
 
 
+def selfhost_wasm(graft, report, _):
+    # A program on wasm only opens files below the directory that it is given.
+    home = WORK / "self-wasm"
+    shutil.rmtree(home / "tree", ignore_errors=True)
+    shutil.copytree(ROOT, home / "tree/graft", ignore=shutil.ignore_patterns("target", "corpus", ".*"))
+    shutil.copytree(report.checkout / "crates/emela-core/lib", home / "tree/lib")
+
+    def build(command, out):
+        (home / "tree" / out).mkdir(exist_ok=True)
+        code, _, err = run([*command, "build", "--target", "wasm", "graft", "lib", out], cwd=home / "tree", timeout=600)
+        return [] if code == 0 else [f"cannot build {out}: {err[-900:]}"]
+
+    first, second = home / "tree/1/main.wat", home / "tree/2/main.wat"
+    found = build(graft, "1") or build([WASMTIME, "run", "-S", "p3=y", "--dir", ".", first], "2")
+    if not found and first.read_bytes() != second.read_bytes():
+        found = [f"{first} and {second} are not the same"]
+    report.add(ROOT, found)
+
+
 STAGES = {
     "syntax": (syntax, sources),
     "fmt": (fmt, sources),
     "check": (check, programs),
     "run": (run_programs, programs),
     "run-native": (run_native, programs),
+    "run-wasm": (run_wasm, programs),
     "types": (lambda *of: verified("types", *of), programs),
     "low": (lambda *of: verified("low", *of), programs),
     "selfhost": (selfhost, lambda _: [ROOT]),
     "selfhost-native": (selfhost_native, lambda _: [ROOT]),
+    "selfhost-wasm": (selfhost_wasm, lambda _: [ROOT]),
     "mutants": (syntax, lambda c: random_inputs(c, "mutants", broken)),
     "reflow": (fmt, lambda c: random_inputs(c, "reflow", moved)),
 }

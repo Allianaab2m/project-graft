@@ -11,18 +11,32 @@ import Std.Map
 import Std.Map.{Map}
 import Std.Set
 import Std.Set.{Set}
+import Arrays
+import Clock
 import Defect
 import Entry
-import Entry.{Address, Code, Data, Entry, Piece, Text, Word}
+import Entry.{Address, Code, Data, Entry, Import, Outer, Piece, Text, Word}
+import Env
+import Evidence
+import FileSystem
+import Floats
+import Graphemes
 import Host
+import Kernel
+import Launch
 import Layout.{PAGE, STATIC, align8}
 import Memory
+import Numbers
+import Objects
+import Random
+import Strings
 
 pub type Program(
   ## The WAT of its functions, globals and tables. The function `$main`, without parameters and
-  ## results, is what `run` calls. A name of its own that has a `.` is never one of the runtime.
+  ## results, is what `run` calls. A name with a `.` is one of the runtime only if it starts with `host.` or `wasi.`.
   code: String,
-  ## Its static data. All of it is in the component, in this order after that of the runtime.
+  ## Its static data, which is all in the component, in this order after that of the runtime. An entry with the name
+  ## of one of the runtime is used in place of that, also by the runtime.
   data: List[Entry],
   ## The names of the runtime that `code` uses.
   needs: List[String],
@@ -30,34 +44,97 @@ pub type Program(
 
 ## The runtime: every function, global and piece of static data that a program can use.
 pub fn runtime() -> List[Entry] {
-  List.flatten([Host.entries(), Memory.entries(), Defect.entries()])
+  List.flatten(
+    [
+      Host.entries(),
+      Memory.entries(),
+      Defect.entries(),
+      Objects.entries(),
+      Evidence.entries(),
+      Kernel.entries(),
+      Launch.entries(),
+      Strings.entries(),
+      Numbers.entries(),
+      Arrays.entries(),
+      Env.entries(),
+      Random.entries(),
+      Clock.entries(),
+      FileSystem.entries(),
+      Floats.entries(),
+      Graphemes.entries(),
+    ],
+  )
 }
 
 ## The WAT of the component.
 pub fn assemble(program: Program) -> String {
-  needs = List.append(program.needs, program.data.flat_map(|e| e.needs))
   own = Set.from_list(program.data.map(|e| e.name))
-  entries = List.append(
-    reached(runtime(), ["run", ..needs.filter(|n| !own.contains(n))]),
-    program.data,
-  )
+  all = runtime().filter(|e| !own.contains(e.name)).append(program.data)
+  entries = reached(all, List.flatten([["run"], program.needs, program.data.map(|e| e.name)]))
   statics = place(entries)
-  code = entries.filter_map(|e| {
-    e.part match {
-      Code(wat) -> Some(wat)
-      Data(_)   -> None
-    }
-  })
-  frame = [
-    INTERFACES,
-    memory(statics.end),
-    HOST,
-    "(core module $program",
-    IMPORTS,
-    "(global $heap (mut i32) (i32.const #{statics.end}))",
-  ]
-  parts = List.flatten([frame, statics.lines, code, [program.code, ")", EXPORT, ""]])
+  pick = |f: fn(Entry) -> List[String]| entries.flat_map(f)
+  parts = List.flatten(
+    [
+      ["(component", memory(statics.end)],
+      pick(before),
+      ["(core instance $host", "(export \"memory\" (memory $memory))"],
+      pick(exported),
+      [")", "(core module $program", "(import \"host\" \"memory\" (memory 0))"],
+      pick(imported),
+      [CALLBACK, "(global $heap (mut i32) (i32.const #{statics.end}))"],
+      statics.lines,
+      pick(code),
+      [
+        program.code,
+        ")",
+        "(core instance $program (instantiate $program (with \"host\" (instance $host))))",
+      ],
+      pick(after),
+      [EXPORT, ""],
+    ],
+  )
   String.join(parts, "\n")
+}
+
+## The WAT of an entry in the component before the module of the program.
+fn before(entry: Entry) -> List[String] {
+  entry.part match {
+    Import(_, canon) -> ["(core func $#{entry.name} #{canon})"]
+    Outer(wat, _)    -> [wat]
+    _                -> []
+  }
+}
+
+## The export of a function of the host to the module of the program.
+fn exported(entry: Entry) -> List[String] {
+  entry.part match {
+    Import(..) -> ["(export \"#{entry.name}\" (func $#{entry.name}))"]
+    _          -> []
+  }
+}
+
+## The import of a function of the host in the module of the program.
+fn imported(entry: Entry) -> List[String] {
+  name = entry.name
+  entry.part match {
+    Import(signature, _) -> ["(import \"host\" \"#{name}\" (func $#{name} #{signature}))"]
+    _                    -> []
+  }
+}
+
+fn code(entry: Entry) -> List[String] {
+  entry.part match {
+    Code(wat) -> [wat]
+    _         -> []
+  }
+}
+
+## The WAT of an entry after the instance of the program.
+fn after(entry: Entry) -> List[String] {
+  entry.part match {
+    Outer(_, wat) where wat != "" -> [wat]
+    _                             -> []
+  }
 }
 
 ## The entries that the roots need, themselves or through others, in the order of `all`.
@@ -94,7 +171,7 @@ pub fn place(entries: List[Entry]) -> Statics {
         size = pieces.fold(0, |n, p| n + Entry.piece_size(p))
         ([(e.name, at, pieces), ..placed], align8(at + size))
       }
-      Code(_) -> (placed, at)
+      _ -> (placed, at)
     }
   })
   in_order = placed.reverse()
@@ -155,78 +232,13 @@ fn memory(statics_end: Int) -> String {
   """
 }
 
-## What the component imports. It always has these three interfaces.
-const INTERFACES = """
-  (component
-  (import "wasi:cli/exit@0.3.0" (instance $exit
-    (export "exit-with-code" (func (param "status-code" u8)))))
-  (import "wasi:cli/types@0.3.0" (instance $types
-    (type $e (enum "io" "illegal-byte-sequence" "pipe"))
-    (export "error-code" (type (eq $e)))))
-  (alias export $types "error-code" (type $error-code))
-  (import "wasi:cli/stdout@0.3.0" (instance $stdout
-    (alias outer 1 $error-code (type $e))
-    (export "error-code" (type $error (eq $e)))
-    (export "write-via-stream"
-      (func (param "data" (stream u8)) (result (future (result (error $error))))))))
-  (import "wasi:cli/stderr@0.3.0" (instance $stderr
-    (alias outer 1 $error-code (type $e))
-    (export "error-code" (type $error (eq $e)))
-    (export "write-via-stream"
-      (func (param "data" (stream u8)) (result (future (result (error $error))))))))
-  """
-
-## The host functions as the program calls them.
-const HOST = """
-  (type $bytes (stream u8))
-  (type $written (future (result (error $error-code))))
-  (core func $exit (canon lower (func $exit "exit-with-code")))
-  (core func $stdout (canon lower (func $stdout "write-via-stream")))
-  (core func $stderr (canon lower (func $stderr "write-via-stream")))
-  (core func $stream-new (canon stream.new $bytes))
-  (core func $stream-write (canon stream.write $bytes async (memory $memory)))
-  (core func $stream-drop (canon stream.drop-writable $bytes))
-  (core func $future-read (canon future.read $written async (memory $memory)))
-  (core func $set-new (canon waitable-set.new))
-  (core func $set-wait (canon waitable-set.wait (memory $memory)))
-  (core func $join (canon waitable.join))
-  (core func $return (canon task.return (result (result))))
-  (core instance $host
-    (export "memory" (memory $memory))
-    (export "exit" (func $exit))
-    (export "stdout" (func $stdout))
-    (export "stderr" (func $stderr))
-    (export "stream-new" (func $stream-new))
-    (export "stream-write" (func $stream-write))
-    (export "stream-drop" (func $stream-drop))
-    (export "future-read" (func $future-read))
-    (export "set-new" (func $set-new))
-    (export "set-wait" (func $set-wait))
-    (export "join" (func $join))
-    (export "return" (func $return)))
-  """
-
-## The start of the module of the program: `$host.*`, and the callback of `run`, which is never called
-## because `run` waits for the host inside its call.
-const IMPORTS = """
-  (import "host" "memory" (memory 0))
-  (import "host" "exit" (func $host.exit (param i32)))
-  (import "host" "stdout" (func $host.stdout (param i32) (result i32)))
-  (import "host" "stderr" (func $host.stderr (param i32) (result i32)))
-  (import "host" "stream-new" (func $host.stream_new (result i64)))
-  (import "host" "stream-write" (func $host.stream_write (param i32 i32 i32) (result i32)))
-  (import "host" "stream-drop" (func $host.stream_drop (param i32)))
-  (import "host" "future-read" (func $host.future_read (param i32 i32) (result i32)))
-  (import "host" "set-new" (func $host.set_new (result i32)))
-  (import "host" "set-wait" (func $host.set_wait (param i32 i32) (result i32)))
-  (import "host" "join" (func $host.join (param i32 i32)))
-  (import "host" "return" (func $host.return (param i32)))
+## The callback of `run`, which is never called because `run` waits for the host inside its call.
+const CALLBACK = """
   (func (export "callback") (param i32 i32 i32) (result i32) (unreachable))
   """
 
 ## The end of the component: `run` as `wasi:cli/run@0.3.0`.
 const EXPORT = """
-  (core instance $program (instantiate $program (with "host" (instance $host))))
   (alias core export $program "run" (core func $run))
   (alias core export $program "callback" (core func $callback))
   (func $run async (result (result)) (canon lift (core func $run) async (callback $callback)))

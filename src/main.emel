@@ -7,6 +7,9 @@
 ##   `sources`, the C files to compile, one per line: those of the project by their full paths, the others relative to
 ##   `<out dir>`. `C runtime` is the directory with `emela_runtime.c`. Compile them there with the flags of
 ##   `emela` (`-std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -pthread -I. ... -lm`).
+## - `graft build --target wasm <path> <core lib> <out dir>` writes `main.wat`, a component for `wasi:cli/run@0.3.0`:
+##   `wasmtime run -S p3=y main.wat`. With `--checked` after `wasm`, a program that uses memory that it freed ends with
+##   a trap, and one that does not free all its memory says so.
 ## - `graft fmt <file> [width]` prints the file formatted (at `width`, 100 by default), `error` if it
 ##   has syntax errors, or `internal error`.
 ##
@@ -48,9 +51,11 @@ import Core.Ir.{Module}
 import Core.Typing
 import Core.Typing.{Shapes}
 import Lir.Dump
+import Lir.Low
 import Lir.Passes
 import Native.Program
 import Native.Program.{Emitted}
+import Wasm.Wat
 import Js.Emit
 import Fmt.Format
 import Fmt.Format.{DEFAULT_WIDTH, Formatted}
@@ -63,27 +68,34 @@ fn main() -> ExitCode {
   with Process() {
     args <- Args
     args.list() match {
-      ["check", path, core]               -> check(path, core)
-      ["build", path, core, runtime, out] -> build_js(path, core, runtime, out)
+      ["check", path, core]                          -> check(path, core)
+      ["build", path, core, runtime, out]            -> build_js(path, core, runtime, out)
       ["build", "--target", "native", path, core, runtime, out] -> {
         build_native(path, core, runtime, out)
       }
-      ["fmt", path]                       -> fmt(path, DEFAULT_WIDTH)
+      ["build", "--target", "wasm", path, core, out] -> build_wasm(path, core, out, False)
+      ["build", "--target", "wasm", "--checked", path, core, out] -> build_wasm(
+        path,
+        core,
+        out,
+        True,
+      )
+      ["fmt", path]                                  -> fmt(path, DEFAULT_WIDTH)
       ["fmt", path, width] -> Some(Int.parse(width)) escape { _ -> None } match {
         Some(w) -> fmt(path, w)
         None    -> usage()
       }
-      ["diag", list]                      -> diag(list)
-      ["diagnostics", list, core]         -> diagnostics(list, core)
-      ["low-text", list, core, "native"]  -> types(list, core, Native, low_text)
-      ["low", list, core, "native"]       -> types(list, core, Native, low)
-      ["low", list, core, "wasm"]         -> types(list, core, Wasm, low)
-      ["types", list, core, "native"]     -> types(list, core, Native, typed)
-      ["types", list, core, "wasm"]       -> types(list, core, Wasm, typed)
-      ["format", list, out]               -> format(list, out)
-      ["parse", list]                     -> parse(list)
-      ["tree", path]                      -> tree(path)
-      _                                   -> usage()
+      ["diag", list]                                 -> diag(list)
+      ["diagnostics", list, core]                    -> diagnostics(list, core)
+      ["low-text", list, core, "native"]             -> types(list, core, Native, low_text)
+      ["low", list, core, "native"]                  -> types(list, core, Native, low)
+      ["low", list, core, "wasm"]                    -> types(list, core, Wasm, low)
+      ["types", list, core, "native"]                -> types(list, core, Native, typed)
+      ["types", list, core, "wasm"]                  -> types(list, core, Wasm, typed)
+      ["format", list, out]                          -> format(list, out)
+      ["parse", list]                                -> parse(list)
+      ["tree", path]                                 -> tree(path)
+      _                                              -> usage()
     }
   }
 }
@@ -285,27 +297,56 @@ fn build_js(path: String, core: String, runtime: String, out: String) -> ExitCod
 
 fn build_native(path: String, core: String, runtime: String, out: String) -> ExitCode
   uses { Console, Env, FileSystem } {
-  console <- Console
   env <- Env
-  failed = |lines: List[String]| {
-    lines.each(|l| console.print_error_line("error: #{l}"))
-    EXIT_FAILURE
-  }
-  build(path, core, Native, |_, lowered| {
+  build_low(path, core, Native, |low| {
+    emitted = Program.emit(low)
+    if emitted.problems.is_empty() {
+      files = emitted.files.map(|f| Lower.normalize(Path.join(env.get("PWD").or(""), f)))
+      write_native(emitted, files, core, runtime, out) escape {
+        _ -> failed(["cannot copy the runtime from #{runtime} to #{out}"])
+      }
+    } else {
+      failed(emitted.problems)
+    }
+  })
+}
+
+fn build_wasm(path: String, core: String, out: String, is_checked: Bool) -> ExitCode
+  uses { Console, Env, FileSystem } {
+  fs <- FileSystem
+  build_low(path, core, Wasm, |low| {
+    emitted = Wat.emit(low, is_checked)
+    if emitted.problems.is_empty() {
+      fs.create_directory(out) escape { _ -> () }
+      written = Some(fs.write_text("#{out}/main.wat", emitted.text)) escape { _ -> None }
+      if written.is_some() { EXIT_SUCCESS } else { failed(["cannot write #{out}/main.wat"]) }
+    } else {
+      failed(emitted.problems)
+    }
+  })
+}
+
+fn failed(lines: List[String]) -> ExitCode uses { Console } {
+  console <- Console
+  lines.each(|l| console.print_error_line("error: #{l}"))
+  EXIT_FAILURE
+}
+
+## Builds a program down to the low IR, and gives it to `write`.
+fn build_low(
+  path: String,
+  core: String,
+  target: Target,
+  write: fn(Low.Module) -> ExitCode uses { Console, Env, FileSystem },
+) -> ExitCode
+  uses { Console, Env, FileSystem } {
+  build(path, core, target, |_, lowered| {
     lowered.shapes match {
       None -> failed(["the program was lowered without types"])
       Some(shapes) -> {
         low = Passes.build(lowered.module, shapes)
         if low.problems.is_empty() {
-          emitted = Program.emit(low.module)
-          if emitted.problems.is_empty() {
-            files = emitted.files.map(|f| Lower.normalize(Path.join(env.get("PWD").or(""), f)))
-            write_native(emitted, files, core, runtime, out) escape {
-              _ -> failed(["cannot copy the runtime from #{runtime} to #{out}"])
-            }
-          } else {
-            failed(emitted.problems)
-          }
+          write(low.module)
         } else {
           failed(low.problems.map(|p| "internal error: #{p}"))
         }

@@ -3,7 +3,11 @@
 import Std.Console.{Console}
 import Std.FileSystem.{FileAccessDenied, FileNotFound, FileSystem, FileSystemFailure, IsADirectory}
 import Std.Process.{Process, Args, ExitCode, EXIT_FAILURE, EXIT_SUCCESS}
+import FloatText
+import Text
+import Wasi
 import WasmRuntime.Component
+import WasmRuntime.Defect.{MESSAGE}
 import WasmRuntime.Component.{Program}
 import WasmRuntime.Entry
 import WasmRuntime.Entry.{Entry, Text}
@@ -55,6 +59,7 @@ fn programs() -> List[(String, Program)] {
     ("defect", defect()),
     ("defect_replaced", defect_replaced()),
     ("defect_taken", defect_taken()),
+    ..List.flatten([Text.programs(), FloatText.programs(), Wasi.programs()]),
   ]
 }
 
@@ -105,10 +110,10 @@ fn endless() -> Program {
     (func $main
       (loop $more
         (call $print_line (global.get $t.line))
-        (br $more)))
+        (br_if $more (i32.eqz (global.get $defect)))))
     """,
     [Entry.string("t.line", "line")],
-    ["print_line"],
+    ["print_line", "defect"],
   )
 }
 
@@ -376,12 +381,12 @@ fn defect_taken() -> Program {
   list_program(
     """
     (func $main
-      (local $message i32)
+      (local $taken i32)
       (call $raise (call $t.text (i32.const 99)))
-      (local.set $message (call $take_defect))
-      (call $print_line (local.get $message))
-      (call $drop (local.get $message))
-      (call $t.print (call $take_defect))
+      (local.set $taken (call $defect_take))
+      (call $print_line (i32.load offset=#{MESSAGE} (local.get $taken)))
+      (call $drop (local.get $taken))
+      (call $t.print (global.get $defect))
       (call $t.print (global.get $live)))
     """,
     [],
@@ -401,7 +406,7 @@ fn list_program(code: String, data: List[Entry]) -> Program {
       (local.get $cell))
     """,
     [Entry.descriptor("t.cell", 0, 2, [0, 1]), ..data],
-    ["alloc", "dup", "raise", "take_defect"],
+    ["alloc", "dup", "raise", "defect_take"],
   )
 }
 

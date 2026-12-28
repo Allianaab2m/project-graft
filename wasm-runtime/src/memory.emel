@@ -1,7 +1,20 @@
 ## The allocator and reference counting, on the layout of `Layout`.
 import Entry
-import Entry.{Entry, Text, Word}
-import Layout.{BINS, BLOCK_SIZE, COUNT, DESC, DESC_OFFSETS, DESC_REFS, DESC_SIZE, PAGE, SMALL}
+import Entry.{Code, Entry, Text, Word}
+import Layout.{
+  ALL_REFS,
+  BINS,
+  BYTES,
+  LENGTH,
+  BLOCK_SIZE,
+  COUNT,
+  DESC,
+  DESC_OFFSETS,
+  DESC_REFS,
+  DESC_SIZE,
+  PAGE,
+  SMALL,
+}
 
 const OUT_OF_MEMORY = "emela: out of memory\n"
 
@@ -19,7 +32,8 @@ pub fn entries() -> List[Entry] {
     out_of_memory(),
     dup(),
     drop(),
-    free(),
+    free("", []),
+    recycle(),
   ]
 }
 
@@ -177,25 +191,40 @@ fn drop() -> Entry {
 
 ## `free(object)`: frees an object without other references, and all that only it kept. `$next` is the
 ## first of the objects still to free, which are linked through their first word.
-fn free() -> Entry {
+## `first` is run with each reference in `$inner`.
+fn free(first: String, needs: List[String]) -> Entry {
   Entry.code(
     "free",
-    ["live", "bin"],
+    ["recycle", ..needs],
     """
     (func $free (param $object i32)
       (local $next i32) (local $desc i32) (local $offset i32) (local $end i32)
-      (local $inner i32) (local $count i32) (local $size i32) (local $bin i32)
+      (local $inner i32) (local $count i32) (local $size i32) (local $refs i32)
       (loop $objects
         (local.set $desc (i32.load offset=#{DESC} (local.get $object)))
-        (local.set $offset (local.get $desc))
-        (local.set $end (i32.add (local.get $desc)
-          (i32.shl (i32.load offset=#{DESC_REFS} (local.get $desc)) (i32.const 2))))
+        ;; `$offset` goes over the offsets in the descriptor, or over the elements of an array.
+        (local.set $refs (i32.load offset=#{DESC_REFS} (local.get $desc)))
+        (if (i32.eq (local.get $refs) (i32.const #{ALL_REFS}))
+          (then
+            (local.set $offset (i32.add (local.get $object) (i32.const #{BYTES})))
+            (local.set $end (i32.add (local.get $offset)
+              (i32.shl (i32.load offset=#{LENGTH} (local.get $object)) (i32.const 3)))))
+          (else
+            (local.set $offset (local.get $desc))
+            (local.set $end (i32.add (local.get $desc)
+              (i32.shl (local.get $refs) (i32.const 2))))))
         (block $done
           (loop $refs
             (br_if $done (i32.eq (local.get $offset) (local.get $end)))
-            (local.set $inner (i32.load (i32.add (local.get $object)
-              (i32.load offset=#{DESC_OFFSETS} (local.get $offset)))))
-            (local.set $offset (i32.add (local.get $offset) (i32.const 4)))
+            (if (i32.eq (local.get $refs) (i32.const #{ALL_REFS}))
+              (then
+                (local.set $inner (i32.load (local.get $offset)))
+                (local.set $offset (i32.add (local.get $offset) (i32.const 8))))
+              (else
+                (local.set $inner (i32.load (i32.add (local.get $object)
+                  (i32.load offset=#{DESC_OFFSETS} (local.get $offset)))))
+                (local.set $offset (i32.add (local.get $offset) (i32.const 4)))))
+            #{first}
             (br_if $refs (i32.eqz
               (local.tee $count (i32.load offset=#{COUNT} (local.get $inner)))))
             (if (i32.eq (local.get $count) (i32.const 1))
@@ -208,13 +237,63 @@ fn free() -> Entry {
             (br $refs)))
         (if (i32.eqz (local.tee $size (i32.load offset=#{DESC_SIZE} (local.get $desc))))
           (then (local.set $size (i32.load offset=#{BLOCK_SIZE} (local.get $object)))))
-        (local.set $bin (call $bin (local.get $size)))
-        (i32.store (local.get $object) (i32.load (local.get $bin)))
-        (i32.store (local.get $bin) (local.get $object))
-        (global.set $live (i32.sub (global.get $live) (i32.const 1)))
+        (call $recycle (local.get $object) (local.get $size))
         (if (local.tee $object (local.get $next)) (then
           (local.set $next (i32.load (local.get $object)))
           (br $objects)))))
     """,
   )
+}
+
+## `recycle(object, size)`: the block may be used again. `$live` counts one object less.
+fn recycle() -> Entry {
+  Entry.code(
+    "recycle",
+    ["live", "bin"],
+    """
+    (func $recycle (param $object i32) (param $size i32)
+      (local.set $size (call $bin (local.get $size)))
+      (i32.store (local.get $object) (i32.load (local.get $size)))
+      (i32.store (local.get $size) (local.get $object))
+      (global.set $live (i32.sub (global.get $live) (i32.const 1))))
+    """,
+  )
+}
+
+## For tests of the compiler, in place of the entries with the same names: a program that uses an object that was freed
+## ends with a trap, and one that does not free all its objects reports that. No block is used again, and what was
+## in a freed one is overwritten with bytes of 255, which make neither a count nor an address.
+pub fn checking() -> List[Entry] {
+  checked = |e: Entry| e.part match {
+    Code(wat) -> {
+      own = "(local $count i32)"
+      check = "#{own}\n(call $is_in_use (local.get $object))"
+      Entry(e.name, ["is_in_use", ..e.needs], Code(String.join(wat.split(own), check)))
+    }
+    _ -> e
+  }
+  [
+    Entry.code("checks_leaks", [], "(global $checks_leaks i32 (i32.const 1))"),
+    Entry.code(
+      "is_in_use",
+      [],
+      """
+      (func $is_in_use (param $object i32)
+        (if (i32.eq (i32.load offset=#{COUNT} (local.get $object)) (i32.const -1))
+          (then (unreachable))))
+      """,
+    ),
+    checked(dup()),
+    checked(drop()),
+    free("(call $is_in_use (local.get $inner))", ["is_in_use"]),
+    Entry.code(
+      "recycle",
+      ["live"],
+      """
+      (func $recycle (param $object i32) (param $size i32)
+        (memory.fill (local.get $object) (i32.const 255) (local.get $size))
+        (global.set $live (i32.sub (global.get $live) (i32.const 1))))
+      """,
+    ),
+  ]
 }

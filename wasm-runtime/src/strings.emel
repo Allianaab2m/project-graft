@@ -1,0 +1,786 @@
+## The functions of `String`, and what `Bytes` shares with them. The text of a String is UTF-8, so
+## what holds for bytes (order, equality, search) holds for code points.
+import Bytes
+import Entry
+import Entry.{Entry, Text}
+import Layout
+import Layout.{BYTES, LENGTH}
+
+## The most bytes in a String. The size of one more does not overflow, and is more than there is.
+const LONGEST = "0xF0000000"
+
+## What `Show` writes before the bytes of a Bytes. After them comes `")`.
+const HEX_START = "Bytes.hex(\""
+
+## Those of `Bytes` too: `Component` cannot import that module beside `Std.Bytes`.
+pub fn entries() -> List[Entry] {
+  List.append(
+    Bytes.entries(),
+    [
+      new_string(),
+      fit(),
+      mismatch(),
+      substring(),
+      clamp(),
+      byte_size(),
+      append(),
+      concat(),
+      find(),
+      contains(),
+      starts_with(),
+      ends_with(),
+      split(),
+      join(),
+      is_white_space(),
+      trim(),
+      code_point(),
+      previous(),
+      code_points(),
+      from_code_point(),
+      ascii_case("string_ascii_lower", "A", 32),
+      ascii_case("string_ascii_upper", "a", -32),
+      str_eq(),
+      str_cmp(),
+      escape_letter(),
+      hex_digit(),
+      show_string(),
+      Entry.data("hex_start", [Text(HEX_START)]),
+      show_hex(),
+      debug_print(),
+    ],
+  )
+}
+
+## `new_string(length) -> string`: a new String whose text is not set. A length that is a sum has to
+## go through `fit` first.
+fn new_string() -> Entry {
+  Entry.code(
+    "new_string",
+    ["alloc_sized", "string"],
+    """
+    (func $new_string (param $length i32) (result i32)
+      (local $string i32)
+      (local.set $string (call $alloc_sized
+        (i32.add (local.get $length) (i32.const #{BYTES + 1})) (global.get $string)))
+      (i32.store offset=#{LENGTH} (local.get $string) (local.get $length))
+      (local.get $string))
+    """,
+  )
+}
+
+## `fit(length: i64) -> length`: ends the program when no String can be so long.
+fn fit() -> Entry {
+  Entry.code(
+    "fit",
+    ["out_of_memory"],
+    """
+    (func $fit (param $length i64) (result i32)
+      (if (i64.gt_u (local.get $length) (i64.const #{LONGEST})) (then (call $out_of_memory)))
+      (i32.wrap_i64 (local.get $length)))
+    """,
+  )
+}
+
+## `mismatch(a, b, length) -> index`: of the first byte that differs between `length` bytes at the
+## addresses `a` and `b`, or `length`.
+fn mismatch() -> Entry {
+  Entry.code(
+    "mismatch",
+    [],
+    """
+    (func $mismatch (param $a i32) (param $b i32) (param $length i32) (result i32)
+      (local $i i32) (local $words i32)
+      (local.set $words (i32.and (local.get $length) (i32.const -8)))
+      (block $differs
+        (loop $more
+          (br_if $differs (i32.eq (local.get $i) (local.get $words)))
+          (br_if $differs (i64.ne
+            (i64.load align=1 (i32.add (local.get $a) (local.get $i)))
+            (i64.load align=1 (i32.add (local.get $b) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 8)))
+          (br $more)))
+      (block $differs
+        (loop $more
+          (br_if $differs (i32.eq (local.get $i) (local.get $length)))
+          (br_if $differs (i32.ne
+            (i32.load8_u (i32.add (local.get $a) (local.get $i)))
+            (i32.load8_u (i32.add (local.get $b) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $more)))
+      (local.get $i))
+    """,
+  )
+}
+
+## `substring(string, from, to) -> string`: a new String of the bytes from `from` up to `to`.
+fn substring() -> Entry {
+  Entry.code(
+    "substring",
+    ["new_string"],
+    """
+    (func $substring (param $string i32) (param $from i32) (param $to i32) (result i32)
+      (local $length i32) (local $part i32)
+      (local.set $length (i32.sub (local.get $to) (local.get $from)))
+      (local.set $part (call $new_string (local.get $length)))
+      (memory.copy
+        (i32.add (local.get $part) (i32.const #{BYTES}))
+        (i32.add (i32.add (local.get $string) (i32.const #{BYTES})) (local.get $from))
+        (local.get $length))
+      (local.get $part))
+    """,
+  )
+}
+
+## `clamp(position, size) -> position`: the nearest one from 0 to `size`.
+fn clamp() -> Entry {
+  Entry.code(
+    "clamp",
+    [],
+    """
+    (func $clamp (param $position i32) (param $size i32) (result i32)
+      (if (i32.lt_s (local.get $position) (i32.const 0)) (then (return (i32.const 0))))
+      (select (local.get $position) (local.get $size)
+        (i32.lt_u (local.get $position) (local.get $size))))
+    """,
+  )
+}
+
+## `string_byte_size(string) -> size`
+fn byte_size() -> Entry {
+  Entry.code(
+    "string_byte_size",
+    [],
+    """
+    (func $string_byte_size (param $string i32) (result i32)
+      (i32.load offset=#{LENGTH} (local.get $string)))
+    """,
+  )
+}
+
+## `string_append(a, b) -> string`: one of the two, counted once more, if the other is empty.
+fn append() -> Entry {
+  Entry.code(
+    "string_append",
+    ["dup", "new_string", "fit"],
+    """
+    (func $string_append (param $a i32) (param $b i32) (result i32)
+      (local $a_length i32) (local $b_length i32) (local $string i32)
+      (local.set $a_length (i32.load offset=#{LENGTH} (local.get $a)))
+      (local.set $b_length (i32.load offset=#{LENGTH} (local.get $b)))
+      (if (i32.eqz (local.get $b_length)) (then
+        (call $dup (local.get $a))
+        (return (local.get $a))))
+      (if (i32.eqz (local.get $a_length)) (then
+        (call $dup (local.get $b))
+        (return (local.get $b))))
+      (local.set $string (call $new_string (call $fit (i64.add
+        (i64.extend_i32_u (local.get $a_length)) (i64.extend_i32_u (local.get $b_length))))))
+      (memory.copy
+        (i32.add (local.get $string) (i32.const #{BYTES}))
+        (i32.add (local.get $a) (i32.const #{BYTES}))
+        (local.get $a_length))
+      (memory.copy
+        (i32.add (i32.add (local.get $string) (i32.const #{BYTES})) (local.get $a_length))
+        (i32.add (local.get $b) (i32.const #{BYTES}))
+        (local.get $b_length))
+      (local.get $string))
+    """,
+  )
+}
+
+## `string_concat(parts, count) -> string`: `parts` is the address of `count` references, 4 bytes
+## for one. If at most one part is not empty, it is a part, counted once more.
+fn concat() -> Entry {
+  Entry.code(
+    "string_concat",
+    ["dup", "new_string", "fit"],
+    """
+    (func $string_concat (param $parts i32) (param $count i32) (result i32)
+      (local $at i32) (local $end i32) (local $part i32) (local $length i32)
+      (local $total i64) (local $filled i32) (local $only i32) (local $string i32) (local $to i32)
+      (if (i32.eqz (local.get $count)) (then (return (call $new_string (i32.const 0)))))
+      (local.set $end
+        (i32.add (local.get $parts) (i32.shl (local.get $count) (i32.const 2))))
+      (local.set $only (i32.load (local.get $parts)))
+      (local.set $at (local.get $parts))
+      (loop $more
+        (local.set $part (i32.load (local.get $at)))
+        (if (local.tee $length (i32.load offset=#{LENGTH} (local.get $part))) (then
+          (local.set $total
+            (i64.add (local.get $total) (i64.extend_i32_u (local.get $length))))
+          (local.set $filled (i32.add (local.get $filled) (i32.const 1)))
+          (local.set $only (local.get $part))))
+        (local.set $at (i32.add (local.get $at) (i32.const 4)))
+        (br_if $more (i32.ne (local.get $at) (local.get $end))))
+      (if (i32.lt_u (local.get $filled) (i32.const 2)) (then
+        (call $dup (local.get $only))
+        (return (local.get $only))))
+      (local.set $string (call $new_string (call $fit (local.get $total))))
+      (local.set $to (i32.add (local.get $string) (i32.const #{BYTES})))
+      (local.set $at (local.get $parts))
+      (loop $more
+        (local.set $part (i32.load (local.get $at)))
+        (local.set $length (i32.load offset=#{LENGTH} (local.get $part)))
+        (memory.copy (local.get $to)
+          (i32.add (local.get $part) (i32.const #{BYTES})) (local.get $length))
+        (local.set $to (i32.add (local.get $to) (local.get $length)))
+        (local.set $at (i32.add (local.get $at) (i32.const 4)))
+        (br_if $more (i32.ne (local.get $at) (local.get $end))))
+      (local.get $string))
+    """,
+  )
+}
+
+## `find(string, part, from) -> index`: where `part` is first in `string` from the byte `from` on,
+## or -1. An empty part is at `from`.
+fn find() -> Entry {
+  Entry.code(
+    "find",
+    ["mismatch"],
+    """
+    (func $find (param $string i32) (param $part i32) (param $from i32) (result i32)
+      (local $length i32) (local $at i32) (local $last i32) (local $first i32)
+      (local.set $length (i32.load offset=#{LENGTH} (local.get $part)))
+      (if (i32.eqz (local.get $length)) (then (return (local.get $from))))
+      (if (i32.gt_u (local.get $length) (i32.load offset=#{LENGTH} (local.get $string)))
+        (then (return (i32.const -1))))
+      (local.set $last (i32.sub
+        (i32.load offset=#{LENGTH} (local.get $string)) (local.get $length)))
+      (local.set $string (i32.add (local.get $string) (i32.const #{BYTES})))
+      (local.set $last (i32.add (local.get $string) (local.get $last)))
+      (local.set $part (i32.add (local.get $part) (i32.const #{BYTES})))
+      (local.set $first (i32.load8_u (local.get $part)))
+      (local.set $at (i32.add (local.get $string) (local.get $from)))
+      (loop $more
+        (if (i32.gt_u (local.get $at) (local.get $last)) (then (return (i32.const -1))))
+        (if (i32.eq (i32.load8_u (local.get $at)) (local.get $first)) (then
+          (if (i32.eq (local.get $length)
+              (call $mismatch (local.get $at) (local.get $part) (local.get $length)))
+            (then (return (i32.sub (local.get $at) (local.get $string)))))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br $more))
+      (unreachable))
+    """,
+  )
+}
+
+## `string_contains(string, part) -> bool`
+fn contains() -> Entry {
+  Entry.code(
+    "string_contains",
+    ["find"],
+    """
+    (func $string_contains (param $string i32) (param $part i32) (result i32)
+      (i32.ne (call $find (local.get $string) (local.get $part) (i32.const 0)) (i32.const -1)))
+    """,
+  )
+}
+
+## `string_starts_with(string, start) -> bool`
+fn starts_with() -> Entry {
+  Entry.code(
+    "string_starts_with",
+    ["mismatch"],
+    """
+    (func $string_starts_with (param $string i32) (param $start i32) (result i32)
+      (local $length i32)
+      (local.set $length (i32.load offset=#{LENGTH} (local.get $start)))
+      (if (i32.gt_u (local.get $length) (i32.load offset=#{LENGTH} (local.get $string)))
+        (then (return (i32.const 0))))
+      (i32.eq (local.get $length) (call $mismatch
+        (i32.add (local.get $string) (i32.const #{BYTES}))
+        (i32.add (local.get $start) (i32.const #{BYTES}))
+        (local.get $length))))
+    """,
+  )
+}
+
+## `string_ends_with(string, end) -> bool`
+fn ends_with() -> Entry {
+  Entry.code(
+    "string_ends_with",
+    ["mismatch"],
+    """
+    (func $string_ends_with (param $string i32) (param $end i32) (result i32)
+      (local $length i32) (local $size i32)
+      (local.set $length (i32.load offset=#{LENGTH} (local.get $end)))
+      (local.set $size (i32.load offset=#{LENGTH} (local.get $string)))
+      (if (i32.gt_u (local.get $length) (local.get $size)) (then (return (i32.const 0))))
+      (i32.eq (local.get $length) (call $mismatch
+        (i32.add (i32.add (local.get $string) (i32.const #{BYTES}))
+          (i32.sub (local.get $size) (local.get $length)))
+        (i32.add (local.get $end) (i32.const #{BYTES}))
+        (local.get $length))))
+    """,
+  )
+}
+
+## `string_split(string, separator) -> list`: the characters if the separator is empty.
+fn split() -> Entry {
+  Entry.code(
+    "string_split",
+    ["string_chars", "find", "substring", "cons", "cons_ref"],
+    """
+    (func $string_split (param $string i32) (param $separator i32) (result i32)
+      (local $list i32) (local $last i32) (local $cell i32) (local $from i32) (local $at i32)
+      (if (i32.eqz (i32.load offset=#{LENGTH} (local.get $separator)))
+        (then (return (call $string_chars (local.get $string)))))
+      (loop $more
+        (local.set $at
+          (call $find (local.get $string) (local.get $separator) (local.get $from)))
+        (local.set $cell (call $cons
+          (i64.extend_i32_u (call $substring (local.get $string) (local.get $from)
+            (select (i32.load offset=#{LENGTH} (local.get $string)) (local.get $at)
+              (i32.eq (local.get $at) (i32.const -1)))))
+          (i32.const 0)
+          (global.get $cons_ref)))
+        (if (local.get $last)
+          (then (i32.store offset=#{Layout.slot(1)} (local.get $last) (local.get $cell)))
+          (else (local.set $list (local.get $cell))))
+        (local.set $last (local.get $cell))
+        (local.set $from
+          (i32.add (local.get $at) (i32.load offset=#{LENGTH} (local.get $separator))))
+        (br_if $more (i32.ne (local.get $at) (i32.const -1))))
+      (local.get $list))
+    """,
+  )
+}
+
+## `string_join(list, separator) -> string`: always a new String.
+fn join() -> Entry {
+  Entry.code(
+    "string_join",
+    ["new_string", "fit"],
+    """
+    (func $string_join (param $list i32) (param $separator i32) (result i32)
+      (local $cell i32) (local $part i32) (local $length i32) (local $gap i32) (local $total i64)
+      (local $string i32) (local $to i32)
+      (if (i32.eqz (local.get $list)) (then (return (call $new_string (i32.const 0)))))
+      (local.set $gap (i32.load offset=#{LENGTH} (local.get $separator)))
+      (local.set $cell (local.get $list))
+      (loop $more
+        (local.set $total (i64.add (local.get $total) (i64.extend_i32_u
+          (i32.load offset=#{LENGTH} (i32.load offset=#{Layout.slot(0)} (local.get $cell))))))
+        (if (local.tee $cell (i32.load offset=#{Layout.slot(1)} (local.get $cell))) (then
+          (local.set $total
+            (i64.add (local.get $total) (i64.extend_i32_u (local.get $gap))))
+          (br $more))))
+      (local.set $string (call $new_string (call $fit (local.get $total))))
+      (local.set $to (i32.add (local.get $string) (i32.const #{BYTES})))
+      (local.set $cell (local.get $list))
+      (loop $more
+        (local.set $part (i32.load offset=#{Layout.slot(0)} (local.get $cell)))
+        (local.set $length (i32.load offset=#{LENGTH} (local.get $part)))
+        (memory.copy (local.get $to)
+          (i32.add (local.get $part) (i32.const #{BYTES})) (local.get $length))
+        (local.set $to (i32.add (local.get $to) (local.get $length)))
+        (if (local.tee $cell (i32.load offset=#{Layout.slot(1)} (local.get $cell))) (then
+          (memory.copy (local.get $to)
+            (i32.add (local.get $separator) (i32.const #{BYTES})) (local.get $gap))
+          (local.set $to (i32.add (local.get $to) (local.get $gap)))
+          (br $more))))
+      (local.get $string))
+    """,
+  )
+}
+
+## `is_white_space(code_point) -> bool`: the 25 with the Unicode property White_Space.
+fn is_white_space() -> Entry {
+  Entry.code(
+    "is_white_space",
+    [],
+    """
+    (func $is_white_space (param $c i32) (result i32)
+      (if (i32.lt_u (i32.sub (local.get $c) (i32.const 0x09)) (i32.const 5))
+        (then (return (i32.const 1))))
+      (if (i32.eq (local.get $c) (i32.const 0x20)) (then (return (i32.const 1))))
+      (if (i32.lt_u (local.get $c) (i32.const 0x85)) (then (return (i32.const 0))))
+      (if (i32.lt_u (i32.sub (local.get $c) (i32.const 0x2000)) (i32.const 11))
+        (then (return (i32.const 1))))
+      (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or (i32.or
+        (i32.eq (local.get $c) (i32.const 0x85))
+        (i32.eq (local.get $c) (i32.const 0xA0)))
+        (i32.eq (local.get $c) (i32.const 0x1680)))
+        (i32.eq (local.get $c) (i32.const 0x2028)))
+        (i32.eq (local.get $c) (i32.const 0x2029)))
+        (i32.eq (local.get $c) (i32.const 0x202F)))
+        (i32.eq (local.get $c) (i32.const 0x205F)))
+        (i32.eq (local.get $c) (i32.const 0x3000))))
+    """,
+  )
+}
+
+## `string_trim(string) -> string`: the same one, counted once more, if there is nothing to trim.
+fn trim() -> Entry {
+  Entry.code(
+    "string_trim",
+    ["is_white_space", "code_point", "previous", "dup", "substring"],
+    """
+    (func $string_trim (param $string i32) (result i32)
+      (local $start i32) (local $from i32) (local $to i32) (local $length i32) (local $at i32)
+      (local.set $start (i32.add (local.get $string) (i32.const #{BYTES})))
+      (local.set $length (i32.load offset=#{LENGTH} (local.get $string)))
+      (local.set $from (local.get $start))
+      (local.set $to (i32.add (local.get $start) (local.get $length)))
+      ;; From the end, up to the first character if all are white space.
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $to) (local.get $start)))
+          (local.set $at (call $previous (local.get $to)))
+          (br_if $done (i32.eqz (call $is_white_space (call $code_point (local.get $at)))))
+          (local.set $to (local.get $at))
+          (br $more)))
+      ;; From the start: over any byte of a character that is white space.
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $from) (local.get $to)))
+          (br_if $done (i32.eqz (call $is_white_space (call $code_point (local.get $from)))))
+          (loop $byte
+            (local.set $from (i32.add (local.get $from) (i32.const 1)))
+            (br_if $more (i32.eq (local.get $from) (local.get $to)))
+            (br_if $byte (i32.eq (i32.const 0x80)
+              (i32.and (i32.load8_u (local.get $from)) (i32.const 0xC0)))))
+          (br $more)))
+      (if (i32.eq (local.get $length) (i32.sub (local.get $to) (local.get $from))) (then
+        (call $dup (local.get $string))
+        (return (local.get $string))))
+      (call $substring (local.get $string)
+        (i32.sub (local.get $from) (local.get $start))
+        (i32.sub (local.get $to) (local.get $start))))
+    """,
+  )
+}
+
+## `code_point(address) -> code_point`: the one whose first byte is at the address.
+fn code_point() -> Entry {
+  Entry.code(
+    "code_point",
+    [],
+    """
+    (func $code_point (param $at i32) (result i32)
+      (local $first i32) (local $rest i32)
+      (local.set $first (i32.load8_u (local.get $at)))
+      (if (i32.lt_u (local.get $first) (i32.const 0x80)) (then (return (local.get $first))))
+      (local.set $rest (i32.and (i32.load8_u offset=1 (local.get $at)) (i32.const 0x3F)))
+      (if (i32.lt_u (local.get $first) (i32.const 0xE0)) (then (return (i32.or
+        (i32.shl (i32.and (local.get $first) (i32.const 0x1F)) (i32.const 6))
+        (local.get $rest)))))
+      (local.set $rest (i32.or
+        (i32.shl (local.get $rest) (i32.const 6))
+        (i32.and (i32.load8_u offset=2 (local.get $at)) (i32.const 0x3F))))
+      (if (i32.lt_u (local.get $first) (i32.const 0xF0)) (then (return (i32.or
+        (i32.shl (i32.and (local.get $first) (i32.const 0x0F)) (i32.const 12))
+        (local.get $rest)))))
+      (i32.or
+        (i32.shl (i32.and (local.get $first) (i32.const 0x07)) (i32.const 18))
+        (i32.or
+          (i32.shl (local.get $rest) (i32.const 6))
+          (i32.and (i32.load8_u offset=3 (local.get $at)) (i32.const 0x3F)))))
+    """,
+  )
+}
+
+## `previous(address) -> address`: of the code point that ends before the address.
+fn previous() -> Entry {
+  Entry.code(
+    "previous",
+    [],
+    """
+    (func $previous (param $at i32) (result i32)
+      (loop $more
+        (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+        (br_if $more (i32.eq (i32.const 0x80)
+          (i32.and (i32.load8_u (local.get $at)) (i32.const 0xC0)))))
+      (local.get $at))
+    """,
+  )
+}
+
+## `string_code_points(string) -> list`: made from the end.
+fn code_points() -> Entry {
+  Entry.code(
+    "string_code_points",
+    ["previous", "code_point", "cons", "cons_val"],
+    """
+    (func $string_code_points (param $string i32) (result i32)
+      (local $start i32) (local $at i32) (local $list i32)
+      (local.set $start (i32.add (local.get $string) (i32.const #{BYTES})))
+      (local.set $at
+        (i32.add (local.get $start) (i32.load offset=#{LENGTH} (local.get $string))))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $at) (local.get $start)))
+          (local.set $at (call $previous (local.get $at)))
+          (local.set $list (call $cons
+            (i64.extend_i32_u (call $code_point (local.get $at)))
+            (local.get $list)
+            (global.get $cons_val)))
+          (br $more)))
+      (local.get $list))
+    """,
+  )
+}
+
+## `string_from_code_point(code_point) -> option`: `None` for a surrogate, and for what is not a
+## code point.
+fn from_code_point() -> Entry {
+  Entry.code(
+    "string_from_code_point",
+    ["none", "new_string", "wrap", "some_ref"],
+    """
+    (func $string_from_code_point (param $c i32) (result i32)
+      (local $length i32) (local $string i32) (local $at i32)
+      (if (i32.or
+          (i32.gt_u (local.get $c) (i32.const 0x10FFFF))
+          (i32.eq (i32.and (local.get $c) (i32.const -0x800)) (i32.const 0xD800)))
+        (then (return (global.get $none))))
+      (local.set $length (i32.add (i32.const 1) (i32.add
+        (i32.ge_u (local.get $c) (i32.const 0x80))
+        (i32.add
+          (i32.ge_u (local.get $c) (i32.const 0x800))
+          (i32.ge_u (local.get $c) (i32.const 0x10000))))))
+      (local.set $string (call $new_string (local.get $length)))
+      (if (i32.eq (local.get $length) (i32.const 1))
+        (then (i32.store8 offset=#{BYTES} (local.get $string) (local.get $c)))
+        (else
+          ;; From the last byte to the second, 6 bits in each, then what is left with the length.
+          (local.set $at (i32.add (local.get $string)
+            (i32.sub (local.get $length) (i32.const 1))))
+          (loop $more
+            (i32.store8 offset=#{BYTES} (local.get $at)
+              (i32.or (i32.const 0x80) (i32.and (local.get $c) (i32.const 0x3F))))
+            (local.set $c (i32.shr_u (local.get $c) (i32.const 6)))
+            (local.set $at (i32.sub (local.get $at) (i32.const 1)))
+            (br_if $more (i32.ne (local.get $at) (local.get $string))))
+          (i32.store8 offset=#{BYTES} (local.get $string)
+            (i32.or (local.get $c)
+              (i32.shr_u (i32.const 0xF00) (local.get $length))))))
+      (call $wrap (i64.extend_i32_u (local.get $string)) (global.get $some_ref)))
+    """,
+  )
+}
+
+## `name(string) -> string`: a new String in which the 26 letters from `first` on are `by` higher.
+fn ascii_case(name: String, first: String, by: Int) -> Entry {
+  Entry.code(
+    name,
+    ["new_string"],
+    """
+    (func $#{name} (param $string i32) (result i32)
+      (local $length i32) (local $new i32) (local $i i32) (local $c i32)
+      (local.set $length (i32.load offset=#{LENGTH} (local.get $string)))
+      (local.set $new (call $new_string (local.get $length)))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $i) (local.get $length)))
+          (local.set $c
+            (i32.load8_u offset=#{BYTES} (i32.add (local.get $string) (local.get $i))))
+          (i32.store8 offset=#{BYTES} (i32.add (local.get $new) (local.get $i))
+            (i32.add (local.get $c) (i32.mul (i32.const #{by})
+              (i32.lt_u (i32.sub (local.get $c) (i32.const #{byte(first)})) (i32.const 26)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $more)))
+      (local.get $new))
+    """,
+  )
+}
+
+## `str_eq(a, b) -> bool`
+fn str_eq() -> Entry {
+  Entry.code(
+    "str_eq",
+    ["mismatch"],
+    """
+    (func $str_eq (param $a i32) (param $b i32) (result i32)
+      (local $length i32)
+      (if (i32.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+      (local.set $length (i32.load offset=#{LENGTH} (local.get $a)))
+      (if (i32.ne (local.get $length) (i32.load offset=#{LENGTH} (local.get $b)))
+        (then (return (i32.const 0))))
+      (i32.eq (local.get $length) (call $mismatch
+        (i32.add (local.get $a) (i32.const #{BYTES}))
+        (i32.add (local.get $b) (i32.const #{BYTES}))
+        (local.get $length))))
+    """,
+  )
+}
+
+## `str_cmp(a, b) -> order`: -1, 0 or 1, by bytes.
+fn str_cmp() -> Entry {
+  Entry.code(
+    "str_cmp",
+    ["mismatch"],
+    """
+    (func $str_cmp (param $a i32) (param $b i32) (result i32)
+      (local $x i32) (local $y i32) (local $common i32) (local $i i32)
+      (local.set $x (i32.load offset=#{LENGTH} (local.get $a)))
+      (local.set $y (i32.load offset=#{LENGTH} (local.get $b)))
+      (local.set $common
+        (select (local.get $x) (local.get $y) (i32.lt_u (local.get $x) (local.get $y))))
+      (local.set $i (call $mismatch
+        (i32.add (local.get $a) (i32.const #{BYTES}))
+        (i32.add (local.get $b) (i32.const #{BYTES}))
+        (local.get $common)))
+      ;; The lengths decide, unless a byte differs.
+      (if (i32.ne (local.get $i) (local.get $common)) (then
+        (local.set $x (i32.load8_u offset=#{BYTES} (i32.add (local.get $a) (local.get $i))))
+        (local.set $y (i32.load8_u offset=#{BYTES} (i32.add (local.get $b) (local.get $i))))))
+      (i32.sub
+        (i32.gt_u (local.get $x) (local.get $y))
+        (i32.lt_u (local.get $x) (local.get $y))))
+    """,
+  )
+}
+
+## `escape(address) -> byte`: the byte to write after a `\` for the one at the address, `u` being
+## for `\u{...}`; 0 if it is written as it is. Looks at the next byte too.
+fn escape_letter() -> Entry {
+  Entry.code(
+    "escape",
+    [],
+    """
+    (func $escape (param $at i32) (result i32)
+      (local $c i32)
+      (local.set $c (i32.load8_u (local.get $at)))
+      ;; `\\`
+      (if (i32.eq (local.get $c) (i32.const 0x5C)) (then (return (local.get $c))))
+      (if (i32.eq (local.get $c) (i32.const 0x7F)) (then (return (i32.const #{byte("u")}))))
+      (if (i32.gt_u (local.get $c) (i32.const 0x23)) (then (return (i32.const 0))))
+      ;; `#`, before `{`
+      (if (i32.eq (local.get $c) (i32.const 0x23)) (then (return (select
+        (local.get $c) (i32.const 0)
+        (i32.eq (i32.load8_u offset=1 (local.get $at)) (i32.const 0x7B))))))
+      ;; `"`
+      (if (i32.eq (local.get $c) (i32.const 0x22)) (then (return (local.get $c))))
+      (if (i32.ge_u (local.get $c) (i32.const 0x20)) (then (return (i32.const 0))))
+      (if (i32.eq (local.get $c) (i32.const 10)) (then (return (i32.const #{byte("n")}))))
+      (if (i32.eq (local.get $c) (i32.const 9)) (then (return (i32.const #{byte("t")}))))
+      (if (i32.eq (local.get $c) (i32.const 13)) (then (return (i32.const #{byte("r")}))))
+      (i32.const #{byte("u")}))
+    """,
+  )
+}
+
+fn byte(letter: String) -> Int {
+  letter.code_points().head().or(0)
+}
+
+## `hex_digit(n) -> byte`: the digit for `n`, from 0 to 15.
+fn hex_digit() -> Entry {
+  Entry.code(
+    "hex_digit",
+    [],
+    """
+    (func $hex_digit (param $n i32) (result i32)
+      (i32.add (local.get $n)
+        (select (i32.const 0x30) (i32.const 0x57) (i32.lt_u (local.get $n) (i32.const 10)))))
+    """,
+  )
+}
+
+## `show_string(string) -> string`: as in source, with quotes and escapes.
+fn show_string() -> Entry {
+  Entry.code(
+    "show_string",
+    ["escape", "new_string", "fit", "hex_digit"],
+    """
+    (func $show_string (param $string i32) (result i32)
+      (local $start i32) (local $end i32) (local $at i32) (local $escape i32) (local $c i32)
+      (local $total i64) (local $shown i32) (local $to i32)
+      (local.set $start (i32.add (local.get $string) (i32.const #{BYTES})))
+      (local.set $end
+        (i32.add (local.get $start) (i32.load offset=#{LENGTH} (local.get $string))))
+      ;; The byte after the text, which `$escape` looks at, is not a `{`.
+      (i32.store8 (local.get $end) (i32.const 10))
+      (local.set $total (i64.const 2))
+      (local.set $at (local.get $start))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $at) (local.get $end)))
+          (local.set $total (i64.add (local.get $total) (i64.const 1)))
+          (if (local.tee $escape (call $escape (local.get $at))) (then
+            (local.set $total (i64.add (local.get $total) (i64.const 1)))
+            (if (i32.eq (local.get $escape) (i32.const #{byte("u")})) (then
+              (local.set $total (i64.add (local.get $total) (select (i64.const 3) (i64.const 4)
+                (i32.lt_u (i32.load8_u (local.get $at)) (i32.const 16)))))))))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br $more)))
+      (local.set $shown (call $new_string (call $fit (local.get $total))))
+      (local.set $to (i32.add (local.get $shown) (i32.const #{BYTES})))
+      (i32.store8 (local.get $to) (i32.const 0x22))
+      (local.set $to (i32.add (local.get $to) (i32.const 1)))
+      (local.set $at (local.get $start))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $at) (local.get $end)))
+          (local.set $c (i32.load8_u (local.get $at)))
+          (if (local.tee $escape (call $escape (local.get $at)))
+            (then
+              (i32.store8 (local.get $to) (i32.const 0x5C))
+              (i32.store8 offset=1 (local.get $to) (local.get $escape))
+              (local.set $to (i32.add (local.get $to) (i32.const 2)))
+              (if (i32.eq (local.get $escape) (i32.const #{byte("u")})) (then
+                (i32.store8 (local.get $to) (i32.const 0x7B))
+                (if (i32.ge_u (local.get $c) (i32.const 16)) (then
+                  (local.set $to (i32.add (local.get $to) (i32.const 1)))
+                  (i32.store8 (local.get $to)
+                    (call $hex_digit (i32.shr_u (local.get $c) (i32.const 4))))))
+                (i32.store8 offset=1 (local.get $to)
+                  (call $hex_digit (i32.and (local.get $c) (i32.const 15))))
+                (i32.store8 offset=2 (local.get $to) (i32.const 0x7D))
+                (local.set $to (i32.add (local.get $to) (i32.const 3))))))
+            (else
+              (i32.store8 (local.get $to) (local.get $c))
+              (local.set $to (i32.add (local.get $to) (i32.const 1)))))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br $more)))
+      (i32.store8 (local.get $to) (i32.const 0x22))
+      (local.get $shown))
+    """,
+  )
+}
+
+## `show_hex(bytes) -> string`: such as `Bytes.hex("01ab")`.
+fn show_hex() -> Entry {
+  Entry.code(
+    "show_hex",
+    ["new_string", "fit", "hex_start", "hex_digit"],
+    """
+    (func $show_hex (param $bytes i32) (result i32)
+      (local $shown i32) (local $to i32) (local $end i32) (local $c i32)
+      (local.set $shown (call $new_string (call $fit (i64.add
+        (i64.shl (i64.extend_i32_u (i32.load offset=#{LENGTH} (local.get $bytes))) (i64.const 1))
+        (i64.const #{HEX_START.byte_size() + 2})))))
+      (local.set $to (i32.add (local.get $shown) (i32.const #{BYTES})))
+      (memory.copy (local.get $to) (global.get $hex_start)
+        (i32.const #{HEX_START.byte_size()}))
+      (local.set $to (i32.add (local.get $to) (i32.const #{HEX_START.byte_size()})))
+      (local.set $end (i32.add (local.get $bytes) (i32.load offset=#{LENGTH} (local.get $bytes))))
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $bytes) (local.get $end)))
+          (local.set $c (i32.load8_u offset=#{BYTES} (local.get $bytes)))
+          (i32.store8 (local.get $to) (call $hex_digit (i32.shr_u (local.get $c) (i32.const 4))))
+          (i32.store8 offset=1 (local.get $to)
+            (call $hex_digit (i32.and (local.get $c) (i32.const 15))))
+          (local.set $to (i32.add (local.get $to) (i32.const 2)))
+          (local.set $bytes (i32.add (local.get $bytes) (i32.const 1)))
+          (br $more)))
+      (i32.store8 (local.get $to) (i32.const #{byte("\"")}))
+      (i32.store8 offset=1 (local.get $to) (i32.const #{byte(")")}))
+      (local.get $shown))
+    """,
+  )
+}
+
+## `debug_print(string)`: one line to standard error.
+fn debug_print() -> Entry {
+  Entry.code(
+    "debug_print",
+    ["print_error_line"],
+    """
+    (func $debug_print (param $string i32)
+      (call $print_error_line (local.get $string)))
+    """,
+  )
+}

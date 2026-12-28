@@ -889,18 +889,7 @@ fn list(shapes: Shapes, elems: List[Expr], tail: Option[Expr], want: Option[Type
 }
 
 fn literal(l: Lit, want: Option[Type]) -> Operand {
-  one_of = |all: List[Type], default: Type| {
-    want.and_then(|w| all.find(|t| t == w)).or(default)
-  }
-  ty = l match {
-    VInt(_)    -> one_of([MINT, MPrim(PUInt8), MPrim(PUInt)], MINT)
-    VWide(_)   -> one_of([MPrim(PInt64), MPrim(PUInt64)], MPrim(PInt64))
-    VFloat(_)  -> MPrim(PFloat)
-    VBool(_)   -> MBOOL
-    VString(_) -> MSTRING
-    VUnit      -> MUNIT
-  }
-  ALit(l, ty)
+  ALit(l, Typing.literal(l, want))
 }
 
 fn truth(b: Bool) -> Operand {

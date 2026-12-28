@@ -1,0 +1,41 @@
+import Check.Ty.{PFloat, PInt64, PUInt}
+import Core.Ir.{VInt, VWide}
+import Core.Mono.{MAny, MEvidence, MINT, MList, MNever, MPrim, MUNIT}
+import Std.Set
+import Runtime
+import Text
+import Text.{Double, Ref, Void, Word32, Word64, repr}
+import WasmRuntime.Component
+import WasmRuntime.Launch
+
+@test
+fn values_are_held_as_the_runtime_says() {
+  assert [MINT, MPrim(PUInt), MPrim(PInt64), MPrim(PFloat)].map(repr)
+    == [Word32, Word32, Word64, Double]
+  assert [MUNIT, MNever, MAny, MEvidence, MList(MINT)].map(repr) == [Void, Void, Ref, Ref, Ref]
+}
+
+@test
+fn a_value_goes_through_a_word() {
+  assert Text.to_word(Double, "x") == "(i64.reinterpret_f64 x)"
+  assert Text.from_word(Double, "w") == "(f64.reinterpret_i64 w)"
+  assert Text.to_word(Word32, "x") == "(i64.extend_i32_u x)"
+  assert Text.from_word(Ref, "w") == "(i32.wrap_i64 w)"
+  # A word is there all the same for a value that is not.
+  assert Text.to_word(Void, "") == "(i64.const 0)"
+  assert Text.from_word(Void, "w") == "(drop w)"
+}
+
+@test
+fn numbers_at_the_ends_of_their_types_are_written() {
+  assert Text.number(VInt("-2147483648")) == "(i32.const -2147483648)"
+  assert Text.number(VInt("4294967295")) == "(i32.const 4294967295)"
+  assert Text.number(VWide("18446744073709551615")) == "(i64.const 18446744073709551615)"
+}
+
+@test
+fn every_function_that_is_called_is_in_the_runtime() {
+  entries = List.append(Component.runtime(), Launch.sleeping()).map(|e| e.name)
+  all = Set.from_list(entries)
+  assert Runtime.names().filter(|name| !all.contains(name)) == []
+}

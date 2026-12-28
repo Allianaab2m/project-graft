@@ -1,0 +1,96 @@
+## Types and constants as WAT. Values are held as `WasmRuntime.Layout` says.
+import Core.Ir.{Lit, VBool, VFloat, VInt, VString, VUnit, VWide}
+import Core.Mono.{MBOOL, MINT, MNever, MPrim, MUNIT, Type}
+import Check.Ty.{PFloat, PInt64, PUInt, PUInt64, PUInt8}
+import WasmRuntime.Layout
+
+## How a value is held.
+pub enum Repr {
+  Void
+  Word32
+  Word64
+  Double
+  Ref
+} derive Eq
+
+pub fn repr(ty: Type) -> Repr {
+  ty match {
+    MNever -> Void
+    MPrim(p) -> if ty == MUNIT {
+      Void
+    } else if ty == MINT || ty == MBOOL || p == PUInt8 || p == PUInt {
+      Word32
+    } else if p == PInt64 || p == PUInt64 {
+      Word64
+    } else if p == PFloat {
+      Double
+    } else {
+      Ref
+    }
+    _      -> Ref
+  }
+}
+
+## The type of a local. Nothing is held for `Void`.
+pub fn wat_type(r: Repr) -> String {
+  r match {
+    Void   -> ""
+    Word32 -> "i32"
+    Word64 -> "i64"
+    Double -> "f64"
+    Ref    -> "i32"
+  }
+}
+
+pub fn result(r: Repr) -> String {
+  if r == Void { "" } else { " (result #{wat_type(r)})" }
+}
+
+## The value as a word, and back.
+pub fn to_word(r: Repr, value: String) -> String {
+  r match {
+    Void   -> "(i64.const 0)"
+    Word32 -> "(i64.extend_i32_u #{value})"
+    Word64 -> value
+    Double -> "(i64.reinterpret_f64 #{value})"
+    Ref    -> "(i64.extend_i32_u #{value})"
+  }
+}
+
+pub fn from_word(r: Repr, word: String) -> String {
+  r match {
+    Void   -> "(drop #{word})"
+    Word32 -> "(i32.wrap_i64 #{word})"
+    Word64 -> word
+    Double -> "(f64.reinterpret_i64 #{word})"
+    Ref    -> "(i32.wrap_i64 #{word})"
+  }
+}
+
+pub fn zero(r: Repr) -> String {
+  if r == Void { "" } else { "(#{wat_type(r)}.const 0)" }
+}
+
+pub fn load(r: Repr, base: String, slot: Int) -> String {
+  "(#{wat_type(r)}.load offset=#{Layout.slot(slot)} #{base})"
+}
+
+pub fn store(r: Repr, base: String, slot: Int, value: String) -> String {
+  "(#{wat_type(r)}.store offset=#{Layout.slot(slot)} #{base} #{value})"
+}
+
+pub fn int(n: Int) -> String {
+  "(i32.const #{n})"
+}
+
+## A constant other than a string.
+pub fn number(l: Lit) -> String {
+  l match {
+    VInt(d)    -> "(i32.const #{d})"
+    VWide(d)   -> "(i64.const #{d})"
+    VFloat(d)  -> "(f64.const #{d})"
+    VBool(b)   -> if b { "(i32.const 1)" } else { "(i32.const 0)" }
+    VString(_) -> "(i32.const 0)"
+    VUnit      -> "(i32.const 0)"
+  }
+}

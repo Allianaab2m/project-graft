@@ -2,8 +2,10 @@
 ## exports.
 ##
 ## Each output is one stream, made at the first write. A write waits until the host has the bytes, so
-## what a program writes to both outputs keeps its order. The imports (`$host.*`) are declared by
-## `Component`.
+## what a program writes to both outputs keeps its order.
+##
+## A function of the host is an entry like the others (`Entry.host`): what calls `$host.exit` has `host.exit` in its
+## `needs`, which brings the interface that it comes from. Those of one part of the runtime are in its file, as in `Clock`.
 import Entry
 import Entry.{Entry}
 import Layout.{BYTES, EVENT, FUTURE, LENGTH}
@@ -11,24 +13,29 @@ import Layout.{BYTES, EVENT, FUTURE, LENGTH}
 ## The status of a stream or future operation that has to wait.
 const BLOCKED = -1
 
-## The most bytes that one `stream.write` takes: the count is in the high 28 bits of its result.
-const MOST = 0x0FFFFFFF
+## The most that one operation on a stream takes: the count is in the high 28 bits of its result.
+pub const MOST = 0x0FFFFFFF
 
-## `$stderr` when its reader is gone.
+## `$stdout` or `$stderr` when its reader is gone.
 const LOST = -1
-
-## The exit code of a program whose standard output nobody reads any more.
-const STDOUT_LOST = 141
 
 pub fn entries() -> List[Entry] {
   List.flatten(
     [
-      output("stdout", "(call $exit (i32.const #{STDOUT_LOST}))", ["exit"]),
+      output(
+        "stdout",
+        "(global.set $stdout (i32.const #{LOST})) (call $stdout_lost)",
+        ["stdout_lost"],
+      ),
       output("stderr", "(global.set $stderr (i32.const #{LOST}))", []),
+      interfaces(),
+      functions(),
       [
         print("print_line", "stdout"),
         print("print_error_line", "stderr"),
-        Entry.code("events", [], "(global $events (mut i32) (i32.const 0))"),
+        print_text("print_stdout", "stdout"),
+        print_text("print_stderr", "stderr"),
+        Entry.code("in_place", [], "(global $in_place (mut i32) (i32.const 0))"),
         wait(),
         send(),
         exit(),
@@ -36,6 +43,119 @@ pub fn entries() -> List[Entry] {
       ],
     ],
   )
+}
+
+## What the component imports, with the types of the streams and futures.
+fn interfaces() -> List[Entry] {
+  [
+    Entry.outer(
+      "wasi.exit",
+      [],
+      """
+      (import "wasi:cli/exit@0.3.0" (instance $wasi.exit
+        (export "exit-with-code" (func (param "status-code" u8)))))
+      """,
+    ),
+    Entry.outer(
+      "wasi.cli_error",
+      [],
+      """
+      (import "wasi:cli/types@0.3.0" (instance $cli_types
+        (type $e (enum "io" "illegal-byte-sequence" "pipe"))
+        (export "error-code" (type (eq $e)))))
+      (alias export $cli_types "error-code" (type $wasi.cli_error))
+      """,
+    ),
+    output_interface("stdout"),
+    output_interface("stderr"),
+    Entry.outer("wasi.bytes", [], "(type $wasi.bytes (stream u8))"),
+    Entry.outer(
+      "wasi.written",
+      ["wasi.cli_error"],
+      "(type $wasi.written (future (result (error $wasi.cli_error))))",
+    ),
+  ]
+}
+
+fn output_interface(name: String) -> Entry {
+  Entry.outer(
+    "wasi.#{name}",
+    ["wasi.cli_error"],
+    """
+    (import "wasi:cli/#{name}@0.3.0" (instance $wasi.#{name}
+      (alias outer 1 $wasi.cli_error (type $e))
+      (export "error-code" (type $error (eq $e)))
+      (export "write-via-stream"
+        (func (param "data" (stream u8)) (result (future (result (error $error))))))))
+    """,
+  )
+}
+
+fn functions() -> List[Entry] {
+  lower = |name: String, function: String, signature: String| {
+    Entry.host(
+      "host.#{name}",
+      ["wasi.#{name}"],
+      signature,
+      "(canon lower (func $wasi.#{name} \"#{function}\"))",
+    )
+  }
+  bytes = |name: String, signature: String, canon: String| {
+    Entry.host("host.#{name}", ["wasi.bytes"], signature, canon)
+  }
+  built_in = |name: String, signature: String, canon: String| {
+    Entry.host("host.#{name}", [], signature, canon)
+  }
+  [
+    lower("exit", "exit-with-code", "(param i32)"),
+    # `stdout(stream) -> future`
+    lower("stdout", "write-via-stream", "(param i32) (result i32)"),
+    lower("stderr", "write-via-stream", "(param i32) (result i32)"),
+    # `stream_new() -> ends`: the readable end in the low 32 bits, the writable one in the high.
+    bytes("stream_new", "(result i64)", "(canon stream.new $wasi.bytes)"),
+    # `stream_write(stream, from, length) -> status`
+    bytes(
+      "stream_write",
+      "(param i32 i32 i32) (result i32)",
+      "(canon stream.write $wasi.bytes async (memory $memory))",
+    ),
+    bytes("stream_drop", "(param i32)", "(canon stream.drop-writable $wasi.bytes)"),
+    # `stream_read(stream, to, length) -> status`
+    bytes(
+      "stream_read",
+      "(param i32 i32 i32) (result i32)",
+      "(canon stream.read $wasi.bytes async (memory $memory))",
+    ),
+    bytes("stream_end", "(param i32)", "(canon stream.drop-readable $wasi.bytes)"),
+    # `future_read(future, to) -> status`
+    Entry.host(
+      "host.future_read",
+      ["wasi.written"],
+      "(param i32 i32) (result i32)",
+      "(canon future.read $wasi.written async (memory $memory))",
+    ),
+    built_in("set_new", "(result i32)", "(canon waitable-set.new)"),
+    # `set_wait(set, to) -> event`: stores the handle that has the event, and its payload.
+    built_in(
+      "set_wait",
+      "(param i32 i32) (result i32)",
+      "(canon waitable-set.wait (memory $memory))",
+    ),
+    # `set_poll(set, to) -> event`: 0 if there is none. The host only goes on in a wait or in `thread_yield`.
+    built_in(
+      "set_poll",
+      "(param i32 i32) (result i32)",
+      "(canon waitable-set.poll (memory $memory))",
+    ),
+    # `join(handle, set)`: 0 takes the handle out of its set.
+    built_in("join", "(param i32 i32)", "(canon waitable.join)"),
+    built_in("subtask_drop", "(param i32)", "(canon subtask.drop)"),
+    # `subtask_cancel(subtask) -> status`: waits until it is cancelled.
+    built_in("subtask_cancel", "(param i32) (result i32)", "(canon subtask.cancel)"),
+    # `thread_yield() -> cancelled`: gives the host a turn.
+    built_in("thread_yield", "(result i32)", "(canon thread.yield)"),
+    built_in("return", "(param i32)", "(canon task.return (result (result)))"),
+  ]
 }
 
 ## An output: `$stdout` is the writable end of its stream (0 before the first write),
@@ -48,7 +168,7 @@ fn output(name: String, lost: String, lost_needs: List[String]) -> List[Entry] {
     Entry.code("#{name}_done", [], "(global $#{name}_done (mut i32) (i32.const 0))"),
     Entry.code(
       "write_#{name}",
-      [name, "#{name}_done", "send", ..lost_needs],
+      [name, "#{name}_done", "send", "host.stream_new", "host.#{name}", ..lost_needs],
       """
       (func $write_#{name} (param $from i32) (param $length i32)
         (local $ends i64)
@@ -65,7 +185,7 @@ fn output(name: String, lost: String, lost_needs: List[String]) -> List[Entry] {
     ),
     Entry.code(
       "close_#{name}",
-      [name, "#{name}_done", "wait"],
+      [name, "#{name}_done", "wait", "host.stream_drop", "host.future_read"],
       """
       (func $close_#{name}
         (if (i32.gt_s (global.get $#{name}) (i32.const 0)) (then
@@ -96,18 +216,34 @@ fn print(name: String, output: String) -> Entry {
   )
 }
 
+## `print_stdout(string)`: writes a String as it is.
+fn print_text(name: String, output: String) -> Entry {
+  Entry.code(
+    name,
+    ["write_#{output}"],
+    """
+    (func $#{name} (param $string i32)
+      (call $write_#{output}
+        (i32.add (local.get $string) (i32.const #{BYTES}))
+        (i32.load offset=#{LENGTH} (local.get $string))))
+    """,
+  )
+}
+
 ## `wait(handle, status) -> status`: when `status`, that of an operation on the stream or future, says
-## that it has to wait, waits for the end of the operation.
+## that it has to wait, waits for the end of the operation. Nothing else goes on meanwhile: `$in_place` is a waitable
+## set of its own, in which the handle is alone, so an event of another waitable stays for who waits for it. The event
+## goes to EVENT.
 fn wait() -> Entry {
   Entry.code(
     "wait",
-    ["events"],
+    ["in_place", "host.set_new", "host.join", "host.set_wait"],
     """
     (func $wait (param $handle i32) (param $status i32) (result i32)
       (if (i32.ne (local.get $status) (i32.const #{BLOCKED})) (then (return (local.get $status))))
-      (if (i32.eqz (global.get $events)) (then (global.set $events (call $host.set_new))))
-      (call $host.join (local.get $handle) (global.get $events))
-      (drop (call $host.set_wait (global.get $events) (i32.const #{EVENT})))
+      (if (i32.eqz (global.get $in_place)) (then (global.set $in_place (call $host.set_new))))
+      (call $host.join (local.get $handle) (global.get $in_place))
+      (drop (call $host.set_wait (global.get $in_place) (i32.const #{EVENT})))
       (call $host.join (local.get $handle) (i32.const 0))
       (i32.load offset=#{EVENT + 4} (i32.const 0)))
     """,
@@ -118,7 +254,7 @@ fn wait() -> Entry {
 fn send() -> Entry {
   Entry.code(
     "send",
-    ["wait"],
+    ["wait", "host.stream_write"],
     """
     (func $send (param $stream i32) (param $from i32) (param $length i32) (result i32)
       (local $status i32) (local $count i32)
@@ -141,7 +277,7 @@ fn send() -> Entry {
 fn exit() -> Entry {
   Entry.code(
     "exit",
-    ["close_stdout", "close_stderr"],
+    ["close_stdout", "close_stderr", "host.exit"],
     """
     (func $exit (param $code i32)
       (call $close_stdout)
@@ -152,14 +288,14 @@ fn exit() -> Entry {
   )
 }
 
-## The export: runs `$main` of the program, then reports how it ended.
+## The export: runs the program (`Launch`), then reports how it ended.
 fn run() -> Entry {
   Entry.code(
     "run",
-    ["finish", "close_stdout", "close_stderr"],
+    ["launch", "finish", "close_stdout", "close_stderr", "host.return"],
     """
     (func $run (export "run") (result i32)
-      (call $main)
+      (call $launch)
       (call $finish)
       (call $close_stdout)
       (call $close_stderr)

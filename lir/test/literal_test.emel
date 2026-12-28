@@ -1,0 +1,20 @@
+import Check.Ty.{PInt64, PUInt, PUInt64, PUInt8}
+import Core.Ir.{VInt, VWide}
+import Core.Mono.{MINT, MPrim}
+import Core.Typing.{literal}
+
+@test
+fn a_literal_has_the_type_that_it_is_used_as() {
+  assert literal(VInt("7"), Some(MPrim(PUInt8))) == MPrim(PUInt8)
+  assert literal(VWide("7"), Some(MPrim(PUInt64))) == MPrim(PUInt64)
+}
+
+@test
+fn a_literal_that_only_one_type_can_hold_has_that_type() {
+  assert ["-2147483648", "0", "999999999", "2147483647"].map(|d| literal(VInt(d), None))
+    == [MINT, MINT, MINT, MINT]
+  assert ["2147483648", "4294967295"].map(|d| literal(VInt(d), None))
+    == [MPrim(PUInt), MPrim(PUInt)]
+  assert literal(VWide("9223372036854775807"), None) == MPrim(PInt64)
+  assert literal(VWide("9223372036854775808"), None) == MPrim(PUInt64)
+}

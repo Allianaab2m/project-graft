@@ -1,5 +1,6 @@
 ## What a program is assembled from: functions, globals and static data, each with a name (`$name` in
-## the WAT) and the names of what it uses.
+## the WAT) and the names of what it uses. A function of the host and what declares it are parts too, so that a component
+## imports only what the program reaches.
 import Layout
 
 pub type Entry(name: String, needs: List[String], part: Part)
@@ -9,6 +10,12 @@ pub enum Part {
   Code(wat: String)
   ## Static data. The global `$name` is its address, a multiple of 8.
   Data(pieces: List[Piece])
+  ## A function that the module of the program imports as `$name`: its core type, as in `(param i32) (result i32)`, and
+  ## how the component makes it, as in `(canon lower (func $wasi.exit "exit-with-code"))`.
+  Import(signature: String, canon: String)
+  ## WAT of the component before the module of the program, which defines `$name` for the imports (an interface,
+  ## a type), and WAT after `$program`, the instance of that module.
+  Outer(before: String, after: String)
 } derive Eq, Show
 
 pub enum Piece {
@@ -21,6 +28,17 @@ pub enum Piece {
 
 pub fn code(name: String, needs: List[String], wat: String) -> Entry {
   Entry(name, needs, Code(wat))
+}
+
+## A function of the host. By their names, `host.exit` is the function `$host.exit` of the program, and `wasi.exit` an
+## interface or a type of the component.
+pub fn host(name: String, needs: List[String], signature: String, canon: String) -> Entry {
+  Entry(name, needs, Import(signature, canon))
+}
+
+## What the component has for its imports.
+pub fn outer(name: String, needs: List[String], wat: String) -> Entry {
+  Entry(name, needs, Outer(wat, ""))
 }
 
 pub fn data(name: String, pieces: List[Piece]) -> Entry {

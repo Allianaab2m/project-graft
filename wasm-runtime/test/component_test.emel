@@ -1,7 +1,7 @@
 import Component
 import Component.{Program}
 import Entry
-import Entry.{Address, Code, Data, Entry, Text, Word}
+import Entry.{Address, Code, Data, Entry, Import, Outer, Text, Word}
 import Layout.{STATIC}
 import Std.Set
 
@@ -30,33 +30,78 @@ fn entries_may_need_each_other() {
 
 ## The names that the WAT uses as functions and globals of the runtime.
 fn used(wat: String) -> List[String] {
-  ["(call $", "(global.get $", "(global.set $"].flat_map(|form| {
-    wat.split(form).drop(1).filter_map(|rest| {
-      rest.split(")").flat_map(|part| part.split("\n")).flat_map(|part| part.split(" ")).head()
-    })
-  })
+  ["(call $", "(call_indirect $", "(table $", " func $", "(global.get $", "(global.set $"].flat_map(
+    |form| {
+      wat.split(form).drop(1).filter_map(|rest| {
+        rest.split(")").flat_map(|part| part.split("\n")).flat_map(|part| part.split(" ")).head()
+      })
+    },
+  )
 }
 
 @test
 fn entries_need_just_what_their_wat_uses() {
   # From the assembly itself, or the program.
-  given = |name: String| name.starts_with("host.") || name == "heap" || name == "main"
+  given = |name: String| name == "heap" || name == "main"
   Component.runtime().each(|e| {
     e.part match {
       Code(wat) -> {
-        found = Set.from_list(used(wat).filter(|name| !given(name)))
+        found = Set.from_list(used(wat).filter(|name| !given(name) && name != e.name))
         assert (e.name, found.to_list()) == (e.name, Set.from_list(e.needs).to_list())
       }
-      Data(_) -> ()
+      _ -> ()
     }
   })
+}
+
+## The names after `$wasi.` in the WAT, except `own`.
+fn interfaces(wat: String, own: String) -> List[String] {
+  wat.split("$wasi.").drop(1).filter_map(|rest| {
+    rest.split(")").flat_map(|part| part.split("\n")).flat_map(|part| part.split(" ")).head()
+  }).map(|name| "wasi.#{name}").filter(|name| name != own)
+}
+
+@test
+fn a_function_of_the_host_needs_what_declares_it() {
+  Component.runtime().each(|e| {
+    wat = e.part match {
+      Import(_, canon)     -> canon
+      Outer(before, after) -> String.concat([before, after])
+      _                    -> ""
+    }
+    found = interfaces(wat, e.name)
+    assert (e.name, found.filter(|name| !e.needs.any(|n| n == name))) == (e.name, [])
+  })
+}
+
+@test
+fn what_the_component_declares_comes_before_its_use() {
+  Component.runtime().fold([], |before, e| {
+    missing = e.needs.filter(|name| name.starts_with("wasi.") && !before.any(|n| n == name))
+    e.part match {
+      Code(_) -> ()
+      Data(_) -> ()
+      _ -> {
+        assert (e.name, missing) == (e.name, [])
+      }
+    }
+    [e.name, ..before]
+  })
+  ()
 }
 
 @test
 fn the_names_of_the_runtime_are_unique() {
   all = names(Component.runtime())
   assert Set.from_list(all).size() == all.length()
-  assert !all.any(|name| name.contains("."))
+  Component.runtime().each(|e| {
+    prefix = e.part match {
+      Import(..) -> "host."
+      Outer(..)  -> "wasi."
+      _          -> ""
+    }
+    assert e.name.starts_with(prefix)
+  })
 }
 
 @test
@@ -99,13 +144,15 @@ fn defines(wat: String, name: String) -> Bool {
 fn a_program_has_the_runtime_it_reaches() {
   silent = Component.assemble(Program("(func $main)", [], []))
   assert ["run", "main", "finish", "close_stdout", "heap"].all(|name| defines(silent, name))
-  assert !["alloc", "extend_heap", "raise", "write_stdout"].any(|name| defines(silent, name))
+  assert !["string_length", "kernel_code", "raise", "write_stdout"].any(
+    |name| defines(silent, name),
+  )
 
   printing = Component.assemble(
     Program("(func $main)", [Entry.string("t.text", "hi")], ["print_line"]),
   )
   assert ["t.text", "string", "print_line", "write_stdout"].all(|name| defines(printing, name))
-  assert !["alloc", "print"].any(|name| defines(printing, name))
+  assert !["string_length", "print"].any(|name| defines(printing, name))
 }
 
 @test
@@ -117,4 +164,17 @@ fn the_memory_holds_the_static_data() {
   assert Component.assemble(Program("(func $main)", [big], [])).contains(
     "(memory (export \"memory\") 2)",
   )
+}
+
+@test
+fn a_program_imports_the_interfaces_it_reaches() {
+  silent = Component.assemble(Program("(func $main)", [], []))
+  assert ["cli/exit", "cli/stderr"].all(|name| silent.contains("wasi:#{name}@"))
+  assert !["cli/stdout", "filesystem", "random", "clocks", "environment", "$realloc"].any(|name| {
+    silent.contains(name)
+  })
+
+  timed = Component.assemble(Program("(func $main)", [], ["clock_now"]))
+  assert timed.contains("wasi:clocks/system-clock@")
+  assert !timed.contains("monotonic-clock")
 }

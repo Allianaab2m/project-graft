@@ -524,21 +524,30 @@ fn joined(
   }
 }
 
-fn literal(l: Lit, want: Option[Type]) -> Type {
-  # The digits do not say which of the types of their width it is.
+## The type of a literal that is used as `want`, if that is known.
+pub fn literal(l: Lit, want: Option[Type]) -> Type {
+  # The digits do not say which of the types of their width it is, unless only one can hold them.
   narrow = [MINT, MPrim(PUInt8), MPrim(PUInt)]
   wide = [MPrim(PInt64), MPrim(PUInt64)]
   one_of = |all: List[Type], default: Type| {
     want.and_then(|w| all.find(|t| t == w)).or(default)
   }
   l match {
-    VInt(_)    -> one_of(narrow, MINT)
-    VWide(_)   -> one_of(wide, MPrim(PInt64))
+    VInt(d)    -> one_of(narrow, if is_within(d, "2147483647") { MINT } else { MPrim(PUInt) })
+    VWide(d) -> {
+      one_of(wide, if is_within(d, "9223372036854775807") { MPrim(PInt64) } else { MPrim(PUInt64) })
+    }
     VFloat(_)  -> MPrim(PFloat)
     VBool(_)   -> MBOOL
     VString(_) -> MSTRING
     VUnit      -> MUNIT
   }
+}
+
+## Whether the number is negative or at most `most`.
+fn is_within(digits: String, most: String) -> Bool {
+  (own, all) = (digits.byte_size(), most.byte_size())
+  digits.starts_with("-") || own < all || own == all && digits <= most
 }
 
 fn operand_type(ty: OpTy) -> Option[Type] {

@@ -1,0 +1,757 @@
+## Float as text and back, to Int, and the remainder.
+##
+## The conversions compute with exact integers of as many words of 4 bytes as the number needs, the lowest
+## first. Those of one conversion have the same size and are in one block, a String without text, which is freed
+## at its end.
+import Entry
+import Entry.{Entry}
+import Layout.{BYTES, LENGTH}
+
+## The bits of a fraction, and the lowest bit of an exponent.
+const FRACTION = "0xfffffffffffff"
+
+const EXPONENT = "0x10000000000000"
+
+## The number of digits that `float_parse` reads exactly. The middle of two Floats, where the rounding
+## changes, has at most 767, so whether there is anything but zeros after them is enough.
+const MOST_DIGITS = 800
+
+pub fn entries() -> List[Entry] {
+  [
+    Entry.string("nan_text", "NaN"),
+    Entry.string("infinity_text", "Infinity"),
+    Entry.string("minus_infinity_text", "-Infinity"),
+    Entry.string("zero_text", "0.0"),
+    Entry.string("to_int_start", "cannot convert "),
+    Entry.string("to_int_end", " to Int"),
+    big_multiply(),
+    big_power(),
+    big_shift(),
+    big_add(),
+    big_subtract(),
+    big_compare(),
+    big_bits(),
+    float_to_string(),
+    float_layout(),
+    digits_end(),
+    float_parse(),
+    float_to_int(),
+    to_int("float_floor", "(f64.floor (local.get $x))"),
+    to_int("float_ceil", "(f64.ceil (local.get $x))"),
+    float_round(),
+    to_int("float_truncate", "(f64.trunc (local.get $x))"),
+    fmod(),
+  ]
+}
+
+## `big_multiply(a, size, factor, more)`: a = a * factor + more.
+fn big_multiply() -> Entry {
+  Entry.code(
+    "big_multiply",
+    [],
+    """
+    (func $big_multiply (param $a i32) (param $size i32) (param $factor i32) (param $more i32)
+      (local $end i32) (local $carry i64)
+      (local.set $end (i32.add (local.get $a) (local.get $size)))
+      (local.set $carry (i64.extend_i32_u (local.get $more)))
+      (loop $words
+        (local.set $carry (i64.add (local.get $carry)
+          (i64.mul (i64.load32_u (local.get $a)) (i64.extend_i32_u (local.get $factor)))))
+        (i64.store32 (local.get $a) (local.get $carry))
+        (local.set $carry (i64.shr_u (local.get $carry) (i64.const 32)))
+        (local.set $a (i32.add (local.get $a) (i32.const 4)))
+        (br_if $words (i32.lt_u (local.get $a) (local.get $end)))))
+    """,
+  )
+}
+
+## `big_power(a, size, n)`: a = a * 10^n, where `n` is not negative.
+fn big_power() -> Entry {
+  Entry.code(
+    "big_power",
+    ["big_multiply"],
+    """
+    (func $big_power (param $a i32) (param $size i32) (param $n i32)
+      (local $by i32) (local $factor i32)
+      (loop $more
+        (if (i32.eqz (local.get $n)) (then (return)))
+        (local.set $by (i32.const 1))
+        (local.set $factor (i32.const 10))
+        (if (i32.ge_u (local.get $n) (i32.const 9)) (then
+          (local.set $by (i32.const 9))
+          (local.set $factor (i32.const 1000000000))))
+        (call $big_multiply (local.get $a) (local.get $size) (local.get $factor) (i32.const 0))
+        (local.set $n (i32.sub (local.get $n) (local.get $by)))
+        (br $more)))
+    """,
+  )
+}
+
+## `big_shift(a, size, bits)`: a = a * 2^bits.
+fn big_shift() -> Entry {
+  Entry.code(
+    "big_shift",
+    [],
+    """
+    (func $big_shift (param $a i32) (param $size i32) (param $bits i32)
+      (local $by i32) (local $rest i64) (local $two i64)
+      (local.set $by (i32.shl (i32.shr_u (local.get $bits) (i32.const 5)) (i32.const 2)))
+      (local.set $rest (i64.extend_i32_u (i32.and (local.get $bits) (i32.const 31))))
+      ;; From the highest word down: each comes from two that are next to each other.
+      (loop $words
+        (local.set $size (i32.sub (local.get $size) (i32.const 4)))
+        (local.set $two (i64.const 0))
+        (if (i32.ge_u (local.get $size) (local.get $by)) (then
+          (local.set $two (i64.shl
+            (i64.load32_u (i32.add (local.get $a) (i32.sub (local.get $size) (local.get $by))))
+            (i64.const 32)))))
+        (if (i32.gt_u (local.get $size) (local.get $by)) (then
+          (local.set $two (i64.or (local.get $two) (i64.load32_u (i32.add (local.get $a)
+            (i32.sub (i32.sub (local.get $size) (local.get $by)) (i32.const 4))))))))
+        (i64.store32 (i32.add (local.get $a) (local.get $size))
+          (i64.shr_u (i64.shl (local.get $two) (local.get $rest)) (i64.const 32)))
+        (br_if $words (local.get $size))))
+    """,
+  )
+}
+
+## `big_add(a, b, size)`: a = a + b.
+fn big_add() -> Entry {
+  Entry.code(
+    "big_add",
+    [],
+    """
+    (func $big_add (param $a i32) (param $b i32) (param $size i32)
+      (local $end i32) (local $carry i64)
+      (local.set $end (i32.add (local.get $a) (local.get $size)))
+      (loop $words
+        (local.set $carry (i64.add (local.get $carry)
+          (i64.add (i64.load32_u (local.get $a)) (i64.load32_u (local.get $b)))))
+        (i64.store32 (local.get $a) (local.get $carry))
+        (local.set $carry (i64.shr_u (local.get $carry) (i64.const 32)))
+        (local.set $b (i32.add (local.get $b) (i32.const 4)))
+        (local.set $a (i32.add (local.get $a) (i32.const 4)))
+        (br_if $words (i32.lt_u (local.get $a) (local.get $end)))))
+    """,
+  )
+}
+
+## `big_subtract(a, b, size)`: a = a - b, where `b` is at most `a`.
+fn big_subtract() -> Entry {
+  Entry.code(
+    "big_subtract",
+    [],
+    """
+    (func $big_subtract (param $a i32) (param $b i32) (param $size i32)
+      (local $end i32) (local $carry i64)
+      (local.set $end (i32.add (local.get $a) (local.get $size)))
+      (loop $words
+        (local.set $carry (i64.add (local.get $carry)
+          (i64.sub (i64.load32_u (local.get $a)) (i64.load32_u (local.get $b)))))
+        (i64.store32 (local.get $a) (local.get $carry))
+        (local.set $carry (i64.shr_s (local.get $carry) (i64.const 32)))
+        (local.set $b (i32.add (local.get $b) (i32.const 4)))
+        (local.set $a (i32.add (local.get $a) (i32.const 4)))
+        (br_if $words (i32.lt_u (local.get $a) (local.get $end)))))
+    """,
+  )
+}
+
+## `big_compare(a, b, size) -> order`: -1 if a < b, 0 if they are equal, 1 if a > b.
+fn big_compare() -> Entry {
+  Entry.code(
+    "big_compare",
+    [],
+    """
+    (func $big_compare (param $a i32) (param $b i32) (param $size i32) (result i32)
+      (local $x i32) (local $y i32)
+      (loop $words
+        (local.set $size (i32.sub (local.get $size) (i32.const 4)))
+        (local.set $x (i32.load (i32.add (local.get $a) (local.get $size))))
+        (local.set $y (i32.load (i32.add (local.get $b) (local.get $size))))
+        (if (i32.ne (local.get $x) (local.get $y)) (then
+          (return (select (i32.const -1) (i32.const 1)
+            (i32.lt_u (local.get $x) (local.get $y))))))
+        (br_if $words (local.get $size)))
+      (i32.const 0))
+    """,
+  )
+}
+
+## `big_bits(a, size) -> count`: the number of bits of `a`, which is not 0.
+fn big_bits() -> Entry {
+  Entry.code(
+    "big_bits",
+    [],
+    """
+    (func $big_bits (param $a i32) (param $size i32) (result i32)
+      (local $word i32)
+      (loop $words
+        (local.set $size (i32.sub (local.get $size) (i32.const 4)))
+        (br_if $words (i32.eqz (local.tee $word
+          (i32.load (i32.add (local.get $a) (local.get $size)))))))
+      (i32.sub
+        (i32.add (i32.shl (local.get $size) (i32.const 3)) (i32.const 32))
+        (i32.clz (local.get $word))))
+    """,
+  )
+}
+
+## `float_to_string(x) -> string`: the shortest digits that read back as `x`, and of those the nearest to it, in the
+## form of JavaScript, with `.0` after an integer.
+##
+## This is the algorithm of Steele and White. The value is `$rest` / `$scale`, and all numbers between
+## `$rest - $below` and `$rest + $above` read back as `x`: up to the middle of it and the Floats next to it, which
+## are nearer below a power of 2. The middle itself reads back as the Float with an even fraction.
+fn float_to_string() -> Entry {
+  Entry.code(
+    "float_to_string",
+    [
+      "nan_text",
+      "infinity_text",
+      "minus_infinity_text",
+      "zero_text",
+      "alloc_sized",
+      "string",
+      "drop",
+      "big_shift",
+      "big_power",
+      "big_multiply",
+      "big_add",
+      "big_subtract",
+      "big_compare",
+      "float_layout",
+    ],
+    """
+    (func $float_to_string (param $x f64) (result i32)
+      (local $fraction i64) (local $exponent i32) (local $even i32) (local $power i32)
+      (local $size i32) (local $block i32) (local $sum i32)
+      (local $rest i32) (local $scale i32) (local $below i32) (local $above i32)
+      (local $digits i32) (local $count i32) (local $point i32)
+      (local $digit i32) (local $low i32) (local $high i32) (local $order i32)
+      (if (f64.ne (local.get $x) (local.get $x)) (then (return (global.get $nan_text))))
+      (if (f64.eq (local.get $x) (f64.const inf)) (then (return (global.get $infinity_text))))
+      (if (f64.eq (local.get $x) (f64.const -inf))
+        (then (return (global.get $minus_infinity_text))))
+      (if (f64.eq (local.get $x) (f64.const 0)) (then (return (global.get $zero_text))))
+      ;; x is $fraction * 2^$exponent.
+      (local.set $fraction
+        (i64.and (i64.reinterpret_f64 (local.get $x)) (i64.const #{FRACTION})))
+      (local.set $exponent (i32.wrap_i64 (i64.and
+        (i64.shr_u (i64.reinterpret_f64 (local.get $x)) (i64.const 52)) (i64.const 0x7ff))))
+      (local.set $power (i32.and
+        (i64.eqz (local.get $fraction)) (i32.gt_u (local.get $exponent) (i32.const 1))))
+      (if (local.get $exponent)
+        (then (local.set $fraction (i64.or (local.get $fraction) (i64.const #{EXPONENT}))))
+        (else (local.set $exponent (i32.const 1))))
+      (local.set $exponent (i32.sub (local.get $exponent) (i32.const 1075)))
+      (local.set $even
+        (i32.eqz (i32.and (i32.wrap_i64 (local.get $fraction)) (i32.const 1))))
+      ;; All the integers are below 2^(72 + |$exponent|).
+      (local.set $size (i32.shl
+        (i32.add (i32.const 1) (i32.shr_u
+          (i32.add (i32.const 72) (select
+            (local.get $exponent) (i32.sub (i32.const 0) (local.get $exponent))
+            (i32.gt_s (local.get $exponent) (i32.const 0))))
+          (i32.const 5)))
+        (i32.const 2)))
+      (local.set $block (call $alloc_sized
+        (i32.add (i32.const #{BYTES + 24}) (i32.mul (local.get $size) (i32.const 5)))
+        (global.get $string)))
+      (local.set $rest (i32.add (local.get $block) (i32.const #{BYTES})))
+      (local.set $scale (i32.add (local.get $rest) (local.get $size)))
+      (local.set $below (i32.add (local.get $scale) (local.get $size)))
+      (local.set $above (i32.add (local.get $below) (local.get $size)))
+      (local.set $sum (i32.add (local.get $above) (local.get $size)))
+      (local.set $digits (i32.add (local.get $sum) (local.get $size)))
+      (memory.fill (local.get $rest) (i32.const 0)
+        (i32.mul (local.get $size) (i32.const 5)))
+      ;; Everything is times 2, and times 4 for a power of 2, so that `$below` is an integer.
+      (i64.store (local.get $rest) (i64.shl (local.get $fraction)
+        (i64.extend_i32_u (i32.add (local.get $power) (i32.const 1)))))
+      (i32.store (local.get $scale) (i32.shl (i32.const 2) (local.get $power)))
+      (i32.store (local.get $below) (i32.const 1))
+      (i32.store (local.get $above) (i32.shl (i32.const 1) (local.get $power)))
+      (if (i32.ge_s (local.get $exponent) (i32.const 0))
+        (then
+          (call $big_shift (local.get $rest) (local.get $size) (local.get $exponent))
+          (call $big_shift (local.get $below) (local.get $size) (local.get $exponent))
+          (call $big_shift (local.get $above) (local.get $size) (local.get $exponent)))
+        (else
+          (call $big_shift (local.get $scale) (local.get $size)
+            (i32.sub (i32.const 0) (local.get $exponent)))))
+      ;; `$point` is the least with ($rest + $above) / $scale < 10^$point. The logarithm of the
+      ;; highest bit gives it or a smaller one.
+      (local.set $point (i32.trunc_f64_s (f64.ceil (f64.sub
+        (f64.mul (f64.const 0.30102999566398114)
+          (f64.convert_i32_s (i32.add (local.get $exponent)
+            (i32.wrap_i64 (i64.sub (i64.const 63) (i64.clz (local.get $fraction)))))))
+        (f64.const 1e-10)))))
+      (if (i32.ge_s (local.get $point) (i32.const 0))
+        (then (call $big_power (local.get $scale) (local.get $size) (local.get $point)))
+        (else
+          (local.set $order (i32.sub (i32.const 0) (local.get $point)))
+          (call $big_power (local.get $rest) (local.get $size) (local.get $order))
+          (call $big_power (local.get $below) (local.get $size) (local.get $order))
+          (call $big_power (local.get $above) (local.get $size) (local.get $order))))
+      (block $placed
+        (loop $larger
+          (memory.copy (local.get $sum) (local.get $rest) (local.get $size))
+          (call $big_add (local.get $sum) (local.get $above) (local.get $size))
+          (local.set $order
+            (call $big_compare (local.get $sum) (local.get $scale) (local.get $size)))
+          (br_if $placed (i32.le_s (i32.add (local.get $order) (local.get $even)) (i32.const 0)))
+          (call $big_multiply (local.get $scale) (local.get $size) (i32.const 10) (i32.const 0))
+          (local.set $point (i32.add (local.get $point) (i32.const 1)))
+          (br $larger)))
+      ;; Digits, until one that can be the last, itself or the next one up.
+      (loop $more
+        (call $big_multiply (local.get $rest) (local.get $size) (i32.const 10) (i32.const 0))
+        (call $big_multiply (local.get $below) (local.get $size) (i32.const 10) (i32.const 0))
+        (call $big_multiply (local.get $above) (local.get $size) (i32.const 10) (i32.const 0))
+        (local.set $digit (i32.const 48))
+        (block $divided
+          (loop $divide
+            (br_if $divided (i32.lt_s
+              (call $big_compare (local.get $rest) (local.get $scale) (local.get $size))
+              (i32.const 0)))
+            (call $big_subtract (local.get $rest) (local.get $scale) (local.get $size))
+            (local.set $digit (i32.add (local.get $digit) (i32.const 1)))
+            (br $divide)))
+        (local.set $low (i32.lt_s
+          (call $big_compare (local.get $rest) (local.get $below) (local.get $size))
+          (local.get $even)))
+        (memory.copy (local.get $sum) (local.get $rest) (local.get $size))
+        (call $big_add (local.get $sum) (local.get $above) (local.get $size))
+        (local.set $order
+          (call $big_compare (local.get $sum) (local.get $scale) (local.get $size)))
+        (local.set $high (i32.gt_s (i32.add (local.get $order) (local.get $even)) (i32.const 0)))
+        (if (local.get $high) (then
+          (if (local.get $low) (then
+            ;; Both can be: the nearer one, or the even one.
+            (memory.copy (local.get $sum) (local.get $rest) (local.get $size))
+            (call $big_add (local.get $sum) (local.get $rest) (local.get $size))
+            (local.set $order
+              (call $big_compare (local.get $sum) (local.get $scale) (local.get $size)))
+            (local.set $high (i32.gt_s
+              (i32.add (local.get $order) (i32.and (local.get $digit) (i32.const 1)))
+              (i32.const 0)))
+            (local.set $digit (i32.add (local.get $digit) (local.get $high))))
+          (else (local.set $digit (i32.add (local.get $digit) (i32.const 1)))))
+          (local.set $low (i32.const 1))))
+        (i32.store8 (i32.add (local.get $digits) (local.get $count)) (local.get $digit))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (br_if $more (i32.eqz (local.get $low))))
+      (local.set $order (call $float_layout (f64.lt (local.get $x) (f64.const 0))
+        (local.get $digits) (local.get $count) (local.get $point)))
+      (call $drop (local.get $block))
+      (local.get $order))
+    """,
+  )
+}
+
+## `float_layout(negative, digits, count, point) -> string`: the String of the number 0.DIGITS * 10^point, where
+## `digits` is the address of `count` digits, at most 17, the last of which is not 0.
+fn float_layout() -> Entry {
+  # At most 25 bytes: -0.00000 and 17 digits.
+  Entry.code(
+    "float_layout",
+    ["alloc_sized", "string"],
+    """
+    (func $float_layout (param $negative i32) (param $digits i32) (param $count i32)
+      (param $point i32) (result i32)
+      (local $string i32) (local $at i32) (local $exponent i32) (local $whole i32)
+      (local.set $string (call $alloc_sized (i32.const #{BYTES + 25 + 1}) (global.get $string)))
+      (local.set $at (i32.add (local.get $string) (i32.const #{BYTES})))
+      (if (local.get $negative) (then
+        (i32.store8 (local.get $at) (i32.const 45))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+      (block $done
+        ;; 0.00DIGITS
+        (if (i32.and (i32.gt_s (local.get $point) (i32.const -6))
+              (i32.le_s (local.get $point) (i32.const 0)))
+          (then
+            (memory.fill (local.get $at) (i32.const 48)
+              (i32.sub (i32.const 2) (local.get $point)))
+            (i32.store8 offset=1 (local.get $at) (i32.const 46))
+            (local.set $at (i32.add (local.get $at)
+              (i32.sub (i32.const 2) (local.get $point))))
+            (memory.copy (local.get $at) (local.get $digits) (local.get $count))
+            (local.set $at (i32.add (local.get $at) (local.get $count)))
+            (br $done)))
+        ;; `$whole` digits before the decimal point.
+        (local.set $whole (local.get $point))
+        (if (i32.or (i32.le_s (local.get $point) (i32.const 0))
+              (i32.gt_s (local.get $point) (i32.const 21)))
+          (then
+            (local.set $whole (i32.const 1))
+            (local.set $exponent (i32.sub (local.get $point) (i32.const 1)))))
+        (if (i32.gt_u (local.get $count) (local.get $whole))
+          (then
+            (memory.copy (local.get $at) (local.get $digits) (local.get $whole))
+            (i32.store8 (i32.add (local.get $at) (local.get $whole)) (i32.const 46))
+            (memory.copy
+              (i32.add (i32.add (local.get $at) (local.get $whole)) (i32.const 1))
+              (i32.add (local.get $digits) (local.get $whole))
+              (i32.sub (local.get $count) (local.get $whole)))
+            (local.set $at (i32.add (i32.add (local.get $at) (local.get $count)) (i32.const 1))))
+          (else
+            (memory.fill (local.get $at) (i32.const 48) (local.get $whole))
+            (memory.copy (local.get $at) (local.get $digits) (local.get $count))
+            (local.set $at (i32.add (local.get $at) (local.get $whole)))
+            (if (i32.eqz (local.get $exponent)) (then
+              (i32.store16 (local.get $at) (i32.const 0x302e))
+              (local.set $at (i32.add (local.get $at) (i32.const 2)))))))
+        (br_if $done (i32.eqz (local.get $exponent)))
+        (i32.store8 (local.get $at) (i32.const 101))
+        (i32.store8 offset=1 (local.get $at)
+          (select (i32.const 45) (i32.const 43)
+            (i32.lt_s (local.get $exponent) (i32.const 0))))
+        (if (i32.lt_s (local.get $exponent) (i32.const 0))
+          (then (local.set $exponent (i32.sub (i32.const 0) (local.get $exponent)))))
+        (local.set $at (i32.add (local.get $at) (i32.const 2)))
+        (if (i32.ge_u (local.get $exponent) (i32.const 100)) (then
+          (i32.store8 (local.get $at)
+            (i32.add (i32.const 48) (i32.div_u (local.get $exponent) (i32.const 100))))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+        (if (i32.ge_u (local.get $exponent) (i32.const 10)) (then
+          (i32.store8 (local.get $at) (i32.add (i32.const 48) (i32.rem_u
+            (i32.div_u (local.get $exponent) (i32.const 10)) (i32.const 10))))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+        (i32.store8 (local.get $at)
+          (i32.add (i32.const 48) (i32.rem_u (local.get $exponent) (i32.const 10))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1))))
+      (i32.store offset=#{LENGTH} (local.get $string)
+        (i32.sub (local.get $at) (i32.add (local.get $string) (i32.const #{BYTES}))))
+      (local.get $string))
+    """,
+  )
+}
+
+## `digits_end(at, end) -> address`: the first byte from `at` on that is no digit, or `end`.
+fn digits_end() -> Entry {
+  Entry.code(
+    "digits_end",
+    [],
+    """
+    (func $digits_end (param $at i32) (param $end i32) (result i32)
+      (block $done
+        (loop $more
+          (br_if $done (i32.eq (local.get $at) (local.get $end)))
+          (br_if $done (i32.ge_u
+            (i32.sub (i32.load8_u (local.get $at)) (i32.const 48)) (i32.const 10)))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br $more)))
+      (local.get $at))
+    """,
+  )
+}
+
+## `float_parse(string) -> option`: the Float nearest to a number in the forms that `float_to_string` writes, also
+## with `+` and `E`. In the middle of two it is the one with an even fraction.
+fn float_parse() -> Entry {
+  Entry.code(
+    "float_parse",
+    [
+      "none",
+      "wrap",
+      "some_val",
+      "digits_end",
+      "alloc_sized",
+      "string",
+      "drop",
+      "big_multiply",
+      "big_power",
+      "big_shift",
+      "big_bits",
+      "big_compare",
+      "big_subtract",
+    ],
+    """
+    (func $float_parse (param $text i32) (result i32)
+      (local $at i32) (local $end i32) (local $start i32) (local $byte i32) (local $sign i64)
+      (local $dot i32) (local $mantissa_end i32) (local $minus i32)
+      (local $exponent i64) (local $count i64) (local $point i64)
+      (local $kept i32) (local $scale i32) (local $sticky i32)
+      (local $size i32) (local $block i32) (local $over i32) (local $under i32)
+      (local $width i32) (local $result i64)
+      (local.set $at (i32.add (local.get $text) (i32.const #{BYTES})))
+      (local.set $end
+        (i32.add (local.get $at) (i32.load offset=#{LENGTH} (local.get $text))))
+      (block $number
+        ;; "NaN", and the byte that a String has after its text.
+        (if (i32.eq (i32.load offset=#{LENGTH} (local.get $text)) (i32.const 3)) (then
+          (if (i32.eq (i32.const 0x4e614e)
+                (i32.and (i32.load (local.get $at)) (i32.const 0xffffff)))
+            (then
+              (local.set $result (i64.const 0x7ff8000000000000))
+              (br $number)))))
+        (if (i32.eq (local.get $at) (local.get $end)) (then (return (global.get $none))))
+        (local.set $byte (i32.load8_u (local.get $at)))
+        (if (i32.eq (local.get $byte) (i32.const 45))
+          (then (local.set $sign (i64.const 0x8000000000000000))))
+        (if (i32.or (i32.eq (local.get $byte) (i32.const 45))
+              (i32.eq (local.get $byte) (i32.const 43)))
+          (then (local.set $at (i32.add (local.get $at) (i32.const 1)))))
+        ;; "Infinity"
+        (if (i32.eq (i32.sub (local.get $end) (local.get $at)) (i32.const 8)) (then
+          (if (i64.eq (i64.load (local.get $at)) (i64.const 0x7974696e69666e49)) (then
+            (local.set $result (i64.const 0x7ff0000000000000))
+            (br $number)))))
+        ;; The digits, with a dot at `$dot` if that is not `$mantissa_end`.
+        (local.set $start (local.get $at))
+        (local.set $at (call $digits_end (local.get $at) (local.get $end)))
+        (if (i32.eq (local.get $at) (local.get $start)) (then (return (global.get $none))))
+        (local.set $dot (local.get $at))
+        (if (i32.lt_u (local.get $at) (local.get $end)) (then
+          (if (i32.eq (i32.load8_u (local.get $at)) (i32.const 46)) (then
+            (local.set $at (call $digits_end
+              (i32.add (local.get $at) (i32.const 1)) (local.get $end)))
+            (if (i32.eq (local.get $at) (i32.add (local.get $dot) (i32.const 1)))
+              (then (return (global.get $none))))))))
+        (local.set $mantissa_end (local.get $at))
+        (if (i32.lt_u (local.get $at) (local.get $end)) (then
+          (if (i32.ne (i32.or (i32.load8_u (local.get $at)) (i32.const 32)) (i32.const 101))
+            (then (return (global.get $none))))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (if (i32.lt_u (local.get $at) (local.get $end)) (then
+            (local.set $byte (i32.load8_u (local.get $at)))
+            (local.set $minus (i32.eq (local.get $byte) (i32.const 45)))
+            (if (i32.or (local.get $minus) (i32.eq (local.get $byte) (i32.const 43)))
+              (then (local.set $at (i32.add (local.get $at) (i32.const 1)))))))
+          (if (i32.or
+                (i32.eq (local.get $at) (local.get $end))
+                (i32.ne (call $digits_end (local.get $at) (local.get $end)) (local.get $end)))
+            (then (return (global.get $none))))
+          ;; An exponent above 10^12 is more than any number of digits can make up for.
+          (loop $more
+            (if (i64.lt_u (local.get $exponent) (i64.const 1000000000000)) (then
+              (local.set $exponent (i64.add
+                (i64.mul (local.get $exponent) (i64.const 10))
+                (i64.extend_i32_u
+                  (i32.sub (i32.load8_u (local.get $at)) (i32.const 48)))))))
+            (local.set $at (i32.add (local.get $at) (i32.const 1)))
+            (br_if $more (i32.lt_u (local.get $at) (local.get $end))))
+          (if (local.get $minus)
+            (then (local.set $exponent (i64.sub (i64.const 0) (local.get $exponent)))))))
+        ;; Goes to the first digit that is not 0, of `$count` digits.
+        (local.set $at (local.get $start))
+        (loop $more
+          (br_if $number (i32.eq (local.get $at) (local.get $mantissa_end)))
+          (local.set $byte (i32.load8_u (local.get $at)))
+          (if (i32.or (i32.eq (local.get $byte) (i32.const 48))
+                (i32.eq (local.get $byte) (i32.const 46)))
+            (then
+              (local.set $at (i32.add (local.get $at) (i32.const 1)))
+              (br $more))))
+        (local.set $count (i64.extend_i32_u (i32.sub
+          (i32.sub (local.get $mantissa_end) (local.get $at))
+          (i32.and (i32.lt_u (local.get $at) (local.get $dot))
+            (i32.lt_u (local.get $dot) (local.get $mantissa_end))))))
+        ;; The number is 0.DIGITS * 10^$point.
+        (local.set $point (i64.add (local.get $count) (local.get $exponent)))
+        (if (i32.lt_u (local.get $dot) (local.get $mantissa_end)) (then
+          (local.set $point (i64.sub (local.get $point) (i64.extend_i32_u
+            (i32.sub (i32.sub (local.get $mantissa_end) (local.get $dot)) (i32.const 1)))))))
+        (if (i64.gt_s (local.get $point) (i64.const 310)) (then
+          (local.set $result (i64.const 0x7ff0000000000000))
+          (br $number)))
+        (br_if $number (i64.lt_s (local.get $point) (i64.const -323)))
+        ;; It is also the first `$kept` digits, as an integer, times 10^$scale, and a little more if
+        ;; `$sticky`.
+        (local.set $kept (i32.wrap_i64 (select (local.get $count) (i64.const #{MOST_DIGITS})
+          (i64.lt_u (local.get $count) (i64.const #{MOST_DIGITS})))))
+        (local.set $scale (i32.sub (i32.wrap_i64 (local.get $point)) (local.get $kept)))
+        ;; Room for the powers of 10, with 4 bits for each 3.32 and a word more.
+        (local.set $size (local.get $kept))
+        (if (i32.gt_s (local.get $scale) (i32.const 0))
+          (then (local.set $size (i32.wrap_i64 (local.get $point)))))
+        (if (i32.gt_s (i32.sub (i32.const 0) (local.get $scale)) (local.get $size))
+          (then (local.set $size (i32.sub (i32.const 0) (local.get $scale)))))
+        (local.set $size (i32.shl
+          (i32.add (i32.shr_u (local.get $size) (i32.const 3)) (i32.const 2)) (i32.const 2)))
+        (local.set $block (call $alloc_sized
+          (i32.add (i32.const #{BYTES}) (i32.shl (local.get $size) (i32.const 1)))
+          (global.get $string)))
+        (local.set $over (i32.add (local.get $block) (i32.const #{BYTES})))
+        (local.set $under (i32.add (local.get $over) (local.get $size)))
+        (memory.fill (local.get $over) (i32.const 0)
+          (i32.shl (local.get $size) (i32.const 1)))
+        (loop $more
+          (local.set $byte (i32.load8_u (local.get $at)))
+          (if (i32.ne (local.get $byte) (i32.const 46)) (then
+            (if (local.get $kept)
+              (then
+                (call $big_multiply (local.get $over) (local.get $size) (i32.const 10)
+                  (i32.sub (local.get $byte) (i32.const 48)))
+                (local.set $kept (i32.sub (local.get $kept) (i32.const 1))))
+              (else
+                (local.set $sticky (i32.or (local.get $sticky)
+                  (i32.ne (local.get $byte) (i32.const 48))))))))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br_if $more (i32.lt_u (local.get $at) (local.get $mantissa_end))))
+        (i32.store (local.get $under) (i32.const 1))
+        (if (i32.ge_s (local.get $scale) (i32.const 0))
+          (then (call $big_power (local.get $over) (local.get $size) (local.get $scale)))
+          (else (call $big_power (local.get $under) (local.get $size)
+            (i32.sub (i32.const 0) (local.get $scale)))))
+        ;; The number is $over / $under * 2^$scale, with the quotient from 1 to below 2.
+        (local.set $scale (i32.sub
+          (call $big_bits (local.get $over) (local.get $size))
+          (call $big_bits (local.get $under) (local.get $size))))
+        (if (i32.ge_s (local.get $scale) (i32.const 0))
+          (then (call $big_shift (local.get $under) (local.get $size) (local.get $scale)))
+          (else (call $big_shift (local.get $over) (local.get $size)
+            (i32.sub (i32.const 0) (local.get $scale)))))
+        (if (i32.lt_s (call $big_compare (local.get $over) (local.get $under) (local.get $size))
+              (i32.const 0))
+          (then
+            (call $big_shift (local.get $over) (local.get $size) (i32.const 1))
+            (local.set $scale (i32.sub (local.get $scale) (i32.const 1)))))
+        (block $rounded
+          (if (i32.gt_s (local.get $scale) (i32.const 1023)) (then
+            (local.set $result (i64.const 0x7ff0000000000000))
+            (br $rounded)))
+          ;; The Float has 53 bits of the quotient, or fewer if it is subnormal. One more says how to
+          ;; round.
+          (local.set $width (i32.add (local.get $scale) (i32.const 1075)))
+          (br_if $rounded (i32.lt_s (local.get $width) (i32.const 0)))
+          (if (i32.gt_s (local.get $width) (i32.const 53))
+            (then (local.set $width (i32.const 53))))
+          (loop $bits
+            (local.set $result (i64.shl (local.get $result) (i64.const 1)))
+            (if (i32.ge_s (i32.const 0) (call $big_compare
+                  (local.get $under) (local.get $over) (local.get $size)))
+              (then
+                (call $big_subtract (local.get $over) (local.get $under) (local.get $size))
+                (local.set $result (i64.or (local.get $result) (i64.const 1)))))
+            (call $big_shift (local.get $over) (local.get $size) (i32.const 1))
+            (local.set $width (i32.sub (local.get $width) (i32.const 1)))
+            (br_if $bits (i32.ge_s (local.get $width) (i32.const 0))))
+          (loop $words
+            (local.set $size (i32.sub (local.get $size) (i32.const 4)))
+            (local.set $sticky (i32.or (local.get $sticky)
+              (i32.load (i32.add (local.get $over) (local.get $size)))))
+            (br_if $words (local.get $size)))
+          ;; Up if the last bit is 1 and any after it is, or the one before it.
+          (local.set $result (i64.shr_u
+            (i64.add (local.get $result) (i64.extend_i32_u (i32.or
+              (i32.ne (local.get $sticky) (i32.const 0))
+              (i32.eq (i32.const 3)
+                (i32.and (i32.wrap_i64 (local.get $result)) (i32.const 3))))))
+            (i64.const 1)))
+          ;; The highest of 53 bits counts in the exponent, also when rounding made it.
+          (if (i32.ge_s (local.get $scale) (i32.const -1022)) (then
+            (local.set $result (i64.add (local.get $result) (i64.shl
+              (i64.extend_i32_u (i32.add (local.get $scale) (i32.const 1022)))
+              (i64.const 52)))))))
+        (call $drop (local.get $block)))
+      (call $wrap (i64.or (local.get $result) (local.get $sign)) (global.get $some_val)))
+    """,
+  )
+}
+
+## `float_to_int(x, rounded) -> int`: `rounded` as an Int, or the defect for `x`, from which it comes, and 0.
+fn float_to_int() -> Entry {
+  Entry.code(
+    "float_to_int",
+    ["float_to_string", "concat_4", "to_int_start", "to_int_end", "empty_text", "raise", "drop"],
+    """
+    (func $float_to_int (param $x f64) (param $rounded f64) (result i32)
+      (local $text i32)
+      (if (i32.and (f64.ge (local.get $rounded) (f64.const -2147483648))
+            (f64.le (local.get $rounded) (f64.const 2147483647)))
+        (then (return (i32.trunc_f64_s (local.get $rounded)))))
+      (local.set $text (call $float_to_string (local.get $x)))
+      (call $raise (call $concat_4 (global.get $to_int_start) (local.get $text)
+        (global.get $to_int_end) (global.get $empty_text)))
+      (call $drop (local.get $text))
+      (i32.const 0))
+    """,
+  )
+}
+
+## `float_floor(x) -> int`, `float_ceil`, `float_truncate`: `rounded` is WAT of `$x` rounded.
+fn to_int(name: String, rounded: String) -> Entry {
+  Entry.code(
+    name,
+    ["float_to_int"],
+    """
+    (func $#{name} (param $x f64) (result i32)
+      (call $float_to_int (local.get $x) #{rounded}))
+    """,
+  )
+}
+
+## `float_round(x) -> int`: to the nearest, and from the middle of two away from 0.
+fn float_round() -> Entry {
+  Entry.code(
+    "float_round",
+    ["float_to_int"],
+    """
+    (func $float_round (param $x f64) (result i32)
+      (local $rounded f64)
+      (local.set $rounded (f64.trunc (local.get $x)))
+      (if (f64.ge (f64.abs (f64.sub (local.get $x) (local.get $rounded))) (f64.const 0.5))
+        (then (local.set $rounded
+          (f64.add (local.get $rounded) (f64.copysign (f64.const 1) (local.get $x))))))
+      (call $float_to_int (local.get $x) (local.get $rounded)))
+    """,
+  )
+}
+
+## `fmod(x, y) -> remainder`: the exact remainder of the division truncated toward 0, with the sign of `x`. It is
+## NaN if `x` is infinite or `y` is 0.
+fn fmod() -> Entry {
+  Entry.code(
+    "fmod",
+    [],
+    """
+    (func $fmod (param $x f64) (param $y f64) (result f64)
+      (local $a i64) (local $b i64) (local $exponent i64) (local $target i64) (local $by i64)
+      (local.set $a (i64.reinterpret_f64 (f64.abs (local.get $x))))
+      (local.set $b (i64.reinterpret_f64 (f64.abs (local.get $y))))
+      (if (i32.or (i64.eqz (local.get $b)) (i32.or
+            (i64.ge_u (local.get $a) (i64.const 0x7ff0000000000000))
+            (i64.gt_u (local.get $b) (i64.const 0x7ff0000000000000))))
+        (then (return (f64.const nan))))
+      (if (i64.lt_u (local.get $a) (local.get $b)) (then (return (local.get $x))))
+      ;; Both as an integer times a power of 2.
+      (local.set $exponent (i64.shr_u (local.get $a) (i64.const 52)))
+      (local.set $a (i64.and (local.get $a) (i64.const #{FRACTION})))
+      (if (i64.eqz (local.get $exponent))
+        (then (local.set $exponent (i64.const 1)))
+        (else (local.set $a (i64.or (local.get $a) (i64.const #{EXPONENT})))))
+      (local.set $target (i64.shr_u (local.get $b) (i64.const 52)))
+      (local.set $b (i64.and (local.get $b) (i64.const #{FRACTION})))
+      (if (i64.eqz (local.get $target))
+        (then (local.set $target (i64.const 1)))
+        (else (local.set $b (i64.or (local.get $b) (i64.const #{EXPONENT})))))
+      ;; Long division, 11 bits at a time: `$a` is below 2^53.
+      (local.set $a (i64.rem_u (local.get $a) (local.get $b)))
+      (block $done
+        (loop $more
+          (br_if $done (i64.eq (local.get $exponent) (local.get $target)))
+          (local.set $by (i64.sub (local.get $exponent) (local.get $target)))
+          (if (i64.gt_u (local.get $by) (i64.const 11))
+            (then (local.set $by (i64.const 11))))
+          (local.set $a
+            (i64.rem_u (i64.shl (local.get $a) (local.get $by)) (local.get $b)))
+          (local.set $exponent (i64.sub (local.get $exponent) (local.get $by)))
+          (br $more)))
+      (if (i64.eqz (local.get $a))
+        (then (return (f64.copysign (f64.const 0) (local.get $x)))))
+      ;; The highest bit goes to bit 52, or as far as the exponent lets it, and counts in it.
+      (local.set $by (i64.sub (i64.clz (local.get $a)) (i64.const 11)))
+      (if (i64.ge_u (local.get $by) (local.get $exponent))
+        (then (local.set $by (i64.sub (local.get $exponent) (i64.const 1)))))
+      (f64.copysign
+        (f64.reinterpret_i64 (i64.add
+          (i64.shl (local.get $a) (local.get $by))
+          (i64.shl
+            (i64.sub (i64.sub (local.get $exponent) (local.get $by)) (i64.const 1))
+            (i64.const 52))))
+        (local.get $x)))
+    """,
+  )
+}
