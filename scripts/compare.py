@@ -29,6 +29,7 @@ build of it instead, which is faster.
 options:
   -j N         processes at a time (default: a third of the CPUs)
   --only TEXT  only the inputs whose path contains TEXT
+  --shard K/N  only the K-th of N parts of the inputs (K from 1): the N parts together are all of them
   --show N     how many differences to print (default 12)
   --count N, --seed N   for the random stages (default 500, 1)
 """
@@ -65,6 +66,7 @@ class Options:
     checkout = None
     jobs = max(2, (os.cpu_count() or 4) // 3)
     only = ""
+    shard = (1, 1)
     show = 12
     count = 500
     seed = 1
@@ -111,6 +113,9 @@ def remembered(kind, path, f):
     if file.exists():
         return json.loads(file.read_text())
     value = f()
+    # A program that did not end may end the next time, when the machine has less to do.
+    if isinstance(value, list) and value[:1] == ["timeout"]:
+        return value
     file.parent.mkdir(parents=True, exist_ok=True)
     part = file.with_suffix(f".{os.getpid()}")
     part.write_text(json.dumps(value))
@@ -484,12 +489,16 @@ def run_programs(graft, report, paths):
         stderr = re.sub(r"(file://)?[^\s()]*?OUT/[^\s()]*", "OUT", stderr)
         return [code, stdout.replace(str(out), "OUT"), stderr]
 
+    def built(path):
+        out = WORK / "run/emela" / digest(path)
+        out.mkdir(parents=True, exist_ok=True)
+        code = run([EMELA, "build", "--target", "js", "--out-dir", out, path])[0]
+        return out if code == 0 and (out / "main.mjs").exists() else None
+
     def reference(path):
         def ask():
-            out = WORK / "run/emela" / digest(path)
-            out.mkdir(parents=True, exist_ok=True)
-            code = run([EMELA, "build", "--target", "js", "--out-dir", out, path])[0]
-            return behaviour(out) if code == 0 and (out / "main.mjs").exists() else None
+            out = built(path)
+            return out and behaviour(out)
         return remembered("run", path, ask)
 
     def one(path):
@@ -505,8 +514,9 @@ def run_programs(graft, report, paths):
         found = [f"{n}: emela {a!r:.300}, graft {b!r:.300}"
                  for n, a, b in zip(names, theirs, behaviour(out)) if a != b]
         # The clock, random numbers and the like: what `emela` builds does not do the same twice either.
-        again = WORK / "run/emela" / digest(path)
-        if found and (again / "main.mjs").exists() and behaviour(again) != theirs:
+        # Its answer may be from an earlier run, so it is built again.
+        again = built(path) if found else None
+        if again and behaviour(again) != theirs:
             return None
         return found
 
@@ -583,12 +593,16 @@ os.execvp("cc", ["cc", *({str(objects['plain'])!r} if a.endswith("emela_runtime.
             code, stdout, stderr = run([out / "main"], cwd=empty, timeout=20, env=env)
         return [code, stdout.replace(str(out), "OUT"), stderr.replace(str(out), "OUT")]
 
+    def built(path):
+        out = home / "emela" / digest(path)
+        out.mkdir(parents=True, exist_ok=True)
+        code = run([EMELA, "build", "--target", "native", "--out-dir", out, path], env=environment)[0]
+        return out if code == 0 and (out / "main").exists() else None
+
     def reference(path):
         def ask():
-            out = home / "emela" / digest(path)
-            out.mkdir(parents=True, exist_ok=True)
-            code = run([EMELA, "build", "--target", "native", "--out-dir", out, path], env=environment)[0]
-            return behaviour(out) if code == 0 and (out / "main").exists() else None
+            out = built(path)
+            return out and behaviour(out)
         return remembered("run-native", path, ask)
 
     def one(path):
@@ -609,8 +623,8 @@ os.execvp("cc", ["cc", *({str(objects['plain'])!r} if a.endswith("emela_runtime.
         names = ("exit code", "stdout", "stderr")
         found = [f"{n}: emela {a!r:.300}, graft {b!r:.600}"
                  for n, a, b in zip(names, theirs, behaviour(out, leaks)) if a != b]
-        again = home / "emela" / digest(path)
-        if found and (again / "main").exists() and behaviour(again) != theirs:
+        again = built(path) if found else None
+        if again and behaviour(again) != theirs:
             return None
         # A program that is stopped by a signal for `emela` too runs out of stack.
         if not found and check and theirs[0] >= 0:
@@ -647,12 +661,16 @@ def run_wasm(graft, report, paths):
         trapped = isinstance(code, int) and "wasm trap" in stderr
         return ["trap" if trapped else code, stdout, "" if trapped else stderr]
 
+    def built(path):
+        out = home / "emela" / digest(path)
+        out.mkdir(parents=True, exist_ok=True)
+        code = run([EMELA, "build", "--target", "wasm", "--out-dir", out, path])[0]
+        return out / "main.wasm" if code == 0 and (out / "main.wasm").exists() else None
+
     def reference(path):
         def ask():
-            out = home / "emela" / digest(path)
-            out.mkdir(parents=True, exist_ok=True)
-            code = run([EMELA, "build", "--target", "wasm", "--out-dir", out, path])[0]
-            return behaviour(out / "main.wasm") if code == 0 and (out / "main.wasm").exists() else None
+            file = built(path)
+            return file and behaviour(file)
         return remembered("run-wasm", path, ask)
 
     def one(path):
@@ -674,8 +692,8 @@ def run_wasm(graft, report, paths):
             found = [f"{' '.join([n, *flags])}: emela {a!r:.300}, graft {b!r:.600}"
                      for n, a, b in zip(names, theirs, mine) if a != b]
             if found:
-                again = home / "emela" / digest(path) / "main.wasm"
-                return None if again.exists() and behaviour(again) != theirs else found
+                again = built(path)
+                return None if again and behaviour(again) != theirs else found
         return []
 
     has_main = [p for p in paths if p != ROOT and
@@ -803,6 +821,11 @@ def main():
             setattr(Options, a[2:], int(next(args)))
         elif a == "--only":
             Options.only = next(args)
+        elif a == "--shard":
+            k, _, n = next(args).partition("/")
+            Options.shard = int(k), int(n)
+            if not 1 <= Options.shard[0] <= Options.shard[1]:
+                sys.exit(__doc__)
         elif a.startswith("-"):
             sys.exit(__doc__)
         else:
@@ -824,7 +847,8 @@ def main():
     for stage in words[1:] or [s for s in STAGES if s not in ("mutants", "reflow")]:
         f, inputs = STAGES[stage]
         report = Report(stage, checkout)
-        f(graft, report, [p for p in inputs(checkout) if Options.only in str(p) or stage == "selfhost"])
+        k, n = Options.shard
+        f(graft, report, [p for p in inputs(checkout) if Options.only in str(p) or stage == "selfhost"][k - 1::n])
         good = report.end() and good
     sys.exit(0 if good else 1)
 

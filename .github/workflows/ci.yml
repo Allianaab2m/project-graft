@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request makes the run for the one before useless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -37,7 +42,7 @@ jobs:
           done
       - name: Test each Pome on js, native and wasm
         run: |
-          for pome in syntax fmt check lir c wasm-runtime; do
+          for pome in syntax fmt check lir c wasm-runtime wasm; do
             for target in js native wasm; do
               out="$(cd "$pome" && emela test --target "$target")"
               echo "$out"
@@ -53,8 +58,50 @@ jobs:
         run: scripts/wasm-runtime.py
 
   # Graft against the reference implementation, which is built from the commit in scripts/reference.txt: the
-  # version of the language that Graft follows may not be released yet.
+  # version of the language that Graft follows may not be released yet. This job builds both, the next two compare.
+  commands:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: reference
+        run: echo "commit=$(cat scripts/reference.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: emela-lang/emela
+          ref: ${{ steps.reference.outputs.commit }}
+          path: corpus/emela
+      - id: emela
+        uses: actions/cache@v4
+        with:
+          path: target/commands/emela
+          key: emela-${{ runner.os }}-${{ steps.reference.outputs.commit }}
+      - if: steps.emela.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build the reference
+        if: steps.emela.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release --manifest-path corpus/emela/Cargo.toml -p emela-cli --bin emela
+          mkdir -p target/commands
+          cp corpus/emela/target/release/emela target/commands/
+      # With -O1 the C compiler needs a third less time, and Graft is fast enough.
+      - name: Build Graft
+        run: |
+          export PATH="$PWD/target/commands:$PATH"
+          emela pome install
+          EMELA_CC_ARGS=-O1 emela build --target native .
+          cp target/emela/native/main target/commands/graft
+      - uses: actions/upload-artifact@v4
+        with:
+          name: commands
+          path: target/commands
+          retention-days: 1
+
   corpus:
+    needs: commands
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,27 +118,63 @@ jobs:
       - uses: bytecodealliance/actions/wasmtime/setup@v1
         with:
           version: 49.0.3
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          workspaces: corpus/emela
-      - name: Build the reference
-        run: |
-          cargo build --release --manifest-path corpus/emela/Cargo.toml -p emela-cli --bin emela
-          echo "$PWD/corpus/emela/target/release" >> "$GITHUB_PATH"
+          name: commands
+          path: target/commands
       # In the project of Graft, `emela` would refuse the files of the checkout as outside of `src`.
-      - name: Copy the checkout out of the project
+      - name: Take the commands, and move the checkout out of the project
         run: |
+          chmod +x target/commands/*
+          echo "$PWD/target/commands" >> "$GITHUB_PATH"
+          echo "GRAFT=$PWD/target/commands/graft" >> "$GITHUB_ENV"
           mkdir "$RUNNER_TEMP/reference"
-          rsync -a --exclude target --exclude .git corpus/emela "$RUNNER_TEMP/reference/"
+          mv corpus/emela "$RUNNER_TEMP/reference/"
           echo "CHECKOUT=$RUNNER_TEMP/reference/emela" >> "$GITHUB_ENV"
-      - name: Install and build Graft
-        run: |
-          emela pome install
-          emela build --target native .
+      - run: emela pome install
+      # What `emela` answered, which only changes with the reference, the script and the versions in this file.
+      - uses: actions/cache@v4
+        with:
+          path: target/compare/reference
+          key: answers-${{ hashFiles('scripts/reference.txt', 'scripts/compare.py', '.github/workflows/ci.yml') }}-${{ matrix.shard }}
       - name: Compare the syntax, the format, the diagnostics and the programs
-        run: GRAFT=target/emela/native/main scripts/compare.py "$CHECKOUT" syntax fmt check run run-native run-wasm types low -j 4
+        run: >
+          scripts/compare.py "$CHECKOUT" syntax fmt check run run-native run-wasm types low
+          -j 4 --shard ${{ matrix.shard }}/8
+
+  selfhost:
+    needs: commands
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: reference
+        run: echo "commit=$(cat scripts/reference.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: emela-lang/emela
+          ref: ${{ steps.reference.outputs.commit }}
+          path: corpus/emela
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: 49.0.3
+      - uses: actions/download-artifact@v4
+        with:
+          name: commands
+          path: target/commands
+      # In the project of Graft, `emela` would refuse the files of the checkout as outside of `src`.
+      - name: Take the commands, and move the checkout out of the project
+        run: |
+          chmod +x target/commands/*
+          echo "$PWD/target/commands" >> "$GITHUB_PATH"
+          echo "GRAFT=$PWD/target/commands/graft" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/reference"
+          mv corpus/emela "$RUNNER_TEMP/reference/"
+          echo "CHECKOUT=$RUNNER_TEMP/reference/emela" >> "$GITHUB_ENV"
+      - run: emela pome install
       - name: Compare on inputs made at random
-        run: GRAFT=target/emela/native/main scripts/compare.py "$CHECKOUT" mutants reflow -j 4
+        run: scripts/compare.py "$CHECKOUT" mutants reflow -j 4
       - name: Build Graft with Graft
         run: scripts/compare.py "$CHECKOUT" selfhost selfhost-native selfhost-wasm
